@@ -577,7 +577,7 @@ priv fn draw_logs_view(s: State, p: Palette, lines: [domain.LogLine], mut v: ui.
         font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO),
         color: .Some(p.crimson_text),
     })
-    // 12.5pt avoids a Blood v0.0.26 FreeType R8 glyph clipping bug on underscores at 12.0pt.
+    // Workaround for anomalyco/blood#12244: 12.0pt mono underscores clip in centered 20pt rows on Linux.
     let log_txt = v.style(ui.Style {
         font: ui.Font.sized(12.5, ui.FACE_MONO),
         color: .Some(p.text),

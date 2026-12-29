@@ -1,0 +1,130 @@
+namespace harpoon
+
+priv fn state_badge(state: domain.WorkloadState, health: domain.HealthStatus) -> str {
+    match state {
+        .Running => match health {
+            .Healthy => "running (healthy)",
+            .Unhealthy => "running (UNHEALTHY)",
+            .Starting => "running (starting)",
+            .None => "running",
+        },
+        .Paused => "paused",
+        .Restarting => "RESTARTING",
+        .Exited => "exited",
+        .Dead => "DEAD",
+        .Created => "created",
+        .Unknown => "unknown",
+    }
+}
+
+priv fn format_ports(ports: [domain.PortMapping]) -> str {
+    if ports.is_empty() {
+        return "-"
+    }
+    let parts: Vec<str> = []
+    for p in ports {
+        if p.host_port > 0u16 {
+            parts.push(":${p.host_port}->${p.container_port}/${p.protocol}")
+        } else {
+            parts.push("${p.container_port}/${p.protocol}")
+        }
+    }
+    std.text.join(parts, ", ")
+}
+
+pub fn format_stacks(stacks: [domain.Stack]) -> str {
+    if stacks.is_empty() {
+        return "No containers found.\n"
+    }
+    let out = std.bytes.Bytes.new()
+    for s in stacks {
+        let header = if s.is_standalone {
+            "[standalone]"
+        } else {
+            "[stack: ${s.name}]"
+        }
+        out.push_str("$header  running=${s.running_count}/${s.workloads.len()}  unhealthy=${s.unhealthy_count}\n")
+        for w in s.workloads {
+            let badge = state_badge(w.state, w.health)
+            let ports = format_ports(w.ports)
+            out.push_str("  ${w.short_id}  ${w.name}  $badge  ports=$ports  image=${w.image}\n")
+        }
+        out.push_str("\n")
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "<format error>\n" }
+}
+
+pub fn format_detail(d: domain.WorkloadDetail) -> str {
+    let out = std.bytes.Bytes.new()
+    let w = d.workload
+    out.push_str("Name:      ${w.name}\n")
+    out.push_str("ID:        ${w.id}\n")
+    out.push_str("Image:     ${w.image}\n")
+    out.push_str("State:     ${state_badge(w.state, w.health)}\n")
+    out.push_str("Restarts:  ${d.restart_count}\n")
+    out.push_str("ExitCode:  ${d.exit_code}  OOMKilled: ${d.oom_killed}\n")
+    if !d.error_message.is_empty() {
+        out.push_str("Error:     ${d.error_message}\n")
+    }
+    if !d.command.is_empty() {
+        out.push_str("Command:   ${std.text.join(d.command, " ")}\n")
+    }
+    if !w.networks.is_empty() {
+        out.push_str("Networks:\n")
+        for n in w.networks {
+            out.push_str("  - ${n.network_name}: ${n.ip_address}\n")
+        }
+    }
+    if !d.mounts.is_empty() {
+        out.push_str("Mounts:\n")
+        for m in d.mounts {
+            let mode = if m.read_only { "ro" } else { "rw" }
+            out.push_str("  - ${m.source} -> ${m.destination} ($mode)\n")
+        }
+    }
+    if !d.env.is_empty() {
+        out.push_str("Env:\n")
+        for e in d.env {
+            out.push_str("  - $e\n")
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "<format error>\n" }
+}
+
+pub fn format_logs(lines: [domain.LogLine], only_errors: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for line in lines {
+        if only_errors && line.stream != domain.LogStreamKind.Stderr && !line.text.contains("ERROR") {
+            continue
+        }
+        let tag = match line.stream {
+            .Stdout => "OUT",
+            .Stderr => "ERR",
+        }
+        match line.timestamp {
+            .Some(ts) => out.push_str("[$tag] $ts ${line.text}\n"),
+            .None => out.push_str("[$tag] ${line.text}\n"),
+        }
+        count += 1
+    }
+    if count == 0 {
+        return "No matching log lines.\n"
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "<format error>\n" }
+}
+
+pub fn format_issues(issues: [domain.HealthIssue]) -> str {
+    if issues.is_empty() {
+        return "All workloads look healthy.\n"
+    }
+    let out = std.bytes.Bytes.new()
+    for issue in issues {
+        let sev = match issue.severity {
+            .Critical => "CRITICAL",
+            .Warning => "WARN",
+        }
+        out.push_str("[$sev] ${issue.stack_name}/${issue.workload_name} (${issue.workload_id}): ${issue.summary}\n")
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "<format error>\n" }
+}

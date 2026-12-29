@@ -1,0 +1,53 @@
+namespace kube
+
+test "parse_pod_ref splits namespace/name or defaults to default" {
+    let (ns1, n1) = parse_pod_ref("production/checkout-api-7f9b8c-xk2p9")
+    assert ns1 == "production"
+    assert n1 == "checkout-api-7f9b8c-xk2p9"
+    let (ns2, n2) = parse_pod_ref("standalone-pod")
+    assert ns2 == "default"
+    assert n2 == "standalone-pod"
+}
+
+test "sim cluster groups namespaces and flags CrashLoopBackOff, OOMKilled, and ImagePullBackOff" {
+    provide { Transport.Sim } {
+        let stacks = list_stacks()?
+        assert stacks.len() == 2
+        assert stacks[0].name == "payments"
+        assert stacks[0].unhealthy_count == 2
+        assert stacks[1].name == "production"
+        assert stacks[1].running_count == 2
+        assert stacks[1].unhealthy_count == 1
+
+        let issues = diagnose()?
+        assert issues.len() == 3
+        assert issues[0].workload_name == "billing-worker-5d2a1b-9v7lp"
+        assert issues[0].workload_id == "payments/billing-worker-5d2a1b-9v7lp"
+        assert issues[1].workload_name == "checkout-api-7f9b8c-xk2p9"
+        assert issues[1].workload_id == "production/checkout-api-7f9b8c-xk2p9"
+        assert issues[2].workload_name == "fraud-scorer-8b3e1a-p4k8n"
+        assert issues[2].workload_id == "payments/fraud-scorer-8b3e1a-p4k8n"
+    }
+}
+
+test "sim cluster inspect redacts secrets and parses pod logs" {
+    provide { Transport.Sim } {
+        let detail = inspect_workload("production/checkout-api-7f9b8c-xk2p9", true)?
+        assert detail.restart_count == 14
+        assert detail.env.contains("ENV=production")
+        assert detail.env.contains("STRIPE_API_KEY=<redacted>")
+        assert detail.env.contains("DB_PASSWORD=<redacted>")
+
+        let logs = tail_logs("production/checkout-api-7f9b8c-xk2p9", 50)?
+        assert logs.len() == 4
+        assert logs[2].stream == domain.LogStreamKind.Stderr
+        assert logs[2].text.contains("migration lock timeout")
+    }
+}
+
+test "sim cluster surfaces NotFound on unknown pod" {
+    provide { Transport.Sim } {
+        let res = try inspect_workload("production/missing", true)
+        assert res is .Err(Error.NotFound { .. })
+    }
+}

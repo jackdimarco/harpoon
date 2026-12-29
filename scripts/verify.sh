@@ -27,7 +27,12 @@ echo "==> blood build"
 mkdir -p /tmp/harpoon-build
 blood build harpoon.main -o /tmp/harpoon-build/harpoon
 
-echo "==> smoke run (demo mode)"
+echo "==> smoke run (demo Docker mode)"
 /tmp/harpoon-build/harpoon --demo ps
 /tmp/harpoon-build/harpoon --demo diagnose
 /tmp/harpoon-build/harpoon --demo logs b2c3d4e5f678 --errors
+
+echo "==> smoke run (demo Kubernetes mode)"
+/tmp/harpoon-build/harpoon --demo --k8s ps
+/tmp/harpoon-build/harpoon --demo --k8s diagnose
+/tmp/harpoon-build/harpoon --demo --k8s logs production/checkout-api-7f9b8c-xk2p9 --errors

@@ -1,34 +1,46 @@
 namespace harpoon
 
-test "mcp dispatch list_stacks and diagnose_unhealthy work against sim transport" {
-    provide { docker.Transport.Sim } {
-        let stacks_res = dispatch_mcp_tool("list_stacks", r#"{"all":true}"#)
+test "mcp dispatch list_stacks and diagnose_unhealthy work against Docker and Kubernetes sim transports" {
+    provide { docker.Transport.Sim, kube.Transport.Sim } {
+        let stacks_res = dispatch_mcp_tool("list_stacks", r#"{"all":true}"#, "docker")
         assert !stacks_res.is_error()
-        let diag_res = dispatch_mcp_tool("diagnose_unhealthy", "{}")
+        let diag_res = dispatch_mcp_tool("diagnose_unhealthy", "{}", "docker")
         assert !diag_res.is_error()
+
+        let k8s_stacks = dispatch_mcp_tool("list_stacks", r#"{"provider":"kubernetes"}"#, "docker")
+        assert !k8s_stacks.is_error()
+        let k8s_diag = dispatch_mcp_tool("diagnose_unhealthy", "{}", "kubernetes")
+        assert !k8s_diag.is_error()
     }
 }
 
-test "mcp dispatch inspect_workload always redacts secrets" {
-    provide { docker.Transport.Sim } {
-        let res = dispatch_mcp_tool("inspect_workload", r#"{"id":"b2c3d4e5f678"}"#)
+test "mcp dispatch inspect_workload always redacts secrets on Docker and Kubernetes" {
+    provide { docker.Transport.Sim, kube.Transport.Sim } {
+        let res = dispatch_mcp_tool("inspect_workload", r#"{"id":"b2c3d4e5f678"}"#, "docker")
         assert !res.is_error()
-        let missing = dispatch_mcp_tool("inspect_workload", r#"{"id":"missing"}"#)
+        let missing = dispatch_mcp_tool("inspect_workload", r#"{"id":"missing"}"#, "docker")
         assert missing.is_error()
+
+        let k8s_ok = dispatch_mcp_tool("inspect_workload", r#"{"id":"production/checkout-api-7f9b8c-xk2p9","provider":"kubernetes"}"#, "docker")
+        assert !k8s_ok.is_error()
+        let k8s_missing = dispatch_mcp_tool("inspect_workload", r#"{"id":"production/missing","provider":"kubernetes"}"#, "docker")
+        assert k8s_missing.is_error()
     }
 }
 
-test "mcp dispatch tail_logs filters errors cleanly" {
-    provide { docker.Transport.Sim } {
-        let all_res = dispatch_mcp_tool("tail_logs", r#"{"id":"b2c3d4e5f678","tail":50,"only_errors":false}"#)
+test "mcp dispatch tail_logs filters errors cleanly on both providers" {
+    provide { docker.Transport.Sim, kube.Transport.Sim } {
+        let all_res = dispatch_mcp_tool("tail_logs", r#"{"id":"b2c3d4e5f678","tail":50,"only_errors":false}"#, "docker")
         assert !all_res.is_error()
-        let err_res = dispatch_mcp_tool("tail_logs", r#"{"id":"b2c3d4e5f678","tail":50,"only_errors":true}"#)
+        let err_res = dispatch_mcp_tool("tail_logs", r#"{"id":"b2c3d4e5f678","tail":50,"only_errors":true}"#, "docker")
         assert !err_res.is_error()
+        let k8s_err = dispatch_mcp_tool("tail_logs", r#"{"id":"production/checkout-api-7f9b8c-xk2p9","only_errors":true}"#, "kubernetes")
+        assert !k8s_err.is_error()
     }
 }
 
-test "formatters render stacks and issues cleanly" {
-    provide { docker.Transport.Sim } {
+test "formatters render stacks and issues cleanly for Docker and Kubernetes" {
+    provide { docker.Transport.Sim, kube.Transport.Sim } {
         let stacks = docker.list_stacks(true)?
         let out = format_stacks(stacks)
         assert out.contains("[stack: shop]")
@@ -38,5 +50,15 @@ test "formatters render stacks and issues cleanly" {
         let diag = format_issues(issues)
         assert diag.contains("[CRITICAL] shop/shop-api-1")
         assert diag.contains("[CRITICAL] shop/shop-worker-1")
+
+        let kstacks = kube.list_stacks()?
+        let kout = format_stacks(kstacks)
+        assert kout.contains("[stack: payments]")
+        assert kout.contains("[stack: production]")
+        assert kout.contains("checkout-api-7f9b8c-xk2p9")
+        let kissues = kube.diagnose()?
+        let kdiag = format_issues(kissues)
+        assert kdiag.contains("billing-worker-5d2a1b-9v7lp")
+        assert kdiag.contains("fraud-scorer-8b3e1a-p4k8n")
     }
 }

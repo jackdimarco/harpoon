@@ -1,0 +1,80 @@
+namespace kube
+
+pub fn parse_pod_ref(id: str) -> (str, str) {
+    let slash = try id.find("/")
+    match slash {
+        .Ok(pos) if pos > 0 && pos + 1 < id.len() => {
+            (id[0..pos].clone(), id[pos + 1..id.len()].clone())
+        },
+        _ => ("default", id.clone()),
+    }
+}
+
+priv fn check_status(resp: RawResponse, resource_id: str) fails { Error } {
+    if resp.status >= 200u16 && resp.status < 300u16 {
+        return ()
+    }
+    if resp.status == 404u16 && !resource_id.is_empty() {
+        fail Error.NotFound { id: resource_id.clone() }
+    }
+    fail Error.Api {
+        status: resp.status,
+        message: decode_api_error_message(resp.body),
+    }
+}
+
+pub fn list_workloads() -> Vec<domain.Workload>
+    needs { Transport }
+    fails { Error }
+{
+    let resp = Transport.request(http.Method.Get, "/api/v1/pods")?
+    check_status(resp, "")?
+    decode_pod_list(resp.body)?
+}
+
+pub fn list_stacks() -> Vec<domain.Stack>
+    needs { Transport }
+    fails { Error }
+{
+    let workloads = list_workloads()?
+    domain.group_stacks(workloads)
+}
+
+pub fn inspect_workload(id: str, redact_secrets: bool) -> domain.WorkloadDetail
+    needs { Transport }
+    fails { Error }
+{
+    let (ns, name) = parse_pod_ref(id)
+    let resp = Transport.request(http.Method.Get, "/api/v1/namespaces/$ns/pods/$name")?
+    check_status(resp, id)?
+    decode_pod_detail(resp.body, redact_secrets)?
+}
+
+pub fn tail_logs(id: str, tail: u64) -> Vec<domain.LogLine>
+    needs { Transport }
+    fails { Error }
+{
+    let (ns, name) = parse_pod_ref(id)
+    let path = "/api/v1/namespaces/$ns/pods/$name/log?timestamps=true&tailLines=$tail"
+    let resp = Transport.request(http.Method.Get, path)?
+    check_status(resp, id)?
+    decode_pod_logs(resp.body)
+}
+
+// In Kubernetes, deleting a Deployment/StatefulSet-managed pod triggers the controller to recreate it cleanly.
+pub fn restart_workload(id: str) -> ()
+    needs { Transport }
+    fails { Error }
+{
+    let (ns, name) = parse_pod_ref(id)
+    let resp = Transport.request(http.Method.Delete, "/api/v1/namespaces/$ns/pods/$name")?
+    check_status(resp, id)?
+}
+
+pub fn diagnose() -> Vec<domain.HealthIssue>
+    needs { Transport }
+    fails { Error }
+{
+    let workloads = list_workloads()?
+    domain.diagnose_workloads(workloads)
+}

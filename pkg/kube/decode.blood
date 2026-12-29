@@ -1,0 +1,322 @@
+namespace kube
+
+@derive(std.Json)
+priv struct RawKubeError {
+    pub message: str = "",
+}
+
+@derive(std.Json)
+priv struct RawMetadata {
+    pub name: str = "",
+    @std.Json(rename: "namespace") pub ns: str = "default",
+    pub labels: Map<str, str> = Map.new(),
+}
+
+@derive(std.Json)
+priv struct RawContainerPort {
+    @std.Json(rename: "containerPort") pub container_port: u16 = 0u16,
+    pub protocol: str = "TCP",
+}
+
+@derive(std.Json)
+priv struct RawEnvVar {
+    pub name: str = "",
+    pub value: str = "",
+}
+
+@derive(std.Json)
+priv struct RawVolumeMount {
+    pub name: str = "",
+    @std.Json(rename: "mountPath") pub mount_path: str = "",
+    @std.Json(rename: "readOnly") pub read_only: bool = false,
+}
+
+@derive(std.Json)
+priv struct RawContainerSpec {
+    pub name: str = "",
+    pub image: str = "",
+    pub ports: Vec<RawContainerPort> = [],
+    pub command: Vec<str> = [],
+    pub env: Vec<RawEnvVar> = [],
+    @std.Json(rename: "volumeMounts") pub volume_mounts: Vec<RawVolumeMount> = [],
+}
+
+@derive(std.Json)
+priv struct RawPodSpec {
+    @std.Json(rename: "nodeName") pub node_name: str = "",
+    pub containers: Vec<RawContainerSpec> = [],
+}
+
+@derive(std.Json)
+priv struct RawWaitingState {
+    pub reason: str = "",
+    pub message: str = "",
+}
+
+@derive(std.Json)
+priv struct RawTerminatedState {
+    @std.Json(rename: "exitCode") pub exit_code: i64 = 0i64,
+    pub reason: str = "",
+    pub message: str = "",
+}
+
+@derive(std.Json)
+priv struct RawContainerState {
+    pub waiting: Option<RawWaitingState> = .None,
+    pub terminated: Option<RawTerminatedState> = .None,
+}
+
+@derive(std.Json)
+priv struct RawContainerStatus {
+    pub name: str = "",
+    pub ready: bool = false,
+    @std.Json(rename: "restartCount") pub restart_count: u64 = 0u64,
+    pub state: RawContainerState = RawContainerState {},
+    @std.Json(rename: "lastState") pub last_state: RawContainerState = RawContainerState {},
+}
+
+@derive(std.Json)
+priv struct RawPodStatus {
+    pub phase: str = "",
+    @std.Json(rename: "podIP") pub pod_ip: str = "",
+    @std.Json(rename: "startTime") pub start_time: str = "",
+    @std.Json(rename: "containerStatuses") pub container_statuses: Vec<RawContainerStatus> = [],
+}
+
+@derive(std.Json)
+priv struct RawPod {
+    pub metadata: RawMetadata = RawMetadata {},
+    pub spec: RawPodSpec = RawPodSpec {},
+    pub status: RawPodStatus = RawPodStatus {},
+}
+
+@derive(std.Json)
+priv struct RawPodList {
+    pub items: Vec<RawPod> = [],
+}
+
+priv fn pod_state_and_health(status: RawPodStatus) -> (domain.WorkloadState, domain.HealthStatus, str, u64, i64, bool, str) {
+    let restarts: u64 = 0
+    let exit_code: i64 = 0
+    let oom_killed = false
+    let err_msg = ""
+
+    if !status.container_statuses.is_empty() {
+        let cs = status.container_statuses[0]
+        restarts = cs.restart_count
+        if cs.last_state.terminated is .Some(last_t) {
+            exit_code = last_t.exit_code
+            if last_t.reason == "OOMKilled" {
+                oom_killed = true
+            }
+        }
+        if cs.state.waiting is .Some(w) && !w.reason.is_empty() {
+            err_msg = w.message.clone()
+            if w.reason == "CrashLoopBackOff" {
+                return (.Restarting, .Unhealthy, "CrashLoopBackOff (${restarts} restarts)", restarts, exit_code, oom_killed, err_msg)
+            }
+            if w.reason == "ImagePullBackOff" || w.reason == "ErrImagePull" || w.reason == "CreateContainerConfigError" {
+                return (.Dead, .Unhealthy, w.reason.clone(), restarts, exit_code, oom_killed, err_msg)
+            }
+            return (.Created, .Starting, w.reason.clone(), restarts, exit_code, oom_killed, err_msg)
+        }
+        if cs.state.terminated is .Some(t) {
+            exit_code = t.exit_code
+            if t.reason == "OOMKilled" {
+                oom_killed = true
+                return (.Exited, .Unhealthy, "OOMKilled (exit 137)", restarts, exit_code, true, t.message.clone())
+            }
+            if t.exit_code == 0i64 {
+                return (.Exited, .None, "Completed (0)", restarts, 0i64, false, "")
+            }
+            return (.Exited, .Unhealthy, "Error (exit ${t.exit_code})", restarts, exit_code, oom_killed, t.message.clone())
+        }
+        if status.phase == "Running" {
+            let health = if cs.ready { domain.HealthStatus.Healthy } else { domain.HealthStatus.Starting }
+            let txt = if cs.ready { "Running (ready)" } else { "Running (not ready)" }
+            return (.Running, health, txt, restarts, exit_code, oom_killed, err_msg)
+        }
+    }
+
+    match status.phase {
+        "Running" => (.Running, .Healthy, "Running", restarts, exit_code, oom_killed, err_msg),
+        "Pending" => (.Created, .Starting, "Pending", restarts, exit_code, oom_killed, err_msg),
+        "Succeeded" => (.Exited, .None, "Succeeded (0)", restarts, 0i64, false, err_msg),
+        "Failed" => (.Exited, .Unhealthy, "Failed (1)", restarts, 1i64, oom_killed, err_msg),
+        _ => (.Unknown, .None, status.phase.clone(), restarts, exit_code, oom_killed, err_msg),
+    }
+}
+
+priv fn pod_to_workload(pod: RawPod) -> domain.Workload {
+    let ns = if pod.metadata.ns.is_empty() { "default" } else { pod.metadata.ns.clone() }
+    let name = pod.metadata.name.clone()
+    let id = "$ns/$name"
+    let image = if !pod.spec.containers.is_empty() {
+        pod.spec.containers[0].image.clone()
+    } else {
+        ""
+    }
+    let service_name: Option<str> = match pod.metadata.labels.lookup("app") {
+        .Some(v) => .Some(v),
+        .None => pod.metadata.labels.lookup("app.kubernetes.io/name"),
+    }
+    let (state, health, status_text, _, _, _, _) = pod_state_and_health(pod.status)
+    let ports: Vec<domain.PortMapping> = []
+    if !pod.spec.containers.is_empty() {
+        for p in pod.spec.containers[0].ports {
+            ports.push(domain.PortMapping {
+                host_ip: "",
+                host_port: 0u16,
+                container_port: p.container_port,
+                protocol: if p.protocol == "UDP" { "udp" } else { "tcp" },
+            })
+        }
+    }
+    let networks: Vec<domain.NetworkEndpoint> = []
+    if !pod.status.pod_ip.is_empty() || !pod.spec.node_name.is_empty() {
+        let net_name = if pod.spec.node_name.is_empty() { "pod-network" } else { pod.spec.node_name.clone() }
+        let ip = if pod.status.pod_ip.is_empty() { "pending" } else { pod.status.pod_ip.clone() }
+        networks.push(domain.NetworkEndpoint {
+            network_name: net_name,
+            ip_address: ip,
+            aliases: [],
+        })
+    }
+
+    domain.Workload {
+        id: id.clone(),
+        short_id: id,
+        name,
+        image,
+        stack: .Some(ns),
+        service_name,
+        state,
+        health,
+        status_text,
+        created_unix: 0i64,
+        ports,
+        networks,
+    }
+}
+
+pub fn decode_api_error_message(raw: [u8]) -> str {
+    let parsed = try std.json.decode_bytes<RawKubeError>(raw)
+    match move parsed {
+        .Ok(err) if !err.message.is_empty() => err.message,
+        _ => try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => "kubernetes api error" },
+    }
+}
+
+pub fn decode_pod_list(raw: [u8]) -> Vec<domain.Workload> fails { Error } {
+    let parsed = try std.json.decode_bytes<RawPodList>(raw)
+    let list = match move parsed {
+        .Ok(l) => move l,
+        .Err(bad) => fail Error.Decode { detail: bad.format() },
+    }
+    let out: Vec<domain.Workload> = []
+    for pod in list.items {
+        out.push(pod_to_workload(pod))
+    }
+    move out
+}
+
+pub fn decode_pod_detail(raw: [u8], redact_secrets: bool) -> domain.WorkloadDetail fails { Error } {
+    let parsed = try std.json.decode_bytes<RawPod>(raw)
+    let pod = match move parsed {
+        .Ok(p) => move p,
+        .Err(bad) => fail Error.Decode { detail: bad.format() },
+    }
+    let workload = pod_to_workload(pod)
+    let (_, _, _, restart_count, exit_code, oom_killed, error_message) = pod_state_and_health(pod.status)
+
+    let command: Vec<str> = []
+    let env: Vec<str> = []
+    let mounts: Vec<domain.MountPoint> = []
+    if !pod.spec.containers.is_empty() {
+        let c = pod.spec.containers[0]
+        for arg in c.command {
+            command.push(arg.clone())
+        }
+        for e in c.env {
+            let entry = "${e.name}=${e.value}"
+            if redact_secrets {
+                env.push(domain.redact_env_entry(entry))
+            } else {
+                env.push(entry)
+            }
+        }
+        for m in c.volume_mounts {
+            mounts.push(domain.MountPoint {
+                kind: "volume",
+                source: m.name.clone(),
+                destination: m.mount_path.clone(),
+                read_only: m.read_only,
+            })
+        }
+    }
+
+    domain.WorkloadDetail {
+        workload,
+        command,
+        env,
+        mounts,
+        restart_count,
+        exit_code,
+        oom_killed,
+        error_message,
+        started_at: pod.status.start_time.clone(),
+        finished_at: "",
+    }
+}
+
+priv fn split_timestamp(line: str) -> (Option<str>, str) {
+    if line.len() > 21 && line.byte(4) == '-' && line.byte(7) == '-' && line.byte(10) == 'T' {
+        let space = try line.find(" ")
+        match space {
+            .Ok(pos) if pos >= 20 && pos <= 35 => {
+                let ts = line[0..pos].clone()
+                let rest = if pos + 1 < line.len() {
+                    line[pos + 1..line.len()].clone()
+                } else {
+                    ""
+                }
+                return (.Some(ts), rest)
+            },
+            _ => (),
+        }
+    }
+    (.None, line.clone())
+}
+
+pub fn decode_pod_logs(raw: [u8]) -> Vec<domain.LogLine> {
+    let out: Vec<domain.LogLine> = []
+    if raw.is_empty() {
+        return move out
+    }
+    let text = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => "<non-utf8 pod log>" }
+    let lines = text.split("\n")
+    let total = lines.len()
+    for i in 0..total {
+        let raw_line = lines[i].clone()
+        let cleaned = if raw_line.ends_with("\r") {
+            raw_line[0..raw_line.len() - 1].clone()
+        } else {
+            raw_line
+        }
+        if i + 1 == total && cleaned.is_empty() {
+            continue
+        }
+        let (timestamp, msg) = split_timestamp(cleaned)
+        let stream = if msg.contains("ERROR") || msg.contains("FATAL") || msg.contains("fatal") {
+            domain.LogStreamKind.Stderr
+        } else {
+            domain.LogStreamKind.Stdout
+        }
+        out.push(domain.LogLine {
+            stream,
+            timestamp,
+            text: msg,
+        })
+    }
+    move out
+}

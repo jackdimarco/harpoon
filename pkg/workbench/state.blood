@@ -1,6 +1,12 @@
 namespace workbench
 
 @derive(Copy, Eq, Show)
+pub enum ProviderKind {
+    Docker,
+    Kubernetes,
+}
+
+@derive(Copy, Eq, Show)
 pub enum BottomTab {
     Logs,
     Inspect,
@@ -20,6 +26,8 @@ pub enum StackFilter {
 
 @derive(Copy, Eq, Show)
 pub enum Msg {
+    SwitchProvider(ProviderKind),
+    ToggleProvider,
     SelectAllStacks,
     SelectStack(u64),
     SelectWorkload(u64),
@@ -37,7 +45,9 @@ pub enum Msg {
 
 pub struct State {
     pub demo: bool,
+    pub provider: ProviderKind,
     pub socket_path: str,
+    pub kube_url: str,
     pub stacks: Vec<domain.Stack>,
     pub all_workloads: Vec<domain.Workload>,
     pub selected_stack: StackFilter,
@@ -133,68 +143,119 @@ priv fn sync_log_vlist(mut s: State) {
     s.log_vlist = build_log_vlist(shown.len())
 }
 
-pub fn load_selected_details(mut s: State) needs { docker.Transport } {
+pub fn load_selected_details(mut s: State) needs { docker.Transport, kube.Transport } {
     if s.selected_id.is_empty() {
         s.selected_detail = .None
         s.logs = []
         sync_log_vlist(mut s)
         return
     }
-    let detail_res = try docker.inspect_workload(s.selected_id, true)
-    match move detail_res {
-        .Ok(d) => s.selected_detail = .Some(move d),
-        .Err(_) => s.selected_detail = .None,
-    }
-    let logs_res = try docker.tail_logs(s.selected_id, 500u64)
-    match move logs_res {
-        .Ok(lines) => s.logs = move lines,
-        .Err(_) => s.logs = [],
+    match s.provider {
+        .Docker => {
+            match try docker.inspect_workload(s.selected_id, true) {
+                .Ok(d) => s.selected_detail = .Some(move d),
+                .Err(_) => s.selected_detail = .None,
+            }
+            match try docker.tail_logs(s.selected_id, 500u64) {
+                .Ok(lines) => s.logs = move lines,
+                .Err(_) => s.logs = [],
+            }
+        },
+        .Kubernetes => {
+            match try kube.inspect_workload(s.selected_id, true) {
+                .Ok(d) => s.selected_detail = .Some(move d),
+                .Err(_) => s.selected_detail = .None,
+            }
+            match try kube.tail_logs(s.selected_id, 500u64) {
+                .Ok(lines) => s.logs = move lines,
+                .Err(_) => s.logs = [],
+            }
+        },
     }
     sync_log_vlist(mut s)
 }
 
-pub fn refresh_all(mut s: State) needs { docker.Transport } {
-    let res = try docker.list_workloads(true)
-    match move res {
-        .Ok(workloads) => {
-            let issues = domain.diagnose_workloads(workloads)
-            s.issue_count = issues.len()
-            s.stacks = domain.group_stacks(workloads)
-            s.all_workloads = move workloads
-            let visible = visible_workloads(s)
-            let still_present = false
+priv fn apply_loaded_workloads(mut s: State, move workloads: Vec<domain.Workload>)
+    needs { docker.Transport, kube.Transport }
+{
+    let issues = domain.diagnose_workloads(workloads)
+    s.issue_count = issues.len()
+    s.stacks = domain.group_stacks(workloads)
+    s.all_workloads = move workloads
+    let visible = visible_workloads(s)
+    let still_present = false
+    for w in visible {
+        if w.id == s.selected_id {
+            still_present = true
+        }
+    }
+    if !still_present {
+        if !visible.is_empty() {
+            let chosen = visible[0].id.clone()
             for w in visible {
-                if w.id == s.selected_id {
-                    still_present = true
+                if is_unhealthy(w) {
+                    chosen = w.id.clone()
+                    break
                 }
             }
-            if !still_present {
-                if !visible.is_empty() {
-                    let chosen = visible[0].id.clone()
-                    for w in visible {
-                        if is_unhealthy(w) {
-                            chosen = w.id.clone()
-                            break
-                        }
-                    }
-                    s.selected_id = move chosen
-                } else {
+            s.selected_id = move chosen
+        } else {
+            s.selected_id = ""
+        }
+    }
+    load_selected_details(mut s)
+    s.status_banner = match s.provider {
+        .Docker => "${s.all_workloads.len()} containers across ${s.stacks.len()} stacks",
+        .Kubernetes => "${s.all_workloads.len()} pods across ${s.stacks.len()} namespaces",
+    }
+}
+
+pub fn refresh_all(mut s: State) needs { docker.Transport, kube.Transport } {
+    match s.provider {
+        .Docker => {
+            match try docker.list_workloads(true) {
+                .Ok(workloads) => apply_loaded_workloads(mut s, move workloads),
+                .Err(err) => {
+                    s.stacks = []
+                    s.all_workloads = []
                     s.selected_id = ""
-                }
+                    s.selected_detail = .None
+                    s.logs = []
+                    s.issue_count = 0u64
+                    sync_log_vlist(mut s)
+                    s.status_banner = "Docker unreachable: $err"
+                },
             }
-            load_selected_details(mut s)
-            s.status_banner = "${s.all_workloads.len()} containers across ${s.stacks.len()} stacks"
         },
-        .Err(err) => {
-            s.status_banner = "Docker unreachable: $err"
+        .Kubernetes => {
+            match try kube.list_workloads() {
+                .Ok(workloads) => apply_loaded_workloads(mut s, move workloads),
+                .Err(err) => {
+                    s.stacks = []
+                    s.all_workloads = []
+                    s.selected_id = ""
+                    s.selected_detail = .None
+                    s.logs = []
+                    s.issue_count = 0u64
+                    sync_log_vlist(mut s)
+                    s.status_banner = "Kubernetes (${s.kube_url}) unreachable: $err (run kubectl proxy)"
+                },
+            }
         },
     }
 }
 
-pub fn State.load(demo: bool, socket_path: str) -> State needs { docker.Transport } {
+pub fn State.load(
+    demo: bool,
+    provider: ProviderKind,
+    socket_path: str,
+    kube_url: str,
+) -> State needs { docker.Transport, kube.Transport } {
     let s = State {
         demo,
+        provider,
         socket_path: socket_path.clone(),
+        kube_url: kube_url.clone(),
         stacks: [],
         all_workloads: [],
         selected_stack: .All,
@@ -212,7 +273,7 @@ pub fn State.load(demo: bool, socket_path: str) -> State needs { docker.Transpor
     move s
 }
 
-priv fn ensure_visible_selection(mut s: State) needs { docker.Transport } {
+priv fn ensure_visible_selection(mut s: State) needs { docker.Transport, kube.Transport } {
     let visible = visible_workloads(s)
     if visible.is_empty() {
         s.selected_id = ""
@@ -228,7 +289,7 @@ priv fn ensure_visible_selection(mut s: State) needs { docker.Transport } {
     load_selected_details(mut s)
 }
 
-priv fn step_selection(mut s: State, delta: i64) needs { docker.Transport } {
+priv fn step_selection(mut s: State, delta: i64) needs { docker.Transport, kube.Transport } {
     let visible = visible_workloads(s)
     if visible.is_empty() {
         return
@@ -250,10 +311,30 @@ priv fn step_selection(mut s: State, delta: i64) needs { docker.Transport } {
     }
 }
 
+priv fn switch_provider_to(mut s: State, next: ProviderKind) needs { docker.Transport, kube.Transport } {
+    if s.provider == next {
+        return
+    }
+    s.provider = next
+    s.selected_stack = .All
+    s.filter_mode = .All
+    s.selected_id = ""
+    s.errors_only = false
+    refresh_all(mut s)
+}
+
 pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
-    needs { docker.Transport }
+    needs { docker.Transport, kube.Transport }
 {
     match msg {
+        .SwitchProvider(next) => switch_provider_to(mut s, next),
+        .ToggleProvider => {
+            let next = match s.provider {
+                .Docker => ProviderKind.Kubernetes,
+                .Kubernetes => ProviderKind.Docker,
+            }
+            switch_provider_to(mut s, next)
+        },
         .SelectAllStacks => {
             s.selected_stack = .All
             ensure_visible_selection(mut s)
@@ -285,35 +366,52 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
             sync_log_vlist(mut s)
         },
         .StartSelected => {
-            if selected_workload(s) is .Some(w) {
-                match try docker.start_workload(w.id) {
-                    .Ok(_) => {
-                        refresh_all(mut s)
-                        s.status_banner = "Started ${w.name}"
-                    },
-                    .Err(err) => s.status_banner = "Start failed: $err",
+            if s.provider == ProviderKind.Docker {
+                if selected_workload(s) is .Some(w) {
+                    match try docker.start_workload(w.id) {
+                        .Ok(_) => {
+                            refresh_all(mut s)
+                            s.status_banner = "Started ${w.name}"
+                        },
+                        .Err(err) => s.status_banner = "Start failed: $err",
+                    }
                 }
             }
         },
         .StopSelected => {
-            if selected_workload(s) is .Some(w) {
-                match try docker.stop_workload(w.id) {
-                    .Ok(_) => {
-                        refresh_all(mut s)
-                        s.status_banner = "Stopped ${w.name}"
-                    },
-                    .Err(err) => s.status_banner = "Stop failed: $err",
+            if s.provider == ProviderKind.Docker {
+                if selected_workload(s) is .Some(w) {
+                    match try docker.stop_workload(w.id) {
+                        .Ok(_) => {
+                            refresh_all(mut s)
+                            s.status_banner = "Stopped ${w.name}"
+                        },
+                        .Err(err) => s.status_banner = "Stop failed: $err",
+                    }
                 }
             }
         },
         .RestartSelected => {
             if selected_workload(s) is .Some(w) {
-                match try docker.restart_workload(w.id) {
-                    .Ok(_) => {
-                        refresh_all(mut s)
-                        s.status_banner = "Restarted ${w.name}"
+                match s.provider {
+                    .Docker => {
+                        match try docker.restart_workload(w.id) {
+                            .Ok(_) => {
+                                refresh_all(mut s)
+                                s.status_banner = "Restarted ${w.name}"
+                            },
+                            .Err(err) => s.status_banner = "Restart failed: $err",
+                        }
                     },
-                    .Err(err) => s.status_banner = "Restart failed: $err",
+                    .Kubernetes => {
+                        match try kube.restart_workload(w.id) {
+                            .Ok(_) => {
+                                refresh_all(mut s)
+                                s.status_banner = "Recreated pod ${w.name}"
+                            },
+                            .Err(err) => s.status_banner = "Recreate failed: $err",
+                        }
+                    },
                 }
             }
         },

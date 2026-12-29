@@ -1,8 +1,8 @@
 namespace workbench
 
 test "headless scene renders stacks, navigates with j/k, filters errors, and switches tabs" {
-    provide { docker.Transport.Sim } {
-        let s = State.load(true, docker.DEFAULT_SOCKET_PATH)
+    provide { docker.Transport.Sim, kube.Transport.Sim } {
+        let s = State.load(true, .Docker, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
         assert s.stacks.len() == 2
         assert s.all_workloads.len() == 5
         assert s.issue_count == 2
@@ -31,8 +31,8 @@ test "headless scene renders stacks, navigates with j/k, filters errors, and swi
 }
 
 test "filtering to unhealthy workloads narrows visible list" {
-    provide { docker.Transport.Sim } {
-        let s = State.load(true, docker.DEFAULT_SOCKET_PATH)
+    provide { docker.Transport.Sim, kube.Transport.Sim } {
+        let s = State.load(true, .Docker, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
         let scene = ui.Scene.open<Msg>(128, 1280.0, 820.0)
         let sh = ui.FakeShell {}
         let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
@@ -41,5 +41,31 @@ test "filtering to unhealthy workloads narrows visible list" {
         scene.input_with(mut s, .Activate { id: btn_bad }, draw, update)
         assert s.filter_mode == FilterMode.Unhealthy
         assert visible_workloads(s).len() == 2
+    }
+}
+
+test "switching between Docker and Kubernetes reloads namespaces, pods, and redacted secrets" {
+    provide { docker.Transport.Sim, kube.Transport.Sim } {
+        let s = State.load(true, .Docker, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
+        let scene = ui.Scene.open<Msg>(128, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+        let k8s_pill = ui.key("root").child("sidebar").child("providers").child("k8s_tab")
+        scene.input_with(mut s, .Activate { id: k8s_pill }, draw, update)
+        assert s.provider == ProviderKind.Kubernetes
+        assert s.stacks.len() == 2
+        assert s.stacks[0].name == "payments"
+        assert s.stacks[1].name == "production"
+        assert s.issue_count == 3
+
+        scene.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: '2' }, mods: ui.Mods {} }, draw, update)
+        if s.selected_detail is .Some(detail) {
+            assert detail.env.contains("LEDGER_TOKEN=<redacted>") || detail.env.contains("STRIPE_API_KEY=<redacted>")
+        }
+
+        scene.input_with(mut s, .Key { key: ui.KeyIn.Tab, mods: ui.Mods {} }, draw, update)
+        assert s.provider == ProviderKind.Docker
+        assert s.issue_count == 2
     }
 }

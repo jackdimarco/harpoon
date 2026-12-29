@@ -242,3 +242,56 @@ test "events sorting, warning counting, and case-insensitive workload search" {
     assert workload_matches_query(d.workload, "ghcr.io")
     assert !workload_matches_query(d.workload, "payments")
 }
+
+test "resource quantity parsing, formatting, and memory pressure detection" {
+    assert parse_kube_quantity_bytes("512Mi") == .Some(536_870_912u64)
+    assert parse_kube_quantity_bytes("1.5Gi") == .Some(1_610_612_736u64)
+    assert parse_kube_quantity_bytes("1024Ki") == .Some(1_048_576u64)
+    assert parse_kube_quantity_bytes("1e3") == .Some(1_000u64)
+    assert parse_kube_quantity_bytes("1E+3") == .Some(1_000u64)
+    assert parse_kube_quantity_bytes("1.5e6") == .Some(1_500_000u64)
+    assert parse_kube_quantity_bytes("1Pi") == .Some(1_125_899_906_842_624u64)
+    assert parse_kube_quantity_bytes("1P") == .Some(1_000_000_000_000_000u64)
+    assert parse_kube_quantity_bytes(".") is .None
+    assert parse_kube_quantity_bytes("9000000T") == .Some(9_000_000_000_000_000_000u64)
+    assert parse_kube_quantity_bytes("9223372036854775807") == .Some(9_223_372_036_854_775_807u64)
+    assert parse_kube_quantity_bytes("+5") == .Some(5u64)
+    assert parse_kube_quantity_bytes("1e3Mi") is .None
+    assert parse_kube_quantity_bytes("20000000T") is .None
+    assert parse_kube_quantity_bytes("bad") is .None
+
+    assert parse_kube_cpu_millicores("250m") == .Some(250u64)
+    assert parse_kube_cpu_millicores("1.5") == .Some(1500u64)
+    assert parse_kube_cpu_millicores("50000000n") == .Some(50u64)
+    assert parse_kube_cpu_millicores("1e3") == .Some(1_000_000u64)
+    assert parse_kube_cpu_millicores("1E+3") == .Some(1_000_000u64)
+    assert parse_kube_cpu_millicores("1e3m") is .None
+    assert parse_kube_cpu_millicores(".") is .None
+    assert parse_kube_cpu_millicores("bad") is .None
+
+    let safe_keys = env_keys_only(["=CANARY", "GOOD=secret", "BARE_KEY", ""])
+    assert safe_keys.len() == 2u64
+    assert safe_keys[0] == "GOOD"
+    assert safe_keys[1] == "BARE_KEY"
+
+    assert checked_add_u64(U64_MAX, 1u64) is .None
+    assert checked_add_u64(10u64, 20u64) == .Some(30u64)
+
+    let st = ResourceStats {
+        workload_id: "payments/billing-worker",
+        cpu_percent: .Some(84.0),
+        cpu_millicores: .Some(420u64),
+        cpu_limit_millicores: .Some(500u64),
+        memory_bytes: .Some(512_753_664u64),
+        memory_limit_bytes: .Some(536_870_912u64),
+        memory_percent: compute_percent(512_753_664u64, 536_870_912u64),
+        source: "k8s-metrics",
+    }
+    assert format_cpu_compact(st) == "420m / 500m (84.0%)"
+    assert format_memory_compact(st) == "489Mi / 512Mi (95.5%)"
+    assert is_memory_pressure(st)
+
+    let unavailable = ResourceStats { workload_id: "x", source: "docker-stats" }
+    assert format_memory_compact(unavailable) == "-"
+    assert !is_memory_pressure(unavailable)
+}

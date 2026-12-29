@@ -288,7 +288,8 @@ pub fn env_keys_only(env: [str]) -> Vec<str> {
         let eq_idx = try entry.find("=")
         match eq_idx {
             .Ok(pos) if pos > 0 => out.push(entry[0..pos].clone()),
-            _ => {
+            .Ok(_) => (),
+            .Err(_) => {
                 if !entry.is_empty() {
                     out.push(entry.clone())
                 }

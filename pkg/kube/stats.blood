@@ -1,0 +1,281 @@
+namespace kube
+
+@derive(std.Json)
+priv struct RawMetricsMetadata {
+    pub name: Option<str> = .None,
+    @std.Json(rename: "namespace") pub ns: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct RawMetricsUsage {
+    pub cpu: Option<str> = .None,
+    pub memory: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct RawContainerMetric {
+    pub name: Option<str> = .None,
+    pub usage: Option<RawMetricsUsage> = .None,
+}
+
+@derive(std.Json)
+priv struct RawPodMetrics {
+    pub metadata: Option<RawMetricsMetadata> = .None,
+    pub containers: Option<Vec<RawContainerMetric>> = .None,
+}
+
+@derive(std.Json)
+priv struct RawPodMetricsList {
+    pub items: Option<Vec<RawPodMetrics>> = .None,
+}
+
+priv fn lookup_container_limits(
+    limits: [domain.ContainerResourceLimits],
+    name: str,
+) -> Option<(Option<u64>, Option<u64>)> {
+    for l in limits {
+        if l.name == name {
+            return .Some((l.memory_limit_bytes, l.cpu_limit_millicores))
+        }
+    }
+    .None
+}
+
+priv fn raw_pod_metrics_to_stats(
+    pm: RawPodMetrics,
+    container_limits: [domain.ContainerResourceLimits],
+) -> Option<domain.ResourceStats> {
+    let (ns, name) = match pm.metadata {
+        .Some(m) => {
+            let ns_v = m.ns.clone() ?? "default"
+            let n_v = m.name.clone() ?? ""
+            (if ns_v.is_empty() { "default" } else { ns_v }, n_v)
+        },
+        .None => return .None,
+    }
+    if name.is_empty() {
+        return .None
+    }
+    let cs = match pm.containers {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if cs.is_empty() {
+        return .None
+    }
+
+    let total_cpu_m: u64 = 0u64
+    let saw_cpu = false
+    let cpu_overflow = false
+    let total_mem: u64 = 0u64
+    let saw_mem = false
+    let mem_overflow = false
+
+    let total_mem_lim: u64 = 0u64
+    let all_mem_limited = !container_limits.is_empty()
+    let total_cpu_lim: u64 = 0u64
+    let all_cpu_limited = !container_limits.is_empty()
+
+    for c in cs {
+        let cname = c.name.clone() ?? ""
+        let c_mem_measured = false
+        let c_cpu_measured = false
+        if c.usage is .Some(u) {
+            if u.cpu is .Some(cpu_s) {
+                match domain.parse_kube_cpu_millicores(cpu_s) {
+                    .Some(m) => match domain.checked_add_u64(total_cpu_m, m) {
+                        .Some(sum) => {
+                            total_cpu_m = sum
+                            saw_cpu = true
+                            c_cpu_measured = true
+                        },
+                        .None => cpu_overflow = true,
+                    },
+                    .None => cpu_overflow = true,
+                }
+            }
+            if u.memory is .Some(mem_s) {
+                match domain.parse_kube_quantity_bytes(mem_s) {
+                    .Some(b) => match domain.checked_add_u64(total_mem, b) {
+                        .Some(sum) => {
+                            total_mem = sum
+                            saw_mem = true
+                            c_mem_measured = true
+                        },
+                        .None => mem_overflow = true,
+                    },
+                    .None => mem_overflow = true,
+                }
+            }
+        }
+        if !container_limits.is_empty() {
+            match lookup_container_limits(container_limits, cname) {
+                .Some((ml_opt, cl_opt)) => {
+                    if c_mem_measured {
+                        match ml_opt {
+                            .Some(ml) if ml > 0u64 => match domain.checked_add_u64(total_mem_lim, ml) {
+                                .Some(sum) => total_mem_lim = sum,
+                                .None => all_mem_limited = false,
+                            },
+                            _ => all_mem_limited = false,
+                        }
+                    }
+                    if c_cpu_measured {
+                        match cl_opt {
+                            .Some(cl) if cl > 0u64 => match domain.checked_add_u64(total_cpu_lim, cl) {
+                                .Some(sum) => total_cpu_lim = sum,
+                                .None => all_cpu_limited = false,
+                            },
+                            _ => all_cpu_limited = false,
+                        }
+                    }
+                },
+                .None => {
+                    if c_mem_measured { all_mem_limited = false }
+                    if c_cpu_measured { all_cpu_limited = false }
+                },
+            }
+        }
+    }
+
+    let final_cpu: Option<u64> = if saw_cpu && !cpu_overflow { .Some(total_cpu_m) } else { .None }
+    let final_mem: Option<u64> = if saw_mem && !mem_overflow { .Some(total_mem) } else { .None }
+    let final_cpu_lim: Option<u64> = if all_cpu_limited && final_cpu is .Some(_) && total_cpu_lim > 0u64 { .Some(total_cpu_lim) } else { .None }
+    let final_mem_lim: Option<u64> = if all_mem_limited && final_mem is .Some(_) && total_mem_lim > 0u64 { .Some(total_mem_lim) } else { .None }
+
+    let cpu_pct: Option<f64> = match (final_cpu, final_cpu_lim) {
+        (.Some(mc), .Some(lim)) => domain.compute_percent(mc, lim),
+        _ => .None,
+    }
+    let mem_pct: Option<f64> = match (final_mem, final_mem_lim) {
+        (.Some(mb), .Some(lim)) => domain.compute_percent(mb, lim),
+        _ => .None,
+    }
+    if final_cpu is .None && final_mem is .None {
+        return .None
+    }
+    .Some(domain.ResourceStats {
+        workload_id: "$ns/$name",
+        cpu_percent: cpu_pct,
+        cpu_millicores: final_cpu,
+        cpu_limit_millicores: final_cpu_lim,
+        memory_bytes: final_mem,
+        memory_limit_bytes: final_mem_lim,
+        memory_percent: mem_pct,
+        pids: .None,
+        source: "k8s-metrics",
+    })
+}
+
+pub fn decode_pod_metrics(
+    raw: [u8],
+    container_limits: [domain.ContainerResourceLimits],
+) -> domain.ResourceStats fails { Error } {
+    let parsed = try std.json.decode_bytes<RawPodMetrics>(raw)
+    let pm = match move parsed {
+        .Ok(v) => move v,
+        .Err(bad) => fail Error.Decode { detail: bad.format() },
+    }
+    match raw_pod_metrics_to_stats(pm, container_limits) {
+        .Some(st) => st,
+        .None => fail Error.Decode { detail: "empty or invalid PodMetrics payload" },
+    }
+}
+
+pub fn decode_pod_metrics_list(raw: [u8]) -> Vec<domain.ResourceStats> fails { Error } {
+    let parsed = try std.json.decode_bytes<RawPodMetricsList>(raw)
+    let list = match move parsed {
+        .Ok(v) => move v,
+        .Err(bad) => fail Error.Decode { detail: bad.format() },
+    }
+    let out: Vec<domain.ResourceStats> = []
+    if list.items is .Some(items) {
+        for pm in items {
+            if raw_pod_metrics_to_stats(pm, []) is .Some(st) {
+                out.push(st)
+            }
+        }
+    }
+    move out
+}
+
+// Returns .None gracefully when Metrics Server is not installed (404/503) or pod metrics are absent.
+pub fn get_pod_stats_with_limits(
+    id: str,
+    container_limits: [domain.ContainerResourceLimits],
+) -> Option<domain.ResourceStats>
+    needs { Transport }
+    fails { Error }
+{
+    let (ns, name) = parse_pod_ref(id)?
+    let expected_id = "$ns/$name"
+    let path = "/apis/metrics.k8s.io/v1beta1/namespaces/$ns/pods/$name"
+    let resp = Transport.request(http.Method.Get, path)?
+    if resp.status == 404u16 || resp.status == 503u16 {
+        return .None
+    }
+    check_status(resp, id)?
+    let st = decode_pod_metrics(resp.body, container_limits)?
+    if st.workload_id != expected_id {
+        fail Error.Decode {
+            detail: "metrics response pod '${st.workload_id}' did not match requested '$expected_id'",
+        }
+    }
+    .Some(st)
+}
+
+pub fn get_pod_stats(id: str) -> Option<domain.ResourceStats>
+    needs { Transport }
+    fails { Error }
+{
+    let limits: Vec<domain.ContainerResourceLimits> = match try inspect_workload(id, true) {
+        .Ok(d) => d.container_limits,
+        .Err(_) => [],
+    }
+    get_pod_stats_with_limits(id, limits)?
+}
+
+pub fn list_pod_stats() -> Vec<domain.ResourceStats>
+    needs { Transport }
+    fails { Error }
+{
+    let resp = Transport.request(http.Method.Get, "/apis/metrics.k8s.io/v1beta1/pods")?
+    if resp.status == 404u16 || resp.status == 503u16 {
+        return []
+    }
+    check_status(resp, "")?
+    let parsed = try std.json.decode_bytes<RawPodMetricsList>(resp.body)
+    let list = match move parsed {
+        .Ok(v) => move v,
+        .Err(bad) => fail Error.Decode { detail: bad.format() },
+    }
+    let detail_idx_by_id: Map<str, u64> = std.Map.new()
+    let all_details: Vec<domain.WorkloadDetail> = match try list_workload_details(true) {
+        .Ok(ds) => move ds,
+        .Err(_) => [],
+    }
+    for i in 0..all_details.len() {
+        detail_idx_by_id.insert(all_details[i].workload.id.clone(), i)
+    }
+    let out: Vec<domain.ResourceStats> = []
+    if list.items is .Some(items) {
+        for pm in items {
+            let pod_id = match pm.metadata {
+                .Some(m) => {
+                    let ns_v = m.ns.clone() ?? "default"
+                    let n_v = m.name.clone() ?? ""
+                    "${if ns_v.is_empty() { "default" } else { ns_v }}/$n_v"
+                },
+                .None => "",
+            }
+            let st_opt = match detail_idx_by_id.lookup(pod_id) {
+                .Some(dix) => raw_pod_metrics_to_stats(pm, all_details[dix].container_limits),
+                .None => raw_pod_metrics_to_stats(pm, []),
+            }
+            if st_opt is .Some(st) {
+                out.push(st)
+            }
+        }
+    }
+    move out
+}

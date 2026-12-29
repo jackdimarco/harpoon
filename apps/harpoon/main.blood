@@ -7,7 +7,7 @@ Usage:
   harpoon [--demo] [--k8s] [--socket PATH] [--k8s-url URL] [--json] <command> [args...]
 
 Commands:
-  ui [--topology] [--events]            Open the native GPU workstation (default)
+  ui [--topology] [--inspect|--events]  Open the native GPU workstation (default)
   ps [-a|--all]                         List Compose stacks or Kubernetes namespaces
   topology [-a|--all]                   Show scoped service dependency topology graph
   inspect <id> [--show-secrets]         Inspect container or pod config, mounts, networks, and env
@@ -15,6 +15,8 @@ Commands:
                                         Show parsed container or pod logs
   events [id] [--namespace NS] [--warnings]
                                         Show Kubernetes cluster, namespace, or pod events
+  stats <id> | --k8s stats [id]         Show live CPU and memory usage vs. limits
+  explain [id]                          Build a single-shot incident triage bundle (safe config, stats, topology, events, logs)
   diagnose                              Flag unhealthy, crashing, OOMKilled, or failing workloads
   start <id>                            Start a stopped Docker container
   stop <id>                             Stop a running Docker container
@@ -103,6 +105,8 @@ priv fn run_command(cfg: CliConfig) -> u8
         }
         let initial_tab = if cfg.rest.contains("--events") {
             workbench.BottomTab.Events
+        } else if cfg.rest.contains("--inspect") {
+            workbench.BottomTab.Inspect
         } else {
             workbench.BottomTab.Logs
         }
@@ -266,6 +270,67 @@ priv fn run_command(cfg: CliConfig) -> u8
                 std.sys.Stdio.write_out(body)?
                 0u8
             },
+            "stats" => {
+                if cfg.k8s {
+                    let items: Vec<domain.ResourceStats> = if !cfg.rest.is_empty() {
+                        if cfg.rest[0].is_empty() {
+                            std.sys.Stdio.eprintln("harpoon stats: pod id cannot be empty")
+                            return 2u8
+                        }
+                        match kube.get_pod_stats(cfg.rest[0])? {
+                            .Some(st) => [st],
+                            .None => [],
+                        }
+                    } else {
+                        kube.list_pod_stats()?
+                    }
+                    let body = if cfg.json {
+                        "${std.json.encode(items)}\n"
+                    } else {
+                        format_stats(items)
+                    }
+                    std.sys.Stdio.write_out(body)?
+                    0u8
+                } else {
+                    if cfg.rest.is_empty() || cfg.rest[0].is_empty() {
+                        std.sys.Stdio.eprintln("harpoon stats: pass a container id for Docker (to avoid N+1 1s stats sampling across every container)")
+                        return 2u8
+                    }
+                    let st = docker.get_stats(cfg.rest[0])?
+                    let body = if cfg.json {
+                        "${std.json.encode(st)}\n"
+                    } else {
+                        format_stats([st])
+                    }
+                    std.sys.Stdio.write_out(body)?
+                    0u8
+                }
+            },
+            "explain" => {
+                let id_opt: Option<str> = if cfg.rest.is_empty() {
+                    .None
+                } else {
+                    if cfg.rest[0].is_empty() {
+                        std.sys.Stdio.eprintln("harpoon explain: workload id cannot be empty")
+                        return 2u8
+                    }
+                    .Some(cfg.rest[0].clone())
+                }
+                let (is_err, bundle_opt, err_msg) = build_incident_bundle(id_opt, cfg.k8s)
+                if is_err {
+                    std.sys.Stdio.eprintln("harpoon explain: $err_msg")
+                    return 1u8
+                }
+                if bundle_opt is .Some(bundle) {
+                    let body = if cfg.json {
+                        "${std.json.encode(bundle)}\n"
+                    } else {
+                        format_incident_bundle(bundle)
+                    }
+                    std.sys.Stdio.write_out(body)?
+                }
+                0u8
+            },
             "start" => {
                 if cfg.k8s {
                     std.sys.Stdio.eprintln("harpoon: Kubernetes pods do not support start; use 'harpoon --k8s restart <ns/pod> --confirm'")
@@ -365,7 +430,7 @@ pub fn main() -> u8 {
         } else {
             let sock = cfg.socket_path.clone()
             let kurl = cfg.kube_url.clone()
-            provide { docker.Transport.UnixSocket(sock), kube.Transport.Http(kurl) } {
+            provide { std.tasks.PoolTasks, docker.Transport.UnixSocket(sock), kube.Transport.Http(kurl) } {
                 run_command(cfg)
             }
         }

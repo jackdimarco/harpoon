@@ -31,6 +31,8 @@ echo "==> smoke run (demo Docker mode)"
 /tmp/harpoon-build/harpoon --demo ps
 /tmp/harpoon-build/harpoon --demo diagnose
 /tmp/harpoon-build/harpoon --demo topology
+/tmp/harpoon-build/harpoon --demo stats b2c3d4e5f678
+/tmp/harpoon-build/harpoon --demo explain b2c3d4e5f678
 /tmp/harpoon-build/harpoon --demo logs b2c3d4e5f678 --errors
 
 echo "==> smoke run (demo Kubernetes mode)"
@@ -38,4 +40,6 @@ echo "==> smoke run (demo Kubernetes mode)"
 /tmp/harpoon-build/harpoon --demo --k8s diagnose
 /tmp/harpoon-build/harpoon --demo --k8s topology
 /tmp/harpoon-build/harpoon --demo --k8s events payments/fraud-scorer-8b3e1a-p4k8n
+/tmp/harpoon-build/harpoon --demo --k8s stats
+/tmp/harpoon-build/harpoon --demo --k8s explain
 /tmp/harpoon-build/harpoon --demo --k8s logs production/checkout-api-7f9b8c-xk2p9 --errors

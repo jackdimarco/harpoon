@@ -83,6 +83,9 @@ pub struct State {
     pub selected_uid: str,
     pub selected_container: str,
     pub selected_detail: Option<domain.WorkloadDetail>,
+    pub selected_stats: Option<domain.ResourceStats>,
+    pub stats_loaded: bool,
+    pub stats_note: str,
     pub logs: Vec<domain.LogLine>,
     pub logs_error: str,
     pub logs_newest_first: bool,
@@ -184,8 +187,64 @@ priv fn disarm_recreate(mut s: State) {
     s.confirm_recreate_uid = ""
 }
 
+priv fn ensure_stats_loaded(mut s: State) needs { docker.Transport, kube.Transport } {
+    if s.stats_loaded || s.selected_id.is_empty() || !s.connected {
+        return
+    }
+    match s.provider {
+        .Docker => {
+            let is_running = match selected_workload(s) {
+                .Some(w) => w.state == domain.WorkloadState.Running,
+                .None => false,
+            }
+            if !is_running {
+                s.selected_stats = .None
+                s.stats_note = "Container is not running"
+                s.stats_loaded = true
+                return
+            }
+            match try docker.get_stats(s.selected_id) {
+                .Ok(st) => {
+                    s.selected_stats = .Some(move st)
+                    s.stats_note = ""
+                    s.stats_loaded = true
+                },
+                .Err(err) => {
+                    s.selected_stats = .None
+                    s.stats_note = "Stats unavailable: $err"
+                },
+            }
+        },
+        .Kubernetes => {
+            let limits: Vec<domain.ContainerResourceLimits> = match s.selected_detail {
+                .Some(d) => d.container_limits.clone(),
+                .None => [],
+            }
+            match try kube.get_pod_stats_with_limits(s.selected_id, limits) {
+                .Ok(.Some(st)) => {
+                    s.selected_stats = .Some(move st)
+                    s.stats_note = ""
+                    s.stats_loaded = true
+                },
+                .Ok(.None) => {
+                    s.selected_stats = .None
+                    s.stats_note = "Metrics Server unavailable or pod has no active metrics"
+                    s.stats_loaded = true
+                },
+                .Err(err) => {
+                    s.selected_stats = .None
+                    s.stats_note = "Metrics query failed: $err"
+                },
+            }
+        },
+    }
+}
+
 pub fn load_selected_details(mut s: State) needs { docker.Transport, kube.Transport } {
     disarm_recreate(mut s)
+    s.selected_stats = .None
+    s.stats_loaded = false
+    s.stats_note = ""
     if s.selected_id.is_empty() {
         s.selected_uid = ""
         s.selected_container = ""
@@ -256,6 +315,9 @@ pub fn load_selected_details(mut s: State) needs { docker.Transport, kube.Transp
                 },
             }
         },
+    }
+    if s.bottom_tab == BottomTab.Inspect {
+        ensure_stats_loaded(mut s)
     }
 }
 
@@ -356,6 +418,9 @@ priv fn clear_on_disconnect(mut s: State, msg: str) {
     s.selected_uid = ""
     s.selected_container = ""
     s.selected_detail = .None
+    s.selected_stats = .None
+    s.stats_loaded = false
+    s.stats_note = ""
     s.logs = []
     s.logs_error = ""
     s.events = []
@@ -413,6 +478,9 @@ pub fn State.load(
         selected_uid: "",
         selected_container: "",
         selected_detail: .None,
+        selected_stats: .None,
+        stats_loaded: false,
+        stats_note: "",
         logs: [],
         logs_error: "",
         logs_newest_first: false,
@@ -596,6 +664,9 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                 s.bottom_tab = BottomTab.Logs
             } else {
                 s.bottom_tab = tab
+                if s.bottom_tab == BottomTab.Inspect {
+                    ensure_stats_loaded(mut s)
+                }
             }
         },
         .ToggleErrorsOnly => {

@@ -114,3 +114,57 @@ test "docker log and error decoders strip ANSI escapes from timestamp prefixes a
     let err_msg = decode_api_error_message(std.bytes.of_str(r#"{"message":"\u001b[31mboom\u001b[0m\nline2"}"#))
     assert err_msg == "boom line2"
 }
+
+test "docker stats decoder follows cgroup inactive_file accounting and computes CPU percentage" {
+    let raw = r#"{
+  "cpu_stats": {"cpu_usage": {"total_usage": 2620000000}, "system_cpu_usage": 100000000000, "online_cpus": 4},
+  "precpu_stats": {"cpu_usage": {"total_usage": 2000000000}, "system_cpu_usage": 90000000000, "online_cpus": 4},
+  "memory_stats": {"usage": 469762048, "limit": 536870912, "stats": {"inactive_file": 33554432}},
+  "pids_stats": {"current": 48}
+}"#
+    let st = decode_container_stats("b2c3d4e5f678", std.bytes.of_str(raw))?
+    assert st.cpu_percent == .Some(24.8)
+    assert st.memory_bytes == .Some(436_207_616u64)
+    assert st.memory_limit_bytes == .Some(536_870_912u64)
+    assert st.pids == .Some(48u64)
+
+    // cgroup v1: total_inactive_file takes precedence over inactive_file; generic cache is ignored.
+    let v1_raw = r#"{
+  "memory_stats": {
+    "usage": 500000000,
+    "limit": 512000000,
+    "stats": {"total_inactive_file": 150000000, "inactive_file": 10000000, "cache": 400000000}
+  }
+}"#
+    let v1 = decode_container_stats("v1", std.bytes.of_str(v1_raw))?
+    assert v1.memory_bytes == .Some(350_000_000u64)
+
+    let cache_only_raw = r#"{
+  "memory_stats": {
+    "usage": 500000000,
+    "limit": 512000000,
+    "stats": {"inactive_file": 0, "cache": 400000000}
+  }
+}"#
+    let cache_only = decode_container_stats("c1", std.bytes.of_str(cache_only_raw))?
+    assert cache_only.memory_bytes == .Some(500_000_000u64)
+
+    // When inactive_file >= usage, Docker reports raw usage rather than 0.
+    let excess_raw = r#"{"memory_stats": {"usage": 1000, "limit": 2000, "stats": {"inactive_file": 2000}}}"#
+    let excess = decode_container_stats("e1", std.bytes.of_str(excess_raw))?
+    assert excess.memory_bytes == .Some(1000u64)
+
+    // Missing usage reports .None rather than 0B.
+    let empty_st = decode_container_stats("empty", std.bytes.of_str(r#"{"memory_stats":{}}"#))?
+    assert empty_st.memory_bytes is .None
+
+    // GET reads stay bounded at 5s headers while POST stop/restart allows Docker's 10s+ grace period.
+    assert docker_request_timeout(http.Method.Get).headers_ms == 5_000u64
+    assert docker_request_timeout(http.Method.Post).headers_ms >= 30_000u64
+
+    provide { Transport.Sim } {
+        let sim_st = get_stats("d4e5f6789012")?
+        assert domain.is_memory_pressure(sim_st)
+        assert (try get_stats("abc/json?")) is .Err(_)
+    }
+}

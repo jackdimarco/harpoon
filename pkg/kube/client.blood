@@ -109,9 +109,16 @@ pub fn inspect_workload(id: str, redact_secrets: bool) -> domain.WorkloadDetail
     fails { Error }
 {
     let (ns, name) = parse_pod_ref(id)?
+    let expected_id = "$ns/$name"
     let resp = Transport.request(http.Method.Get, "/api/v1/namespaces/$ns/pods/$name")?
     check_status(resp, id)?
-    decode_pod_detail(resp.body, redact_secrets)?
+    let detail = decode_pod_detail(resp.body, redact_secrets)?
+    if detail.workload.id != expected_id {
+        fail Error.Decode {
+            detail: "pod inspect response '${detail.workload.id}' did not match requested '$expected_id'",
+        }
+    }
+    detail
 }
 
 pub fn tail_logs_container(id: str, container: str, tail: u64) -> Vec<domain.LogLine>

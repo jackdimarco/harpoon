@@ -114,11 +114,9 @@ pub fn diagnose(all: bool) -> Vec<domain.HealthIssue>
     domain.diagnose_workloads(workloads)
 }
 
-pub fn build_topology(all: bool) -> domain.TopologyGraph
+pub fn build_topology_from_workloads(workloads: [domain.Workload]) -> domain.TopologyGraph
     needs { Transport }
-    fails { Error }
 {
-    let workloads = list_workloads(all)?
     let details: Vec<domain.WorkloadDetail> = []
     for w in workloads {
         match try inspect_workload(w.id, true) {
@@ -150,4 +148,12 @@ pub fn build_topology(all: bool) -> domain.TopologyGraph
         }
     }
     domain.build_topology(details)
+}
+
+pub fn build_topology(all: bool) -> domain.TopologyGraph
+    needs { Transport }
+    fails { Error }
+{
+    let workloads = list_workloads(all)?
+    build_topology_from_workloads(workloads)
 }

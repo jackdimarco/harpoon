@@ -1,18 +1,18 @@
 # Harpoon
 
-A fast, zero-bloat native GPU workstation for Docker, Compose, and Kubernetes, written in [Blood](https://github.com/anomalyco/blood).
+A fast, zero-bloat native GPU diagnostic workstation for Docker, Compose, and Kubernetes, written in [Blood](https://github.com/anomalyco/blood).
 
-Built to replace sluggish multi-gigabyte Electron dashboards (Docker Desktop, Lens Desktop) with sub-100ms startup, 120 FPS virtualized log streaming, live Docker/Kubernetes provider switching, and safe read-only MCP tools for coding agents.
+Designed as a lightweight (~2.5 MB) native companion to your local Docker daemon and `kubectl` clusters: jump straight to unhealthy containers or failing Kubernetes pods, trace scoped service config references on a GPU Bezier topology map, inspect scrubbed config and scrollable logs, and expose the same read-only evidence to coding agents over MCP.
 
 ## Architecture
 
 Harpoon is structured as a Blood workspace with strict capability boundaries:
 
-- `pkg/domain` (`caps: []`): Pure, runtime-agnostic domain model (`Workload`, `Stack`, `PortMapping`, `NetworkEndpoint`, `LogLine`, `HealthIssue`) shared across Docker, Compose, and Kubernetes providers.
-- `pkg/docker`: Pure-Blood Docker Engine API client built on `service docker.Transport`, with `Transport.UnixSocket` (`/var/run/docker.sock`) and `Transport.Sim` (deterministic simulation and demo mode).
-- `pkg/kube`: Pure-Blood Kubernetes API client built on `service kube.Transport`, with `Transport.Http` (via localhost `kubectl proxy` to delegate TLS and cloud auth to `kubectl`) and `Transport.Sim` (reproducing `CrashLoopBackOff`, `OOMKilled`, and `ImagePullBackOff` pods).
-- `pkg/workbench`: 120 FPS native GPU desktop UI built on Blood's `pkg/ui` (Metal on macOS, Vulkan via `wgpu-native` on Linux/WSLg) with an Elm-style state machine, virtualized logs, and live Docker/Kubernetes switching.
-- `apps/harpoon`: Single unified native binary serving the desktop GPU UI (`harpoon ui`), CLI (`ps`, `inspect`, `logs`, `diagnose`, `start`, `stop`, `restart`), and read-only stdio MCP server (`harpoon mcp`) with automatic secret redaction.
+- `pkg/domain` (`caps: []`): Pure, runtime-agnostic domain model (`Workload`, `Stack`, `PortMapping`, `NetworkEndpoint`, `LogLine`, `HealthIssue`, `TopologyGraph`), URL/command/env secret scrubbing, and scoped config-reference topology inference.
+- `pkg/docker`: Pure-Blood Docker Engine API client built on `service docker.Transport` (`Transport.UnixSocket` over `/var/run/docker.sock` and deterministic `Transport.Sim`), with strict container-reference validation and 8-byte multiplexed log frame decoding.
+- `pkg/kube`: Pure-Blood Kubernetes API client built on `service kube.Transport` (`Transport.Http` restricted to loopback `kubectl proxy` so `kubectl` handles all TLS and cloud auth, plus `Transport.Sim`), supporting multi-container pods, `initContainers`, `ownerReferences`-guarded pod recreation, and single-request `PodList` topology.
+- `pkg/workbench`: Native GPU desktop UI built on Blood's `pkg/ui` (Metal on macOS, Vulkan via `wgpu-native` on Linux/WSLg) with an Elm-style state machine, scrollable log viewer, GPU Bezier topology map, and live Docker/Kubernetes switching.
+- `apps/harpoon`: Unified native binary serving the desktop GPU UI (`harpoon ui`), CLI (`ps`, `topology`, `inspect`, `logs`, `diagnose`, `start`, `stop`, `restart`), and read-only stdio MCP server (`harpoon mcp`) with env-key-only inspection and fail-closed provider binding.
 
 ## Quickstart (Linux / WSL2 / macOS)
 
@@ -22,16 +22,18 @@ Requirements: Blood `0.0.26`, Clang 19+ (on Linux for `pkg/ui`), and `wgpu-nativ
 ./scripts/verify.sh
 ```
 
-Try the simulated Docker and Kubernetes environments without a running daemon or cluster:
+Explore the deterministic simulated Docker and Kubernetes environments without a running daemon or cluster:
 
 ```sh
-# Open the native GPU workstation in simulated Docker or Kubernetes mode
+# Open the native GPU workstation in simulated Docker or Kubernetes mode (List or Topology)
 /tmp/harpoon-build/harpoon --demo ui
-/tmp/harpoon-build/harpoon --demo --k8s ui
+/tmp/harpoon-build/harpoon --demo ui --topology
+/tmp/harpoon-build/harpoon --demo --k8s ui --topology
 
-# CLI inspection and diagnostics
+# CLI inspection, topology, and diagnostics
 /tmp/harpoon-build/harpoon --demo ps
 /tmp/harpoon-build/harpoon --demo --k8s diagnose
+/tmp/harpoon-build/harpoon --demo --k8s topology
 
 # Connect to a live Kubernetes cluster (in another terminal: kubectl proxy)
 /tmp/harpoon-build/harpoon --k8s ui

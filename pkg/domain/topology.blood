@@ -1,0 +1,367 @@
+namespace domain
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TopoTier {
+    Edge,
+    Service,
+    Data,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TopoEdgeKind {
+    Dependency,
+    SharedNetwork,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TopoNode {
+    pub workload_id: str,
+    pub name: str,
+    pub subtitle: str,
+    pub stack: str,
+    pub tier: TopoTier,
+    pub state: WorkloadState,
+    pub health: HealthStatus,
+    pub status_text: str,
+    pub ports_summary: str,
+    pub network_label: str,
+    pub ready_containers: u64,
+    pub total_containers: u64,
+    pub restart_count: Option<u64>,
+    pub is_unhealthy: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TopoEdge {
+    pub from_id: str,
+    pub to_id: str,
+    pub kind: TopoEdgeKind,
+    pub label: str,
+    pub unhealthy: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TopologyGraph {
+    pub nodes: Vec<TopoNode>,
+    pub edges: Vec<TopoEdge>,
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn is_host_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+        || b == '.'
+}
+
+priv fn is_digits_only(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn classify_tier(w: Workload) -> TopoTier {
+    let hay = "${ascii_lower(w.name)} ${ascii_lower(w.image)}"
+    if hay.contains("postgres")
+        || hay.contains("mysql")
+        || hay.contains("mariadb")
+        || hay.contains("redis")
+        || hay.contains("valkey")
+        || hay.contains("mongo")
+        || hay.contains("kafka")
+        || hay.contains("rabbit")
+        || hay.contains("nats")
+        || hay.contains("clickhouse")
+        || hay.contains("minio")
+        || hay.contains("elastic")
+    {
+        return .Data
+    }
+    for p in w.ports {
+        if p.container_port == 5432u16
+            || p.container_port == 6379u16
+            || p.container_port == 3306u16
+            || p.container_port == 27017u16
+            || p.container_port == 9092u16
+        {
+            return .Data
+        }
+    }
+    if hay.contains("web")
+        || hay.contains("frontend")
+        || hay.contains("nginx")
+        || hay.contains("caddy")
+        || hay.contains("traefik")
+        || hay.contains("ingress")
+        || hay.contains("gateway")
+        || hay.contains("proxy")
+    {
+        return .Edge
+    }
+    .Service
+}
+
+priv fn format_network_label(w: Workload) -> str {
+    if w.networks.is_empty() {
+        return "-"
+    }
+    let first = w.networks[0]
+    if first.ip_address.is_empty() {
+        first.network_name.clone()
+    } else {
+        "${first.network_name} (${first.ip_address})"
+    }
+}
+
+priv fn split_env_entry(entry: str) -> (str, str) {
+    let eq = try entry.find("=")
+    match eq {
+        .Ok(pos) if pos > 0 => {
+            let key = entry[0..pos].clone()
+            let val = if pos + 1 < entry.len() {
+                entry[pos + 1..entry.len()].clone()
+            } else {
+                ""
+            }
+            (key, val)
+        },
+        _ => ("", ""),
+    }
+}
+
+priv fn is_host_key(key: str) -> bool {
+    let lower = ascii_lower(key)
+    lower.ends_with("_host")
+        || lower.ends_with("_addr")
+        || lower.ends_with("_endpoint")
+        || lower.ends_with("_url")
+        || lower.ends_with("_uri")
+        || lower == "host"
+}
+
+priv fn extract_host_from_env(key: str, raw_val: str) -> Option<str> {
+    if raw_val.is_empty() || raw_val == "<redacted>" || raw_val.starts_with("<from ") {
+        return .None
+    }
+    let val = ascii_lower(raw_val)
+    let scheme = try val.find("://")
+    if scheme is .Ok(sp) {
+        let start = sp + 3u64
+        let end = val.len()
+        for i in start..val.len() {
+            let b = val.byte(i)
+            if b == '/' || b == '?' || b == '#' {
+                end = i
+                break
+            }
+        }
+        let authority = val[start..end].clone()
+        let host_port = match try authority.find("@") {
+            .Ok(at) if at + 1 < authority.len() => authority[at + 1..authority.len()].clone(),
+            _ => authority,
+        }
+        let host = match try host_port.find(":") {
+            .Ok(colon) => host_port[0..colon].clone(),
+            .Err(_) => host_port,
+        }
+        if !host.is_empty() && host != "localhost" && host != "127.0.0.1" && host != "0.0.0.0" {
+            return .Some(host)
+        }
+        return .None
+    }
+
+    let colon = try val.find(":")
+    if colon is .Ok(c) && c > 0 && c + 1 < val.len() {
+        let host = val[0..c].clone()
+        let port = val[c + 1..val.len()].clone()
+        let valid_host = for i in 0..host.len() {
+            if !is_host_char(host.byte(i)) {
+                break false
+            }
+        } else {
+            true
+        }
+        if valid_host && is_digits_only(port) && host != "localhost" && host != "127.0.0.1" {
+            return .Some(host)
+        }
+    }
+
+    if is_host_key(key) {
+        let valid_host = for i in 0..val.len() {
+            if !is_host_char(val.byte(i)) {
+                break false
+            }
+        } else {
+            true
+        }
+        if valid_host && !val.is_empty() && val != "localhost" && val != "127.0.0.1" {
+            return .Some(val)
+        }
+    }
+
+    .None
+}
+
+priv fn split_kube_dns_host(host: str) -> Option<(str, str)> {
+    let svc_idx = try host.find(".svc")
+    match svc_idx {
+        .Ok(pos) if pos > 0 => {
+            let prefix = host[0..pos].clone()
+            let dot = try prefix.find(".")
+            match dot {
+                .Ok(d) if d > 0 && d + 1 < prefix.len() => {
+                    .Some((prefix[0..d].clone(), prefix[d + 1..prefix.len()].clone()))
+                },
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn shares_docker_network(a: Workload, b: Workload) -> bool {
+    for na in a.networks {
+        if na.is_node_placement || na.network_name.is_empty() || na.network_name == "bridge" {
+            continue
+        }
+        for nb in b.networks {
+            if !nb.is_node_placement && na.network_name == nb.network_name {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn same_stack(a: Workload, b: Workload) -> bool {
+    match (a.stack, b.stack) {
+        (.Some(sa), .Some(sb)) => !sa.is_empty() && sa == sb,
+        _ => false,
+    }
+}
+
+priv fn workload_matches_host_token(w: Workload, host: str) -> bool {
+    if ascii_lower(w.name) == host {
+        return true
+    }
+    if w.service_name is .Some(svc) && ascii_lower(svc) == host {
+        return true
+    }
+    for net in w.networks {
+        for alias in net.aliases {
+            if ascii_lower(alias) == host {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn edge_exists(edges: [TopoEdge], from_id: str, to_id: str) -> bool {
+    for e in edges {
+        if e.from_id == from_id && e.to_id == to_id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn build_topology(details: [WorkloadDetail]) -> TopologyGraph {
+    let nodes: Vec<TopoNode> = []
+    for d in details {
+        let w = d.workload
+        let stack_name = match w.stack {
+            .Some(s) if !s.is_empty() => s.clone(),
+            _ => "standalone",
+        }
+        let subtitle = match w.service_name {
+            .Some(svc) if !svc.is_empty() => "$stack_name / $svc",
+            _ => stack_name.clone(),
+        }
+        nodes.push(TopoNode {
+            workload_id: w.id.clone(),
+            name: w.name.clone(),
+            subtitle,
+            stack: stack_name,
+            tier: classify_tier(w),
+            state: w.state,
+            health: w.health,
+            status_text: w.status_text.clone(),
+            ports_summary: format_ports_compact(w.ports),
+            network_label: format_network_label(w),
+            ready_containers: w.ready_containers,
+            total_containers: w.total_containers,
+            restart_count: match w.restart_count {
+                .Some(r) => .Some(r),
+                .None => .Some(d.restart_count),
+            },
+            is_unhealthy: is_workload_unhealthy(w),
+        })
+    }
+    nodes.sort_by { a, b => a.name.cmp(b.name) }
+
+    let edges: Vec<TopoEdge> = []
+
+    for src in details {
+        let src_w = src.workload
+        for env_entry in src.env {
+            let (key, raw_val) = split_env_entry(env_entry)
+            if extract_host_from_env(key, raw_val) is .Some(host) {
+                let kube_target = split_kube_dns_host(host)
+                for dst in details {
+                    let dst_w = dst.workload
+                    if src_w.id == dst_w.id || edge_exists(edges, src_w.id, dst_w.id) {
+                        continue
+                    }
+                    let matched = match kube_target {
+                        .Some((svc_name, target_ns)) => {
+                            let ns_ok = match dst_w.stack {
+                                .Some(ns) => ascii_lower(ns) == target_ns,
+                                .None => false,
+                            }
+                            ns_ok && workload_matches_host_token(dst_w, svc_name)
+                        },
+                        .None => {
+                            let scoped = shares_docker_network(src_w, dst_w) || same_stack(src_w, dst_w)
+                            scoped && workload_matches_host_token(dst_w, host)
+                        },
+                    }
+                    if matched {
+                        edges.push(TopoEdge {
+                            from_id: src_w.id.clone(),
+                            to_id: dst_w.id.clone(),
+                            kind: .Dependency,
+                            label: key.clone(),
+                            unhealthy: is_workload_unhealthy(dst_w),
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    TopologyGraph {
+        nodes: move nodes,
+        edges: move edges,
+    }
+}

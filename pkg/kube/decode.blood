@@ -6,10 +6,18 @@ priv struct RawKubeError {
 }
 
 @derive(std.Json)
+priv struct RawOwnerRef {
+    pub kind: str = "",
+    pub name: str = "",
+    pub controller: bool = false,
+}
+
+@derive(std.Json)
 priv struct RawMetadata {
     pub name: str = "",
     @std.Json(rename: "namespace") pub ns: str = "default",
-    pub labels: Map<str, str> = Map.new(),
+    pub labels: Option<Map<str, str>> = .None,
+    @std.Json(rename: "ownerReferences") pub owner_references: Option<Vec<RawOwnerRef>> = .None,
 }
 
 @derive(std.Json)
@@ -19,9 +27,22 @@ priv struct RawContainerPort {
 }
 
 @derive(std.Json)
+priv struct RawKeyRef {
+    pub name: str = "",
+    pub key: str = "",
+}
+
+@derive(std.Json)
+priv struct RawEnvVarSource {
+    @std.Json(rename: "secretKeyRef") pub secret_key_ref: Option<RawKeyRef> = .None,
+    @std.Json(rename: "configMapKeyRef") pub config_map_key_ref: Option<RawKeyRef> = .None,
+}
+
+@derive(std.Json)
 priv struct RawEnvVar {
     pub name: str = "",
     pub value: str = "",
+    @std.Json(rename: "valueFrom") pub value_from: Option<RawEnvVarSource> = .None,
 }
 
 @derive(std.Json)
@@ -35,16 +56,18 @@ priv struct RawVolumeMount {
 priv struct RawContainerSpec {
     pub name: str = "",
     pub image: str = "",
-    pub ports: Vec<RawContainerPort> = [],
-    pub command: Vec<str> = [],
-    pub env: Vec<RawEnvVar> = [],
-    @std.Json(rename: "volumeMounts") pub volume_mounts: Vec<RawVolumeMount> = [],
+    pub ports: Option<Vec<RawContainerPort>> = .None,
+    pub command: Option<Vec<str>> = .None,
+    pub args: Option<Vec<str>> = .None,
+    pub env: Option<Vec<RawEnvVar>> = .None,
+    @std.Json(rename: "volumeMounts") pub volume_mounts: Option<Vec<RawVolumeMount>> = .None,
 }
 
 @derive(std.Json)
 priv struct RawPodSpec {
     @std.Json(rename: "nodeName") pub node_name: str = "",
-    pub containers: Vec<RawContainerSpec> = [],
+    @std.Json(rename: "initContainers") pub init_containers: Option<Vec<RawContainerSpec>> = .None,
+    pub containers: Option<Vec<RawContainerSpec>> = .None,
 }
 
 @derive(std.Json)
@@ -80,7 +103,8 @@ priv struct RawPodStatus {
     pub phase: str = "",
     @std.Json(rename: "podIP") pub pod_ip: str = "",
     @std.Json(rename: "startTime") pub start_time: str = "",
-    @std.Json(rename: "containerStatuses") pub container_statuses: Vec<RawContainerStatus> = [],
+    @std.Json(rename: "initContainerStatuses") pub init_container_statuses: Option<Vec<RawContainerStatus>> = .None,
+    @std.Json(rename: "containerStatuses") pub container_statuses: Option<Vec<RawContainerStatus>> = .None,
 }
 
 @derive(std.Json)
@@ -92,84 +116,238 @@ priv struct RawPod {
 
 @derive(std.Json)
 priv struct RawPodList {
-    pub items: Vec<RawPod> = [],
+    pub items: Option<Vec<RawPod>> = .None,
 }
 
-priv fn pod_state_and_health(status: RawPodStatus) -> (domain.WorkloadState, domain.HealthStatus, str, u64, i64, bool, str) {
-    let restarts: u64 = 0
+priv struct PodSummaryEval {
+    pub state: domain.WorkloadState,
+    pub health: domain.HealthStatus,
+    pub status_text: str,
+    pub ready_count: u64,
+    pub total_count: u64,
+    pub restarts: u64,
+    pub exit_code: i64,
+    pub has_exit_code: bool,
+    pub oom_killed: bool,
+    pub err_msg: str,
+    pub focus_container: str,
+}
+
+priv fn is_fatal_waiting_reason(reason: str) -> bool {
+    reason == "ImagePullBackOff"
+        || reason == "ErrImagePull"
+        || reason == "InvalidImageName"
+        || reason == "CreateContainerError"
+        || reason == "CreateContainerConfigError"
+        || reason == "RunContainerError"
+}
+
+priv fn eval_container_severity(cs: RawContainerStatus, is_init: bool) -> (u8, domain.WorkloadState, domain.HealthStatus, str, i64, bool, bool, str) {
     let exit_code: i64 = 0
-    let oom_killed = false
-    let err_msg = ""
+    let has_exit = false
+    let oom = false
+    let msg = ""
+    if cs.last_state.terminated is .Some(last_t) {
+        exit_code = last_t.exit_code
+        has_exit = true
+        if last_t.reason == "OOMKilled" {
+            oom = true
+        }
+    }
+    let prefix = if is_init { "Init:" } else { "" }
+    if cs.state.waiting is .Some(w) && !w.reason.is_empty() {
+        msg = w.message.clone()
+        if w.reason == "CrashLoopBackOff" {
+            return (4u8, .Restarting, .Unhealthy, "${prefix}CrashLoopBackOff (${cs.restart_count} restarts)", exit_code, has_exit, oom, msg)
+        }
+        if is_fatal_waiting_reason(w.reason) {
+            return (4u8, .Dead, .Unhealthy, "${prefix}${w.reason}", exit_code, has_exit, oom, msg)
+        }
+        return (2u8, .Created, .Starting, "${prefix}${w.reason}", exit_code, has_exit, oom, msg)
+    }
+    if cs.state.terminated is .Some(t) {
+        exit_code = t.exit_code
+        has_exit = true
+        if t.reason == "OOMKilled" {
+            return (4u8, .Exited, .Unhealthy, "${prefix}OOMKilled (exit 137)", exit_code, true, true, t.message.clone())
+        }
+        if t.exit_code == 0i64 {
+            return (0u8, .Exited, .None, "Completed (0)", 0i64, true, false, "")
+        }
+        return (3u8, .Exited, .Unhealthy, "${prefix}Error (exit ${t.exit_code})", exit_code, true, oom, t.message.clone())
+    }
+    if cs.ready {
+        (0u8, .Running, .Healthy, "Running (ready)", exit_code, has_exit, oom, msg)
+    } else {
+        (1u8, .Running, .Starting, "Running (not ready)", exit_code, has_exit, oom, msg)
+    }
+}
 
-    if !status.container_statuses.is_empty() {
-        let cs = status.container_statuses[0]
-        restarts = cs.restart_count
-        if cs.last_state.terminated is .Some(last_t) {
-            exit_code = last_t.exit_code
-            if last_t.reason == "OOMKilled" {
-                oom_killed = true
+priv fn evaluate_pod_status(pod: RawPod) -> PodSummaryEval {
+    let init_statuses = match pod.status.init_container_statuses {
+        .Some(v) => v,
+        .None => [],
+    }
+    let app_statuses = match pod.status.container_statuses {
+        .Some(v) => v,
+        .None => [],
+    }
+    let app_specs = match pod.spec.containers {
+        .Some(v) => v,
+        .None => [],
+    }
+
+    let total_count = if !app_specs.is_empty() {
+        app_specs.len()
+    } else if !app_statuses.is_empty() {
+        app_statuses.len()
+    } else {
+        1u64
+    }
+    let ready_count: u64 = 0u64
+    let restarts: u64 = 0u64
+    let worst_rank: u8 = 0u8
+    let worst_state = domain.WorkloadState.Unknown
+    let worst_health = domain.HealthStatus.None
+    let worst_text = ""
+    let worst_exit: i64 = 0i64
+    let worst_has_exit = false
+    let worst_oom = false
+    let worst_msg = ""
+    let focus_container = if !app_specs.is_empty() { app_specs[0].name.clone() } else { "" }
+
+    for cs in init_statuses {
+        restarts += cs.restart_count
+        let (rank, st, h, txt, ec, has_ec, oom, msg) = eval_container_severity(cs, true)
+        if rank > worst_rank {
+            worst_rank = rank
+            worst_state = st
+            worst_health = h
+            worst_text = txt
+            worst_exit = ec
+            worst_has_exit = has_ec
+            worst_oom = oom
+            worst_msg = msg
+            if !cs.name.is_empty() {
+                focus_container = cs.name.clone()
             }
-        }
-        if cs.state.waiting is .Some(w) && !w.reason.is_empty() {
-            err_msg = w.message.clone()
-            if w.reason == "CrashLoopBackOff" {
-                return (.Restarting, .Unhealthy, "CrashLoopBackOff (${restarts} restarts)", restarts, exit_code, oom_killed, err_msg)
-            }
-            if w.reason == "ImagePullBackOff" || w.reason == "ErrImagePull" || w.reason == "CreateContainerConfigError" {
-                return (.Dead, .Unhealthy, w.reason.clone(), restarts, exit_code, oom_killed, err_msg)
-            }
-            return (.Created, .Starting, w.reason.clone(), restarts, exit_code, oom_killed, err_msg)
-        }
-        if cs.state.terminated is .Some(t) {
-            exit_code = t.exit_code
-            if t.reason == "OOMKilled" {
-                oom_killed = true
-                return (.Exited, .Unhealthy, "OOMKilled (exit 137)", restarts, exit_code, true, t.message.clone())
-            }
-            if t.exit_code == 0i64 {
-                return (.Exited, .None, "Completed (0)", restarts, 0i64, false, "")
-            }
-            return (.Exited, .Unhealthy, "Error (exit ${t.exit_code})", restarts, exit_code, oom_killed, t.message.clone())
-        }
-        if status.phase == "Running" {
-            let health = if cs.ready { domain.HealthStatus.Healthy } else { domain.HealthStatus.Starting }
-            let txt = if cs.ready { "Running (ready)" } else { "Running (not ready)" }
-            return (.Running, health, txt, restarts, exit_code, oom_killed, err_msg)
         }
     }
 
-    match status.phase {
-        "Running" => (.Running, .Healthy, "Running", restarts, exit_code, oom_killed, err_msg),
-        "Pending" => (.Created, .Starting, "Pending", restarts, exit_code, oom_killed, err_msg),
-        "Succeeded" => (.Exited, .None, "Succeeded (0)", restarts, 0i64, false, err_msg),
-        "Failed" => (.Exited, .Unhealthy, "Failed (1)", restarts, 1i64, oom_killed, err_msg),
-        _ => (.Unknown, .None, status.phase.clone(), restarts, exit_code, oom_killed, err_msg),
+    for cs in app_statuses {
+        restarts += cs.restart_count
+        if cs.ready {
+            ready_count += 1u64
+        }
+        let (rank, st, h, txt, ec, has_ec, oom, msg) = eval_container_severity(cs, false)
+        if rank > worst_rank {
+            worst_rank = rank
+            worst_state = st
+            worst_health = h
+            worst_text = txt
+            worst_exit = ec
+            worst_has_exit = has_ec
+            worst_oom = oom
+            worst_msg = msg
+            if !cs.name.is_empty() {
+                focus_container = cs.name.clone()
+            }
+        }
     }
+
+    if worst_rank > 0u8 {
+        return PodSummaryEval {
+            state: worst_state,
+            health: worst_health,
+            status_text: worst_text,
+            ready_count,
+            total_count,
+            restarts,
+            exit_code: worst_exit,
+            has_exit_code: worst_has_exit,
+            oom_killed: worst_oom,
+            err_msg: worst_msg,
+            focus_container,
+        }
+    }
+
+    if !app_statuses.is_empty() && pod.status.phase == "Running" {
+        let all_ready = ready_count >= total_count
+        return PodSummaryEval {
+            state: .Running,
+            health: if all_ready { .Healthy } else { .Starting },
+            status_text: if all_ready { "Running (${ready_count}/${total_count})" } else { "Running (${ready_count}/${total_count} ready)" },
+            ready_count,
+            total_count,
+            restarts,
+            exit_code: 0i64,
+            has_exit_code: false,
+            oom_killed: false,
+            err_msg: "",
+            focus_container,
+        }
+    }
+
+    match pod.status.phase {
+        "Running" => PodSummaryEval { state: .Running, health: .Healthy, status_text: "Running", ready_count: total_count, total_count, restarts, exit_code: 0i64, has_exit_code: false, oom_killed: false, err_msg: "", focus_container },
+        "Pending" => PodSummaryEval { state: .Created, health: .Starting, status_text: "Pending", ready_count: 0u64, total_count, restarts, exit_code: 0i64, has_exit_code: false, oom_killed: false, err_msg: "", focus_container },
+        "Succeeded" => PodSummaryEval { state: .Exited, health: .None, status_text: "Succeeded (0)", ready_count: 0u64, total_count, restarts, exit_code: 0i64, has_exit_code: true, oom_killed: false, err_msg: "", focus_container },
+        "Failed" => PodSummaryEval { state: .Exited, health: .Unhealthy, status_text: "Failed (1)", ready_count: 0u64, total_count, restarts, exit_code: 1i64, has_exit_code: true, oom_killed: false, err_msg: "", focus_container },
+        _ => PodSummaryEval { state: .Unknown, health: .None, status_text: pod.status.phase.clone(), ready_count, total_count, restarts, exit_code: 0i64, has_exit_code: false, oom_killed: false, err_msg: "", focus_container },
+    }
+}
+
+priv fn is_recreating_controller_kind(kind: str) -> bool {
+    kind == "ReplicaSet"
+        || kind == "StatefulSet"
+        || kind == "DaemonSet"
+        || kind == "ReplicationController"
+        || kind == "Job"
+}
+
+priv fn pod_managed_by(meta: RawMetadata) -> Option<str> {
+    if meta.owner_references is .Some(refs) {
+        for r in refs {
+            if r.controller && is_recreating_controller_kind(r.kind) {
+                return .Some(r.kind.clone())
+            }
+        }
+    }
+    .None
 }
 
 priv fn pod_to_workload(pod: RawPod) -> domain.Workload {
     let ns = if pod.metadata.ns.is_empty() { "default" } else { pod.metadata.ns.clone() }
     let name = pod.metadata.name.clone()
     let id = "$ns/$name"
-    let image = if !pod.spec.containers.is_empty() {
-        pod.spec.containers[0].image.clone()
+    let containers = match pod.spec.containers {
+        .Some(c) => c,
+        .None => [],
+    }
+    let image = if !containers.is_empty() {
+        containers[0].image.clone()
     } else {
         ""
     }
-    let service_name: Option<str> = match pod.metadata.labels.lookup("app") {
-        .Some(v) => .Some(v),
-        .None => pod.metadata.labels.lookup("app.kubernetes.io/name"),
+    let service_name: Option<str> = match pod.metadata.labels {
+        .Some(lbls) => match lbls.lookup("app") {
+            .Some(v) => .Some(v),
+            .None => lbls.lookup("app.kubernetes.io/name"),
+        },
+        .None => .None,
     }
-    let (state, health, status_text, _, _, _, _) = pod_state_and_health(pod.status)
+    let eval = evaluate_pod_status(pod)
     let ports: Vec<domain.PortMapping> = []
-    if !pod.spec.containers.is_empty() {
-        for p in pod.spec.containers[0].ports {
-            ports.push(domain.PortMapping {
-                host_ip: "",
-                host_port: 0u16,
-                container_port: p.container_port,
-                protocol: if p.protocol == "UDP" { "udp" } else { "tcp" },
-            })
+    for c in containers {
+        if c.ports is .Some(cports) {
+            for p in cports {
+                ports.push(domain.PortMapping {
+                    host_ip: "",
+                    host_port: 0u16,
+                    container_port: p.container_port,
+                    protocol: if p.protocol == "UDP" { "udp" } else { "tcp" },
+                })
+            }
         }
     }
     let networks: Vec<domain.NetworkEndpoint> = []
@@ -180,6 +358,7 @@ priv fn pod_to_workload(pod: RawPod) -> domain.Workload {
             network_name: net_name,
             ip_address: ip,
             aliases: [],
+            is_node_placement: true,
         })
     }
 
@@ -190,12 +369,132 @@ priv fn pod_to_workload(pod: RawPod) -> domain.Workload {
         image,
         stack: .Some(ns),
         service_name,
-        state,
-        health,
-        status_text,
+        state: eval.state,
+        health: eval.health,
+        status_text: eval.status_text,
         created_unix: 0i64,
         ports,
         networks,
+        ready_containers: eval.ready_count,
+        total_containers: eval.total_count,
+        restart_count: .Some(eval.restarts),
+        managed_by: pod_managed_by(pod.metadata),
+        primary_container: eval.focus_container,
+        exit_code: if eval.has_exit_code { .Some(eval.exit_code) } else { .None },
+        oom_killed: eval.oom_killed,
+    }
+}
+
+priv fn append_container_env(c: RawContainerSpec, redact_secrets: bool, mut env: Vec<str>) {
+    if c.env is .Some(cenv) {
+        for e in cenv {
+            let entry = if !e.value.is_empty() {
+                "${e.name}=${e.value}"
+            } else if e.value_from is .Some(vf) {
+                if vf.secret_key_ref is .Some(sr) {
+                    "${e.name}=<from secret:${sr.name}/${sr.key}>"
+                } else if vf.config_map_key_ref is .Some(cr) {
+                    "${e.name}=<from configmap:${cr.name}/${cr.key}>"
+                } else {
+                    "${e.name}=<valueFrom>"
+                }
+            } else {
+                "${e.name}="
+            }
+            if redact_secrets {
+                env.push(domain.redact_env_entry(entry))
+            } else {
+                env.push(entry)
+            }
+        }
+    }
+}
+
+priv fn pod_to_detail(pod: RawPod, redact_secrets: bool) -> domain.WorkloadDetail {
+    let workload = pod_to_workload(pod)
+    let eval = evaluate_pod_status(pod)
+    let init_specs = match pod.spec.init_containers {
+        .Some(c) => c,
+        .None => [],
+    }
+    let containers = match pod.spec.containers {
+        .Some(c) => c,
+        .None => [],
+    }
+    let all_specs: Vec<RawContainerSpec> = []
+    for c in init_specs {
+        all_specs.push(c.clone())
+    }
+    for c in containers {
+        all_specs.push(c.clone())
+    }
+
+    let raw_cmd: Vec<str> = []
+    let focused_image = ""
+    for c in all_specs {
+        if !eval.focus_container.is_empty() && c.name == eval.focus_container {
+            focused_image = c.image.clone()
+            if c.command is .Some(cmd) {
+                for arg in cmd { raw_cmd.push(arg.clone()) }
+            }
+            if c.args is .Some(args) {
+                for arg in args { raw_cmd.push(arg.clone()) }
+            }
+            break
+        }
+    }
+    if raw_cmd.is_empty() && !containers.is_empty() {
+        let c0 = containers[0]
+        if c0.command is .Some(cmd) {
+            for arg in cmd { raw_cmd.push(arg.clone()) }
+        }
+        if c0.args is .Some(args) {
+            for arg in args { raw_cmd.push(arg.clone()) }
+        }
+    }
+
+    let env: Vec<str> = []
+    let mounts: Vec<domain.MountPoint> = []
+    for c in all_specs {
+        append_container_env(c, redact_secrets, mut env)
+        if c.volume_mounts is .Some(vmounts) {
+            for m in vmounts {
+                mounts.push(domain.MountPoint {
+                    kind: "volume",
+                    source: m.name.clone(),
+                    destination: m.mount_path.clone(),
+                    read_only: m.read_only,
+                })
+            }
+        }
+    }
+
+    let final_workload = if !focused_image.is_empty() {
+        domain.Workload {
+            image: focused_image,
+            ..workload
+        }
+    } else {
+        move workload
+    }
+
+    let command = if redact_secrets {
+        domain.scrub_command_args(raw_cmd)
+    } else {
+        move raw_cmd
+    }
+
+    domain.WorkloadDetail {
+        workload: move final_workload,
+        command,
+        env,
+        mounts,
+        restart_count: eval.restarts,
+        exit_code: eval.exit_code,
+        oom_killed: eval.oom_killed,
+        error_message: eval.err_msg,
+        started_at: pod.status.start_time.clone(),
+        finished_at: "",
     }
 }
 
@@ -214,8 +513,25 @@ pub fn decode_pod_list(raw: [u8]) -> Vec<domain.Workload> fails { Error } {
         .Err(bad) => fail Error.Decode { detail: bad.format() },
     }
     let out: Vec<domain.Workload> = []
-    for pod in list.items {
-        out.push(pod_to_workload(pod))
+    if list.items is .Some(items) {
+        for pod in items {
+            out.push(pod_to_workload(pod))
+        }
+    }
+    move out
+}
+
+pub fn decode_pod_list_details(raw: [u8], redact_secrets: bool) -> Vec<domain.WorkloadDetail> fails { Error } {
+    let parsed = try std.json.decode_bytes<RawPodList>(raw)
+    let list = match move parsed {
+        .Ok(l) => move l,
+        .Err(bad) => fail Error.Decode { detail: bad.format() },
+    }
+    let out: Vec<domain.WorkloadDetail> = []
+    if list.items is .Some(items) {
+        for pod in items {
+            out.push(pod_to_detail(pod, redact_secrets))
+        }
     }
     move out
 }
@@ -226,47 +542,7 @@ pub fn decode_pod_detail(raw: [u8], redact_secrets: bool) -> domain.WorkloadDeta
         .Ok(p) => move p,
         .Err(bad) => fail Error.Decode { detail: bad.format() },
     }
-    let workload = pod_to_workload(pod)
-    let (_, _, _, restart_count, exit_code, oom_killed, error_message) = pod_state_and_health(pod.status)
-
-    let command: Vec<str> = []
-    let env: Vec<str> = []
-    let mounts: Vec<domain.MountPoint> = []
-    if !pod.spec.containers.is_empty() {
-        let c = pod.spec.containers[0]
-        for arg in c.command {
-            command.push(arg.clone())
-        }
-        for e in c.env {
-            let entry = "${e.name}=${e.value}"
-            if redact_secrets {
-                env.push(domain.redact_env_entry(entry))
-            } else {
-                env.push(entry)
-            }
-        }
-        for m in c.volume_mounts {
-            mounts.push(domain.MountPoint {
-                kind: "volume",
-                source: m.name.clone(),
-                destination: m.mount_path.clone(),
-                read_only: m.read_only,
-            })
-        }
-    }
-
-    domain.WorkloadDetail {
-        workload,
-        command,
-        env,
-        mounts,
-        restart_count,
-        exit_code,
-        oom_killed,
-        error_message,
-        started_at: pod.status.start_time.clone(),
-        finished_at: "",
-    }
+    pod_to_detail(pod, redact_secrets)
 }
 
 priv fn split_timestamp(line: str) -> (Option<str>, str) {
@@ -288,12 +564,30 @@ priv fn split_timestamp(line: str) -> (Option<str>, str) {
     (.None, line.clone())
 }
 
+priv fn decode_utf8_lossy(raw: [u8]) -> str {
+    try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => {
+            let safe = std.bytes.Bytes.with_capacity(raw.len())
+            for b in raw {
+                if b >= 32u8 && b < 127u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+                    safe.push_byte(b)
+                } else {
+                    safe.push_byte('?')
+                }
+            }
+            try { safe.to_str()? } catch { std.Malformed { .. } => "<binary>" }
+        },
+    }
+}
+
 pub fn decode_pod_logs(raw: [u8]) -> Vec<domain.LogLine> {
     let out: Vec<domain.LogLine> = []
     if raw.is_empty() {
         return move out
     }
-    let text = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => "<non-utf8 pod log>" }
+    let text = decode_utf8_lossy(raw)
     let lines = text.split("\n")
     let total = lines.len()
     for i in 0..total {
@@ -307,13 +601,8 @@ pub fn decode_pod_logs(raw: [u8]) -> Vec<domain.LogLine> {
             continue
         }
         let (timestamp, msg) = split_timestamp(cleaned)
-        let stream = if msg.contains("ERROR") || msg.contains("FATAL") || msg.contains("fatal") {
-            domain.LogStreamKind.Stderr
-        } else {
-            domain.LogStreamKind.Stdout
-        }
         out.push(domain.LogLine {
-            stream,
+            stream: domain.LogStreamKind.Stdout,
             timestamp,
             text: msg,
         })

@@ -1,0 +1,535 @@
+namespace workbench
+
+priv const TOPO_PAD_X: f32 = 20.0
+priv const TOPO_PAD_Y: f32 = 24.0
+priv const TOPO_LANE_W: f32 = 276.0
+priv const TOPO_LANE_PAD_X: f32 = 12.0
+priv const TOPO_LANE_PAD_TOP: f32 = 12.0
+priv const TOPO_LANE_PAD_BOT: f32 = 14.0
+priv const TOPO_HEADER_H: f32 = 26.0
+priv const TOPO_COL_GAP: f32 = 80.0
+priv const TOPO_CARD_H: f32 = 84.0
+priv const TOPO_CARD_GAP: f32 = 14.0
+
+@derive(Copy, Eq)
+priv struct NodeLayout {
+    pub node_ix: u64,
+    pub col: u64,
+    pub row: u64,
+    pub x: f32,
+    pub y: f32,
+}
+
+priv fn card_width() -> f32 {
+    TOPO_LANE_W - TOPO_LANE_PAD_X * 2.0
+}
+
+priv fn node_matches_filters(s: State, n: domain.TopoNode) -> bool {
+    let stack_ok = match s.selected_stack {
+        .All => true,
+        .Named { name } => n.stack == name,
+    }
+    if !stack_ok {
+        return false
+    }
+    if s.filter_mode == FilterMode.Unhealthy && !n.is_unhealthy {
+        return false
+    }
+    true
+}
+
+priv fn layout_for_id(layouts: [NodeLayout], nodes: [domain.TopoNode], id: str) -> Option<NodeLayout> {
+    for l in layouts {
+        if nodes[l.node_ix].workload_id == id {
+            return .Some(l)
+        }
+    }
+    .None
+}
+
+priv fn short_topo_title(n: domain.TopoNode) -> str {
+    if n.name.len() <= 20 {
+        return n.name.clone()
+    }
+    let sep = try n.subtitle.find(" / ")
+    let base = match sep {
+        .Ok(pos) if pos + 3 < n.subtitle.len() => n.subtitle[pos + 3..n.subtitle.len()].clone(),
+        _ => n.name[0..14].clone(),
+    }
+    let suffix = n.name[n.name.len() - 5..n.name.len()].clone()
+    "$base · $suffix"
+}
+
+priv fn format_node_net(raw: str) -> str {
+    let open = try raw.find(" (")
+    match open {
+        .Ok(pos) if raw.ends_with(")") && pos + 2 < raw.len() - 1 => {
+            let left = raw[0..pos].clone()
+            let right = raw[pos + 2..raw.len() - 1].clone()
+            "$left  ·  $right"
+        },
+        _ => raw.clone(),
+    }
+}
+
+priv fn draw_arrow_h(mut c: ui.canvas.Ctx, tip: ui.canvas.Pt, dir_x: f32, color: ui.Color) {
+    let bx = tip.x - dir_x * 7.5
+    let a = ui.canvas.Pt.new(bx, tip.y - 4.0)
+    let b = ui.canvas.Pt.new(bx, tip.y + 4.0)
+    c.tri_solid(tip, a, b, color, 0u32)
+}
+
+priv fn draw_port_socket(mut c: ui.canvas.Ctx, pt: ui.canvas.Pt, color: ui.Color) {
+    let ring_st = ui.canvas.StrokeStyle {
+        width: 1.6,
+        ink: color,
+        caps: ui.CAP_ROUND,
+    }
+    c.ring(pt, 3.0, 0.0, 6.283, 1.0, ring_st)
+}
+
+priv fn port_offset_for(
+    edges: [domain.TopoEdge],
+    edge_ix: u64,
+    node_id: str,
+    outgoing: bool,
+    nodes: [domain.TopoNode],
+    layouts: [NodeLayout],
+) -> f32 {
+    let my_peer_id = if outgoing { edges[edge_ix].to_id } else { edges[edge_ix].from_id }
+    let my_peer_y = match layout_for_id(layouts, nodes, my_peer_id) {
+        .Some(l) => l.y,
+        .None => 0.0,
+    }
+    let total: u64 = 0u64
+    let rank: u64 = 0u64
+    for i in 0..edges.len() {
+        let matches = if outgoing {
+            edges[i].from_id == node_id
+        } else {
+            edges[i].to_id == node_id
+        }
+        if matches {
+            total += 1u64
+            let other_peer_id = if outgoing { edges[i].to_id } else { edges[i].from_id }
+            let other_y = match layout_for_id(layouts, nodes, other_peer_id) {
+                .Some(l) => l.y,
+                .None => 0.0,
+            }
+            if other_y < my_peer_y || (other_y == my_peer_y && i < edge_ix) {
+                rank += 1u64
+            }
+        }
+    }
+    if total <= 1u64 {
+        return 0.0
+    }
+    let max_span = 52.0
+    let step = if (total - 1u64).to_f32() * 14.0 > max_span {
+        max_span / (total - 1u64).to_f32()
+    } else {
+        14.0
+    }
+    let center = (total - 1u64).to_f32() * 0.5
+    (rank.to_f32() - center) * step
+}
+
+priv fn paint_topology_wires(
+    mut c: ui.canvas.Ctx,
+    p: Palette,
+    selected_id: str,
+    nodes: [domain.TopoNode],
+    edges: [domain.TopoEdge],
+    layouts: [NodeLayout],
+) {
+    let cw = card_width()
+
+    for ei in 0..edges.len() {
+        let e = edges[ei]
+        let src_opt = layout_for_id(layouts, nodes, e.from_id)
+        let dst_opt = layout_for_id(layouts, nodes, e.to_id)
+        if src_opt is .Some(src) && dst_opt is .Some(dst) {
+            let touches_sel = selected_id.is_empty()
+                || e.from_id == selected_id
+                || e.to_id == selected_id
+            let alpha_mul = if touches_sel { 1.0 } else { 0.34 }
+            let src_off = port_offset_for(edges, ei, e.from_id, true, nodes, layouts)
+            let dst_off = port_offset_for(edges, ei, e.to_id, false, nodes, layouts)
+            let src_cy = src.y + TOPO_CARD_H * 0.5 + src_off
+            let dst_cy = dst.y + TOPO_CARD_H * 0.5 + dst_off
+
+            if src.col == dst.col {
+                let p0 = ui.canvas.Pt.new(src.x + cw, src_cy)
+                let tip = ui.canvas.Pt.new(dst.x + cw, dst_cy)
+                let p1 = ui.canvas.Pt.new(tip.x + 6.5, tip.y)
+                let ctrl = ui.canvas.Pt.new(src.x + cw + 46.0, (src_cy + dst_cy) * 0.5)
+                let col = if e.unhealthy { p.crimson_text } else { p.emerald }
+                let st = ui.canvas.StrokeStyle {
+                    width: if touches_sel { 2.0 } else { 1.5 },
+                    ink: col.with_alpha(0.85 * alpha_mul),
+                    caps: ui.CAP_ROUND,
+                }
+                c.quad_bezier(p0, ctrl, p1, st)
+                draw_port_socket(mut c, p0, col.with_alpha(0.95 * alpha_mul))
+                draw_arrow_h(mut c, tip, -1.0, col.with_alpha(0.95 * alpha_mul))
+                continue
+            }
+
+            let l2r = src.col < dst.col
+            let dir_x = if l2r { 1.0 } else { -1.0 }
+            let p0 = ui.canvas.Pt.new(if l2r { src.x + cw } else { src.x }, src_cy)
+            let tip = ui.canvas.Pt.new(if l2r { dst.x } else { dst.x + cw }, dst_cy)
+            let p1 = ui.canvas.Pt.new(tip.x - dir_x * 6.5, tip.y)
+            let mid_x = (p0.x + p1.x) * 0.5
+            let c1 = ui.canvas.Pt.new(mid_x, p0.y)
+            let c2 = ui.canvas.Pt.new(mid_x, p1.y)
+
+            if e.unhealthy {
+                let fail_glow = ui.canvas.StrokeStyle {
+                    width: if touches_sel { 4.0 } else { 2.0 },
+                    ink: p.crimson.with_alpha(0.32 * alpha_mul),
+                    caps: ui.CAP_ROUND,
+                    drift: ui.canvas.Drift.Breathe { period_ns: 1_600_000_000u64, low: 0.35 },
+                }
+                let fail_line = ui.canvas.StrokeStyle {
+                    width: if touches_sel { 2.0 } else { 1.5 },
+                    ink: p.crimson_text.with_alpha(0.9 * alpha_mul),
+                    caps: ui.CAP_ROUND,
+                    drift: ui.canvas.Drift.Breathe { period_ns: 1_600_000_000u64, low: 0.5 },
+                }
+                if touches_sel {
+                    c.cubic_bezier(p0, c1, c2, p1, fail_glow)
+                }
+                c.cubic_bezier(p0, c1, c2, p1, fail_line)
+                draw_port_socket(mut c, p0, p.crimson_text.with_alpha(0.95 * alpha_mul))
+                draw_arrow_h(mut c, tip, dir_x, p.danger.with_alpha(0.95 * alpha_mul))
+            } else {
+                let ok_line = ui.canvas.StrokeStyle {
+                    width: if touches_sel { 2.0 } else { 1.5 },
+                    ink: p.emerald.with_alpha(0.75 * alpha_mul),
+                    caps: ui.CAP_ROUND,
+                }
+                c.cubic_bezier(p0, c1, c2, p1, ok_line)
+                draw_port_socket(mut c, p0, p.emerald.with_alpha(0.95 * alpha_mul))
+                draw_arrow_h(mut c, tip, dir_x, p.emerald.with_alpha(0.95 * alpha_mul))
+            }
+        }
+    }
+}
+
+priv fn selected_connections_summary(s: State, edges: [domain.TopoEdge]) -> str {
+    if s.selected_id.is_empty() {
+        return "Click any node to spotlight upstream and downstream config references"
+    }
+    let ins: Vec<str> = []
+    let outs: Vec<str> = []
+    for e in edges {
+        if e.to_id == s.selected_id {
+            for n in s.topology.nodes {
+                if n.workload_id == e.from_id {
+                    ins.push("${n.name} (${e.label})")
+                    break
+                }
+            }
+        }
+        if e.from_id == s.selected_id {
+            for n in s.topology.nodes {
+                if n.workload_id == e.to_id {
+                    outs.push("${n.name} (${e.label})")
+                    break
+                }
+            }
+        }
+    }
+    if ins.is_empty() && outs.is_empty() {
+        return "Isolated node (no explicit env references found)"
+    }
+    let parts: Vec<str> = []
+    if !ins.is_empty() {
+        parts.push("IN: ${std.text.join(ins, ", ")}")
+    }
+    if !outs.is_empty() {
+        parts.push("OUT: ${std.text.join(outs, ", ")}")
+    }
+    std.text.join(parts, "   |   ")
+}
+
+priv fn draw_lane_bg(p: Palette, key: str, title: str, count: u64, lane_h: f32, mut v: ui.View<Msg>) {
+    let lane_st = v.style(ui.Style {
+        bg: .Some(p.sidebar),
+        border: .Some(p.border),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets { left: TOPO_LANE_PAD_X, top: TOPO_LANE_PAD_TOP, right: TOPO_LANE_PAD_X, bottom: TOPO_LANE_PAD_BOT },
+        blocks_input: false,
+    })
+    let hdr_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+        color: .Some(p.text_muted),
+    })
+    let cnt_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO),
+        color: .Some(p.text_muted),
+    })
+    v.col(key, ui.Box { w: .Fixed { pt: TOPO_LANE_W }, h: .Fixed { pt: lane_h }, style: lane_st }) { mut v =>
+        v.row("hdr", ui.Box { h: .Fixed { pt: TOPO_HEADER_H }, align: .Start }) { mut v =>
+            v.text("lbl", title, hdr_st)
+            v.space()
+            v.text("cnt", "$count", cnt_st)
+        }
+    }
+}
+
+priv fn draw_topo_column(
+    s: State,
+    p: Palette,
+    col_key: str,
+    indices: [u64],
+    mut v: ui.View<Msg>,
+) {
+    let name_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD),
+        color: .Some(p.text),
+    })
+    let stack_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
+        color: .Some(p.text_muted),
+    })
+    let port_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO),
+        color: .Some(p.text_secondary),
+    })
+    let net_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO),
+        color: .Some(p.text_muted),
+    })
+    let empty_st = v.style(ui.Style {
+        bg: .Some(p.bg),
+        border: .Some(p.border),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.xy(12.0, 10.0),
+    })
+    let pass_st = v.style(ui.Style { blocks_input: false })
+
+    v.col(
+        col_key,
+        ui.Box {
+            w: .Fixed { pt: TOPO_LANE_W },
+            h: .Fill,
+            pad: ui.Insets { left: TOPO_LANE_PAD_X, top: TOPO_LANE_PAD_TOP + TOPO_HEADER_H, right: TOPO_LANE_PAD_X, bottom: 0.0 },
+            style: pass_st,
+        },
+    ) { mut v =>
+        v.col("cards", ui.Box { h: .Fill, gap: TOPO_CARD_GAP, style: pass_st }) { mut v =>
+            if indices.is_empty() {
+                v.row("none", ui.Box { h: .Fixed { pt: TOPO_CARD_H }, align: .Center, justify: .Center, style: empty_st }) { mut v =>
+                    v.text("lbl", "No workloads in tier", net_st)
+                }
+            } else {
+                for row_i in 0..indices.len() {
+                    let node_ix = indices[row_i]
+                    let n = s.topology.nodes[node_ix]
+                    let is_sel = n.workload_id == s.selected_id
+                    let card_bg = if is_sel {
+                        p.surface_selected
+                    } else if n.is_unhealthy {
+                        p.danger_soft
+                    } else {
+                        p.surface
+                    }
+                    let border_col = if is_sel {
+                        p.selection_border
+                    } else if n.is_unhealthy {
+                        p.crimson.with_alpha(0.75)
+                    } else {
+                        p.border_strong
+                    }
+                    let card_st = v.style(ui.Style {
+                        bg: .Some(card_bg),
+                        hover_bg: .Some(p.surface_hover),
+                        border: .Some(border_col),
+                        border_w: if is_sel { 1.5 } else { 1.0 },
+                        radius: 8.0,
+                        pad: ui.Insets.xy(12.0, 10.0),
+                    })
+                    let (badge_txt, badge_tone) = workload_badge_info(n.state, n.health, n.status_text, !n.is_unhealthy)
+                    let restart_num = match n.restart_count {
+                        .Some(r) => r,
+                        .None => 0u64,
+                    }
+                    let meta_right = if restart_num > 0u64 {
+                        "${n.ready_containers}/${n.total_containers} · ${restart_num}r"
+                    } else if n.ready_containers < n.total_containers {
+                        "${n.ready_containers}/${n.total_containers} · ${n.ports_summary}"
+                    } else {
+                        n.ports_summary.clone()
+                    }
+                    v.col_at("node", node_ix, ui.Box { h: .Fixed { pt: TOPO_CARD_H }, gap: 6.0, style: card_st }) { mut v =>
+                        v.on_click(.SelectTopoNode(node_ix))
+                        v.row("top", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            v.text("name", short_topo_title(n), name_st)
+                            v.space()
+                            v.text("stk", n.stack, stack_st)
+                        }
+                        v.row("mid", ui.Box { h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                            draw_status_badge(p, mut v, "st", badge_txt, badge_tone)
+                            v.space()
+                            v.text("ports", meta_right, port_st)
+                        }
+                        v.text("net", format_node_net(n.network_label), net_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_topology(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let edge_ixs: Vec<u64> = []
+    let svc_ixs: Vec<u64> = []
+    let data_ixs: Vec<u64> = []
+    let layouts: Vec<NodeLayout> = []
+
+    let base_y = TOPO_PAD_Y + TOPO_LANE_PAD_TOP + TOPO_HEADER_H
+    for i in 0..s.topology.nodes.len() {
+        let n = s.topology.nodes[i]
+        if !node_matches_filters(s, n) {
+            continue
+        }
+        match n.tier {
+            .Edge => {
+                let row = edge_ixs.len()
+                edge_ixs.push(i)
+                layouts.push(NodeLayout {
+                    node_ix: i,
+                    col: 0u64,
+                    row,
+                    x: TOPO_PAD_X + TOPO_LANE_PAD_X,
+                    y: base_y + row.to_f32() * (TOPO_CARD_H + TOPO_CARD_GAP),
+                })
+            },
+            .Service => {
+                let row = svc_ixs.len()
+                svc_ixs.push(i)
+                layouts.push(NodeLayout {
+                    node_ix: i,
+                    col: 1u64,
+                    row,
+                    x: TOPO_PAD_X + TOPO_LANE_W + TOPO_COL_GAP + TOPO_LANE_PAD_X,
+                    y: base_y + row.to_f32() * (TOPO_CARD_H + TOPO_CARD_GAP),
+                })
+            },
+            .Data => {
+                let row = data_ixs.len()
+                data_ixs.push(i)
+                layouts.push(NodeLayout {
+                    node_ix: i,
+                    col: 2u64,
+                    row,
+                    x: TOPO_PAD_X + (TOPO_LANE_W + TOPO_COL_GAP) * 2.0 + TOPO_LANE_PAD_X,
+                    y: base_y + row.to_f32() * (TOPO_CARD_H + TOPO_CARD_GAP),
+                })
+            },
+        }
+    }
+
+    let visible_edges: Vec<domain.TopoEdge> = []
+    for e in s.topology.edges {
+        if layout_for_id(layouts, s.topology.nodes, e.from_id) is .Some(_)
+            && layout_for_id(layouts, s.topology.nodes, e.to_id) is .Some(_)
+        {
+            visible_edges.push(e.clone())
+        }
+    }
+
+    let max_rows = edge_ixs.len()
+    if svc_ixs.len() > max_rows { max_rows = svc_ixs.len() }
+    if data_ixs.len() > max_rows { max_rows = data_ixs.len() }
+    if max_rows == 0u64 { max_rows = 1u64 }
+
+    let lane_h = TOPO_LANE_PAD_TOP
+        + TOPO_HEADER_H
+        + max_rows.to_f32() * TOPO_CARD_H
+        + (max_rows - 1u64).to_f32() * TOPO_CARD_GAP
+        + TOPO_LANE_PAD_BOT
+    let stage_w = TOPO_PAD_X * 2.0 + TOPO_LANE_W * 3.0 + TOPO_COL_GAP * 2.0
+    let computed_h = TOPO_PAD_Y + lane_h + 20.0
+    let stage_h = if computed_h > 360.0 { computed_h } else { 360.0 }
+
+    let bar_st = v.style(ui.Style {
+        bg: .Some(p.sidebar),
+        border: .Some(p.border),
+        border_w: 1.0,
+        pad: ui.Insets.xy(18.0, 7.0),
+    })
+    let lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+        color: .Some(p.text_muted),
+    })
+    let conn_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_MONO),
+        color: .Some(p.text_secondary),
+    })
+    let legend_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR),
+        color: .Some(p.text_muted),
+    })
+    let line_ok = v.style(ui.Style { bg: .Some(p.emerald), radius: 1.0 })
+    let line_fail = v.style(ui.Style { bg: .Some(p.crimson_text), radius: 1.0 })
+    let pass_st = v.style(ui.Style { blocks_input: false })
+
+    v.col("topo_wrap", ui.Box { h: .Fill }) { mut v =>
+        v.row("topo_bar", ui.Box { h: .Hug, gap: 12.0, align: .Center, style: bar_st }) { mut v =>
+            v.text("ttl", "CONFIG REFS", lbl_st)
+            v.text("conn", selected_connections_summary(s, visible_edges), conn_st)
+            v.space()
+            v.row("l_ok", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                v.rect("d", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 2.0 }, style: line_ok })
+                v.text("t", "Healthy target", legend_st)
+            }
+            v.row("l_fail", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                v.rect("d", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 2.0 }, style: line_fail })
+                v.text("t", "Unhealthy target", legend_st)
+            }
+        }
+
+        v.scroll("topo_scroll", ui.Box { h: .Fill }) { mut v =>
+            v.stack("topo_stage", ui.Box { w: .Fixed { pt: stage_w }, h: .Fixed { pt: stage_h } }) { mut v =>
+                v.row(
+                    "topo_lanes_bg",
+                    ui.Box {
+                        w: .Fixed { pt: stage_w },
+                        h: .Fixed { pt: stage_h },
+                        gap: TOPO_COL_GAP,
+                        pad: ui.Insets { left: TOPO_PAD_X, top: TOPO_PAD_Y, right: TOPO_PAD_X, bottom: 0.0 },
+                        style: pass_st,
+                    },
+                ) { mut v =>
+                    draw_lane_bg(p, "lane_edge", "EDGE / INGRESS", edge_ixs.len(), lane_h, mut v)
+                    draw_lane_bg(p, "lane_svc", "SERVICES / WORKERS", svc_ixs.len(), lane_h, mut v)
+                    draw_lane_bg(p, "lane_data", "DATA / STATE", data_ixs.len(), lane_h, mut v)
+                }
+
+                v.canvas("topo_wires", ui.Size { w: stage_w, h: stage_h }) { mut c, _ =>
+                    paint_topology_wires(mut c, p, s.selected_id, s.topology.nodes, visible_edges, layouts)
+                }
+
+                v.row(
+                    "topo_cols",
+                    ui.Box {
+                        w: .Fixed { pt: stage_w },
+                        h: .Fixed { pt: stage_h },
+                        gap: TOPO_COL_GAP,
+                        pad: ui.Insets { left: TOPO_PAD_X, top: TOPO_PAD_Y, right: TOPO_PAD_X, bottom: 0.0 },
+                        style: pass_st,
+                    },
+                ) { mut v =>
+                    draw_topo_column(s, p, "col_edge", edge_ixs, mut v)
+                    draw_topo_column(s, p, "col_service", svc_ixs, mut v)
+                    draw_topo_column(s, p, "col_data", data_ixs, mut v)
+                }
+            }
+        }
+    }
+}

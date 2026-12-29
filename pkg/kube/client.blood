@@ -1,12 +1,67 @@
 namespace kube
 
-pub fn parse_pod_ref(id: str) -> (str, str) {
-    let slash = try id.find("/")
-    match slash {
-        .Ok(pos) if pos > 0 && pos + 1 < id.len() => {
-            (id[0..pos].clone(), id[pos + 1..id.len()].clone())
+priv fn is_dns_label_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+}
+
+priv fn is_dns_sub_char(b: u8) -> bool {
+    is_dns_label_char(b) || b == '.'
+}
+
+priv fn is_dns_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+priv fn validate_dns_label(s: str, max_len: u64) -> bool {
+    if s.is_empty() || s.len() > max_len {
+        return false
+    }
+    if !is_dns_alnum(s.byte(0)) || !is_dns_alnum(s.byte(s.len() - 1)) {
+        return false
+    }
+    for i in 0..s.len() {
+        if !is_dns_label_char(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_pod_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 253 || s.contains("..") {
+        return false
+    }
+    if !is_dns_alnum(s.byte(0)) || !is_dns_alnum(s.byte(s.len() - 1)) {
+        return false
+    }
+    for i in 0..s.len() {
+        if !is_dns_sub_char(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn parse_pod_ref(id: str) -> (str, str) fails { Error } {
+    if id.is_empty() {
+        fail Error.Api { status: 400u16, message: "empty pod reference" }
+    }
+    let first_slash = try id.find("/")
+    match first_slash {
+        .Ok(pos) => {
+            let ns = id[0..pos].clone()
+            let name = if pos + 1 < id.len() { id[pos + 1..id.len()].clone() } else { "" }
+            if name.contains("/") || !validate_dns_label(ns, 63u64) || !validate_pod_name(name) {
+                fail Error.Api { status: 400u16, message: "invalid pod reference: '$id'" }
+            }
+            (ns, name)
         },
-        _ => ("default", id.clone()),
+        .Err(_) => {
+            if !validate_pod_name(id) {
+                fail Error.Api { status: 400u16, message: "invalid pod reference: '$id'" }
+            }
+            ("default", id.clone())
+        },
     }
 }
 
@@ -32,6 +87,15 @@ pub fn list_workloads() -> Vec<domain.Workload>
     decode_pod_list(resp.body)?
 }
 
+pub fn list_workload_details(redact_secrets: bool) -> Vec<domain.WorkloadDetail>
+    needs { Transport }
+    fails { Error }
+{
+    let resp = Transport.request(http.Method.Get, "/api/v1/pods")?
+    check_status(resp, "")?
+    decode_pod_list_details(resp.body, redact_secrets)?
+}
+
 pub fn list_stacks() -> Vec<domain.Stack>
     needs { Transport }
     fails { Error }
@@ -44,29 +108,52 @@ pub fn inspect_workload(id: str, redact_secrets: bool) -> domain.WorkloadDetail
     needs { Transport }
     fails { Error }
 {
-    let (ns, name) = parse_pod_ref(id)
+    let (ns, name) = parse_pod_ref(id)?
     let resp = Transport.request(http.Method.Get, "/api/v1/namespaces/$ns/pods/$name")?
     check_status(resp, id)?
     decode_pod_detail(resp.body, redact_secrets)?
+}
+
+pub fn tail_logs_container(id: str, container: str, tail: u64) -> Vec<domain.LogLine>
+    needs { Transport }
+    fails { Error }
+{
+    let (ns, name) = parse_pod_ref(id)?
+    let capped = if tail > 2000u64 { 2000u64 } else { tail }
+    let container_q = if !container.is_empty() {
+        if !validate_dns_label(container, 63u64) {
+            fail Error.Api { status: 400u16, message: "invalid container name: '$container'" }
+        }
+        "&container=$container"
+    } else {
+        ""
+    }
+    let path = "/api/v1/namespaces/$ns/pods/$name/log?timestamps=true&tailLines=$capped$container_q"
+    let resp = Transport.request(http.Method.Get, path)?
+    check_status(resp, id)?
+    decode_pod_logs(resp.body)
 }
 
 pub fn tail_logs(id: str, tail: u64) -> Vec<domain.LogLine>
     needs { Transport }
     fails { Error }
 {
-    let (ns, name) = parse_pod_ref(id)
-    let path = "/api/v1/namespaces/$ns/pods/$name/log?timestamps=true&tailLines=$tail"
-    let resp = Transport.request(http.Method.Get, path)?
-    check_status(resp, id)?
-    decode_pod_logs(resp.body)
+    tail_logs_container(id, "", tail)?
 }
 
-// In Kubernetes, deleting a Deployment/StatefulSet-managed pod triggers the controller to recreate it cleanly.
+// Only delete controller-managed pods so bare standalone pods are never permanently destroyed.
 pub fn restart_workload(id: str) -> ()
     needs { Transport }
     fails { Error }
 {
-    let (ns, name) = parse_pod_ref(id)
+    let (ns, name) = parse_pod_ref(id)?
+    let detail = inspect_workload("$ns/$name", true)?
+    if detail.workload.managed_by is .None {
+        fail Error.Api {
+            status: 400u16,
+            message: "refusing to delete unmanaged standalone pod '$ns/$name' (no ownerReferences)",
+        }
+    }
     let resp = Transport.request(http.Method.Delete, "/api/v1/namespaces/$ns/pods/$name")?
     check_status(resp, id)?
 }
@@ -77,4 +164,12 @@ pub fn diagnose() -> Vec<domain.HealthIssue>
 {
     let workloads = list_workloads()?
     domain.diagnose_workloads(workloads)
+}
+
+pub fn build_topology() -> domain.TopologyGraph
+    needs { Transport }
+    fails { Error }
+{
+    let details = list_workload_details(true)?
+    domain.build_topology(details)
 }

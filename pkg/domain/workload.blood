@@ -38,6 +38,7 @@ pub struct NetworkEndpoint {
     pub network_name: str,
     pub ip_address: str,
     pub aliases: Vec<str>,
+    pub is_node_placement: bool = false,
 }
 
 @derive(Eq, Show, std.Json)
@@ -62,6 +63,13 @@ pub struct Workload {
     pub created_unix: i64,
     pub ports: Vec<PortMapping>,
     pub networks: Vec<NetworkEndpoint>,
+    pub ready_containers: u64 = 1u64,
+    pub total_containers: u64 = 1u64,
+    pub restart_count: Option<u64> = .None,
+    pub managed_by: Option<str> = .None,
+    pub primary_container: str = "",
+    pub exit_code: Option<i64> = .None,
+    pub oom_killed: bool = false,
 }
 
 @derive(Eq, Show, std.Json)
@@ -115,7 +123,7 @@ pub fn parse_state(raw: str) -> WorkloadState {
         "paused" => .Paused,
         "restarting" => .Restarting,
         "exited" => .Exited,
-        "dead" => .Dead,
+        "dead" | "removing" => .Dead,
         "created" => .Created,
         _ => .Unknown,
     }
@@ -128,6 +136,48 @@ pub fn parse_health(raw: str) -> HealthStatus {
         "starting" => .Starting,
         _ => .None,
     }
+}
+
+pub fn is_clean_exit(w: Workload) -> bool {
+    if w.oom_killed || w.health == HealthStatus.Unhealthy {
+        return false
+    }
+    match w.exit_code {
+        .Some(code) => code == 0i64 || code == 143i64,
+        .None => w.status_text.contains("(0)") || w.status_text.contains("(143)"),
+    }
+}
+
+pub fn is_workload_unhealthy(w: Workload) -> bool {
+    match w.state {
+        .Dead | .Restarting => true,
+        .Exited => !is_clean_exit(w),
+        .Running => w.health == HealthStatus.Unhealthy,
+        _ => false,
+    }
+}
+
+pub fn format_ports_compact(ports: [PortMapping]) -> str {
+    if ports.is_empty() {
+        return "-"
+    }
+    let parts: Vec<str> = []
+    for p in ports {
+        let entry = if p.host_port > 0u16 {
+            let prefix = if p.host_ip == "127.0.0.1" || p.host_ip == "::1" { "127.0.0.1" } else { "*" }
+            if p.host_port == p.container_port {
+                "$prefix:${p.host_port}"
+            } else {
+                "$prefix:${p.host_port}->${p.container_port}"
+            }
+        } else {
+            "${p.container_port}/${p.protocol}"
+        }
+        if !parts.contains(entry) {
+            parts.push(entry)
+        }
+    }
+    std.text.join(parts, ", ")
 }
 
 pub fn shorten_id(id: str) -> str {

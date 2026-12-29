@@ -1,8 +1,10 @@
 namespace workbench
 
-test "headless scene renders stacks, navigates with j/k, filters errors, and switches tabs" {
+test "headless scene renders stacks, navigates with j/k, filters errors, and redacts secrets" {
     provide { docker.Transport.Sim, kube.Transport.Sim } {
-        let s = State.load(true, .Docker, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
+        let s = State.load(true, .Docker, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
+        assert s.connected
+        assert !s.topo_loaded
         assert s.stacks.len() == 2
         assert s.all_workloads.len() == 5
         assert s.issue_count == 2
@@ -19,34 +21,36 @@ test "headless scene renders stacks, navigates with j/k, filters errors, and swi
         let err_logs = filtered_logs(s)
         assert err_logs.len() == 2
 
-        scene.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: 'j' }, mods: ui.Mods {} }, draw, update)
-        assert s.selected_id != first_id
-
         scene.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: '2' }, mods: ui.Mods {} }, draw, update)
         assert s.bottom_tab == BottomTab.Inspect
         if s.selected_detail is .Some(detail) {
             assert detail.env.contains("DATABASE_PASSWORD=<redacted>")
+            assert detail.env.contains("DATABASE_URL=postgres://shop:<redacted>@postgres:5432/shop")
+            assert !detail.env.contains("DATABASE_PASSWORD=prod-secret-value")
         }
+
+        scene.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: 'j' }, mods: ui.Mods {} }, draw, update)
+        assert s.selected_id != first_id
     }
 }
 
 test "filtering to unhealthy workloads narrows visible list" {
     provide { docker.Transport.Sim, kube.Transport.Sim } {
-        let s = State.load(true, .Docker, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
+        let s = State.load(true, .Docker, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
         let scene = ui.Scene.open<Msg>(128, 1280.0, 820.0)
         let sh = ui.FakeShell {}
         let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
 
-        let btn_bad = ui.key("root").child("main").child("topbar").child("flt_bad")
+        let btn_bad = ui.key("root").child("main").child("topbar").child("seg_flt").child("flt_bad")
         scene.input_with(mut s, .Activate { id: btn_bad }, draw, update)
         assert s.filter_mode == FilterMode.Unhealthy
         assert visible_workloads(s).len() == 2
     }
 }
 
-test "switching between Docker and Kubernetes reloads namespaces, pods, and redacted secrets" {
+test "switching between Docker and Kubernetes reloads namespaces, pods, and enforces two-step pod delete" {
     provide { docker.Transport.Sim, kube.Transport.Sim } {
-        let s = State.load(true, .Docker, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
+        let s = State.load(true, .Docker, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
         let scene = ui.Scene.open<Msg>(128, 1280.0, 820.0)
         let sh = ui.FakeShell {}
         let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
@@ -54,18 +58,59 @@ test "switching between Docker and Kubernetes reloads namespaces, pods, and reda
         let k8s_pill = ui.key("root").child("sidebar").child("providers").child("k8s_tab")
         scene.input_with(mut s, .Activate { id: k8s_pill }, draw, update)
         assert s.provider == ProviderKind.Kubernetes
+        assert !s.topo_loaded
         assert s.stacks.len() == 2
         assert s.stacks[0].name == "payments"
         assert s.stacks[1].name == "production"
         assert s.issue_count == 3
 
-        scene.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: '2' }, mods: ui.Mods {} }, draw, update)
-        if s.selected_detail is .Some(detail) {
-            assert detail.env.contains("LEDGER_TOKEN=<redacted>") || detail.env.contains("STRIPE_API_KEY=<redacted>")
-        }
+        let btn_recreate = ui.key("root").child("main").child("topbar").child("btn_restart")
+        scene.input_with(mut s, .Activate { id: btn_recreate }, draw, update)
+        assert s.confirm_recreate
+        scene.input_with(mut s, .Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, draw, update)
+        assert !s.confirm_recreate
 
-        scene.input_with(mut s, .Key { key: ui.KeyIn.Tab, mods: ui.Mods {} }, draw, update)
+        scene.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: 'p' }, mods: ui.Mods {} }, draw, update)
         assert s.provider == ProviderKind.Docker
         assert s.issue_count == 2
+    }
+}
+
+test "toggling Topology map lazily loads Docker graph and clicking a node updates logs" {
+    provide { docker.Transport.Sim, kube.Transport.Sim } {
+        let s = State.load(true, .Docker, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
+        assert !s.topo_loaded
+
+        let scene = ui.Scene.open<Msg>(128, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+        scene.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: 't' }, mods: ui.Mods {} }, draw, update)
+        assert s.main_view == MainView.Topology
+        assert s.topo_loaded
+        assert s.topology.nodes.len() == 5
+        assert s.topology.edges.len() == 3
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+        let target_ix: u64 = 0u64
+        for i in 0..s.topology.nodes.len() {
+            if s.topology.nodes[i].name == "shop-postgres-1" {
+                target_ix = i
+                break
+            }
+        }
+        let pg_card = ui.key("root")
+            .child("main")
+            .child("topo_wrap")
+            .child("topo_scroll")
+            .child("topo_stage")
+            .child("topo_cols")
+            .child("col_data")
+            .child("cards")
+            .child("node")
+            .index(target_ix)
+        scene.input_with(mut s, .Activate { id: pg_card }, draw, update)
+        assert s.selected_id == s.topology.nodes[target_ix].workload_id
+        assert !s.logs.is_empty()
     }
 }

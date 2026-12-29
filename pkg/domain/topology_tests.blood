@@ -1,0 +1,161 @@
+namespace domain
+
+priv fn topo_detail(
+    id: str,
+    name: str,
+    image: str,
+    stack: str,
+    svc: str,
+    state: WorkloadState,
+    health: HealthStatus,
+    net: str,
+    alias: str,
+    env: Vec<str>,
+) -> WorkloadDetail {
+    let aliases: Vec<str> = []
+    if !alias.is_empty() {
+        aliases.push(alias.clone())
+    }
+    WorkloadDetail {
+        workload: Workload {
+            id: id.clone(),
+            short_id: shorten_id(id),
+            name: name.clone(),
+            image: image.clone(),
+            stack: .Some(stack.clone()),
+            service_name: .Some(svc.clone()),
+            state,
+            health,
+            status_text: "Up",
+            created_unix: 0i64,
+            ports: [],
+            networks: [NetworkEndpoint { network_name: net.clone(), ip_address: "10.0.0.2", aliases }],
+        },
+        command: [],
+        env: env.clone(),
+        mounts: [],
+        restart_count: 0u64,
+        exit_code: 0i64,
+        oom_killed: false,
+        error_message: "",
+        started_at: "",
+        finished_at: "",
+    }
+}
+
+test "build_topology scopes by network and namespace, supports 2-char db, and rejects bare-word noise" {
+    let web = topo_detail("w1", "shop-web-1", "demo/web:1", "shop", "web", .Running, .Healthy, "shop_default", "web", ["API_URL=http://api:8080"])
+    let api = topo_detail("w2", "shop-api-1", "demo/api:1", "shop", "api", .Running, .Unhealthy, "shop_default", "api", ["DATABASE_URL=postgres://u:<redacted>@db:5432/shop", "DB_USER=postgres"])
+    let db = topo_detail("w3", "shop-db-1", "postgres:17", "shop", "db", .Running, .Healthy, "shop_default", "db", [])
+    let other_pg = topo_detail("w4", "other-postgres-1", "postgres:17", "other", "postgres", .Running, .Healthy, "other_default", "postgres", [])
+    let isolated = topo_detail("w5", "fraud-scorer", "demo/fraud:1", "payments", "fraud", .Dead, .Unhealthy, "node-1", "", [])
+
+    let graph = build_topology([web, api, db, other_pg, isolated])
+    assert graph.nodes.len() == 5
+    assert graph.edges.len() == 2
+
+    let has_web_api_unhealthy = false
+    let has_api_db_healthy = false
+    for e in graph.edges {
+        if e.from_id == "w1" && e.to_id == "w2" && e.unhealthy {
+            has_web_api_unhealthy = true
+        }
+        if e.from_id == "w2" && e.to_id == "w3" && !e.unhealthy {
+            has_api_db_healthy = true
+        }
+        assert e.to_id != "w4"
+        assert e.from_id != "w5" && e.to_id != "w5"
+    }
+    assert has_web_api_unhealthy
+    assert has_api_db_healthy
+}
+
+test "build_topology resolves namespace-qualified Kubernetes DNS without leaking across namespaces" {
+    let app = topo_detail("payments/billing", "billing", "acme/billing:1", "payments", "billing", .Running, .Healthy, "node-a", "", ["DB_HOST=postgres.production.svc.cluster.local:5432"])
+    let prod_pg = topo_detail("production/postgres-0", "postgres-0", "postgres:17", "production", "postgres", .Running, .Healthy, "node-b", "", [])
+    let staging_pg = topo_detail("staging/postgres-0", "postgres-0", "postgres:17", "staging", "postgres", .Running, .Healthy, "node-c", "", [])
+
+    let graph = build_topology([app, prod_pg, staging_pg])
+    assert graph.edges.len() == 1
+    assert graph.edges[0].from_id == "payments/billing"
+    assert graph.edges[0].to_id == "production/postgres-0"
+
+    let k_api = WorkloadDetail {
+        workload: Workload {
+            id: "alpha/api-0",
+            short_id: "alpha/api-0",
+            name: "api-0",
+            image: "acme/api:1",
+            stack: .Some("alpha"),
+            service_name: .Some("api"),
+            state: .Running,
+            health: .Healthy,
+            status_text: "Running",
+            created_unix: 0i64,
+            ports: [],
+            networks: [NetworkEndpoint { network_name: "node-a", ip_address: "10.0.0.1", aliases: [], is_node_placement: true }],
+        },
+        command: [],
+        env: ["DB_HOST=postgres"],
+        mounts: [],
+        restart_count: 0u64,
+        exit_code: 0i64,
+        oom_killed: false,
+        error_message: "",
+        started_at: "",
+        finished_at: "",
+    }
+    let k_beta_pg = WorkloadDetail {
+        workload: Workload {
+            id: "beta/postgres-0",
+            short_id: "beta/postgres-0",
+            name: "postgres-0",
+            image: "postgres:17",
+            stack: .Some("beta"),
+            service_name: .Some("postgres"),
+            state: .Running,
+            health: .Healthy,
+            status_text: "Running",
+            created_unix: 0i64,
+            ports: [],
+            networks: [NetworkEndpoint { network_name: "node-a", ip_address: "10.0.0.2", aliases: [], is_node_placement: true }],
+        },
+        command: [],
+        env: [],
+        mounts: [],
+        restart_count: 0u64,
+        exit_code: 0i64,
+        oom_killed: false,
+        error_message: "",
+        started_at: "",
+        finished_at: "",
+    }
+    let k_alpha_pg = WorkloadDetail {
+        workload: Workload {
+            id: "alpha/postgres-1",
+            short_id: "alpha/postgres-1",
+            name: "postgres-1",
+            image: "postgres:17",
+            stack: .Some("alpha"),
+            service_name: .Some("postgres"),
+            state: .Running,
+            health: .Healthy,
+            status_text: "Running",
+            created_unix: 0i64,
+            ports: [],
+            networks: [NetworkEndpoint { network_name: "node-b", ip_address: "10.0.0.3", aliases: [], is_node_placement: true }],
+        },
+        command: [],
+        env: [],
+        mounts: [],
+        restart_count: 0u64,
+        exit_code: 0i64,
+        oom_killed: false,
+        error_message: "",
+        started_at: "",
+        finished_at: "",
+    }
+    let k_graph = build_topology([k_api, k_beta_pg, k_alpha_pg])
+    assert k_graph.edges.len() == 1
+    assert k_graph.edges[0].to_id == "alpha/postgres-1"
+}

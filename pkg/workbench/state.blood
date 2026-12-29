@@ -7,6 +7,12 @@ pub enum ProviderKind {
 }
 
 @derive(Copy, Eq, Show)
+pub enum MainView {
+    List,
+    Topology,
+}
+
+@derive(Copy, Eq, Show)
 pub enum BottomTab {
     Logs,
     Inspect,
@@ -28,9 +34,12 @@ pub enum StackFilter {
 pub enum Msg {
     SwitchProvider(ProviderKind),
     ToggleProvider,
+    SetMainView(MainView),
+    ToggleMainView,
     SelectAllStacks,
     SelectStack(u64),
     SelectWorkload(u64),
+    SelectTopoNode(u64),
     NextWorkload,
     PrevWorkload,
     SetFilter(FilterMode),
@@ -39,50 +48,36 @@ pub enum Msg {
     StartSelected,
     StopSelected,
     RestartSelected,
+    CancelConfirm,
     Refresh,
     Quit,
 }
 
 pub struct State {
     pub demo: bool,
+    pub connected: bool,
     pub provider: ProviderKind,
+    pub main_view: MainView,
     pub socket_path: str,
     pub kube_url: str,
     pub stacks: Vec<domain.Stack>,
     pub all_workloads: Vec<domain.Workload>,
+    pub topology: domain.TopologyGraph,
+    pub topo_loaded: bool,
     pub selected_stack: StackFilter,
     pub filter_mode: FilterMode,
     pub selected_id: str,
     pub selected_detail: Option<domain.WorkloadDetail>,
     pub logs: Vec<domain.LogLine>,
+    pub logs_error: str,
     pub bottom_tab: BottomTab,
     pub errors_only: bool,
+    pub confirm_recreate: bool,
     pub status_banner: str,
     pub issue_count: u64,
-    pub log_vlist: ui.VList,
 }
 
-priv fn build_log_vlist(count: u64) -> ui.VList {
-    let heights: Vec<i64> = []
-    let heads: Vec<bool> = []
-    let row_h = ui.engine.units(20.0)
-    for _ in 0..count {
-        heights.push(row_h)
-        heads.push(false)
-    }
-    ui.VList.from(count, 0u64, heights, heads, 260.0, 120.0)
-}
-
-pub fn is_unhealthy(w: domain.Workload) -> bool {
-    match w.state {
-        .Dead | .Restarting => true,
-        .Exited => !w.status_text.contains("(0)"),
-        .Running => w.health == domain.HealthStatus.Unhealthy,
-        _ => false,
-    }
-}
-
-pub fn visible_workloads(s: State) -> Vec<domain.Workload> {
+pub fn scoped_workloads(s: State) -> Vec<domain.Workload> {
     let base: Vec<domain.Workload> = []
     match s.selected_stack {
         .All => {
@@ -101,16 +96,38 @@ pub fn visible_workloads(s: State) -> Vec<domain.Workload> {
             }
         },
     }
+    move base
+}
+
+pub fn scoped_unhealthy_count(s: State) -> u64 {
+    let count: u64 = 0u64
+    for w in scoped_workloads(s) {
+        if domain.is_workload_unhealthy(w) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+pub fn visible_workloads(s: State) -> Vec<domain.Workload> {
+    let base = scoped_workloads(s)
     if s.filter_mode == FilterMode.All {
         return move base
     }
     let filtered: Vec<domain.Workload> = []
     for w in base {
-        if is_unhealthy(w) {
+        if domain.is_workload_unhealthy(w) {
             filtered.push(w.clone())
         }
     }
     move filtered
+}
+
+pub fn is_error_log_line(line: domain.LogLine) -> bool {
+    line.stream == domain.LogStreamKind.Stderr
+        || line.text.contains("ERROR")
+        || line.text.contains("FATAL")
+        || line.text.contains("fatal")
 }
 
 pub fn filtered_logs(s: State) -> Vec<domain.LogLine> {
@@ -119,7 +136,7 @@ pub fn filtered_logs(s: State) -> Vec<domain.LogLine> {
     }
     let out: Vec<domain.LogLine> = []
     for line in s.logs {
-        if line.stream == domain.LogStreamKind.Stderr || line.text.contains("ERROR") {
+        if is_error_log_line(line) {
             out.push(line.clone())
         }
     }
@@ -138,16 +155,12 @@ pub fn selected_workload(s: State) -> Option<domain.Workload> {
     .None
 }
 
-priv fn sync_log_vlist(mut s: State) {
-    let shown = filtered_logs(s)
-    s.log_vlist = build_log_vlist(shown.len())
-}
-
 pub fn load_selected_details(mut s: State) needs { docker.Transport, kube.Transport } {
+    s.confirm_recreate = false
     if s.selected_id.is_empty() {
         s.selected_detail = .None
         s.logs = []
-        sync_log_vlist(mut s)
+        s.logs_error = ""
         return
     }
     match s.provider {
@@ -157,43 +170,97 @@ pub fn load_selected_details(mut s: State) needs { docker.Transport, kube.Transp
                 .Err(_) => s.selected_detail = .None,
             }
             match try docker.tail_logs(s.selected_id, 500u64) {
-                .Ok(lines) => s.logs = move lines,
-                .Err(_) => s.logs = [],
+                .Ok(lines) => {
+                    s.logs = move lines
+                    s.logs_error = ""
+                },
+                .Err(err) => {
+                    s.logs = []
+                    s.logs_error = "Failed to load Docker logs: $err"
+                },
             }
         },
         .Kubernetes => {
+            let container = match selected_workload(s) {
+                .Some(w) => w.primary_container.clone(),
+                .None => "",
+            }
             match try kube.inspect_workload(s.selected_id, true) {
                 .Ok(d) => s.selected_detail = .Some(move d),
                 .Err(_) => s.selected_detail = .None,
             }
-            match try kube.tail_logs(s.selected_id, 500u64) {
-                .Ok(lines) => s.logs = move lines,
-                .Err(_) => s.logs = [],
+            match try kube.tail_logs_container(s.selected_id, container, 500u64) {
+                .Ok(lines) => {
+                    s.logs = move lines
+                    s.logs_error = ""
+                },
+                .Err(err) => {
+                    s.logs = []
+                    s.logs_error = "Failed to load pod logs: $err"
+                },
             }
         },
     }
-    sync_log_vlist(mut s)
 }
 
-priv fn apply_loaded_workloads(mut s: State, move workloads: Vec<domain.Workload>)
-    needs { docker.Transport, kube.Transport }
-{
-    let issues = domain.diagnose_workloads(workloads)
-    s.issue_count = issues.len()
+priv fn ensure_topology_loaded(mut s: State) needs { docker.Transport, kube.Transport } {
+    if s.topo_loaded || !s.connected {
+        return
+    }
+    match s.provider {
+        .Docker => {
+            match try docker.build_topology(true) {
+                .Ok(g) => {
+                    s.topology = move g
+                    s.topo_loaded = true
+                },
+                .Err(_) => {
+                    s.topology = domain.TopologyGraph { nodes: [], edges: [] }
+                },
+            }
+        },
+        .Kubernetes => {
+            match try kube.build_topology() {
+                .Ok(g) => {
+                    s.topology = move g
+                    s.topo_loaded = true
+                },
+                .Err(_) => {
+                    s.topology = domain.TopologyGraph { nodes: [], edges: [] }
+                },
+            }
+        },
+    }
+}
+
+priv fn apply_loaded_workloads(
+    mut s: State,
+    move workloads: Vec<domain.Workload>,
+    move precomputed_topo: Option<domain.TopologyGraph>,
+) needs { docker.Transport, kube.Transport } {
+    s.connected = true
+    let bad: u64 = 0u64
+    for w in workloads {
+        if domain.is_workload_unhealthy(w) {
+            bad += 1u64
+        }
+    }
+    s.issue_count = bad
     s.stacks = domain.group_stacks(workloads)
     s.all_workloads = move workloads
     let visible = visible_workloads(s)
-    let still_present = false
-    for w in visible {
+    let still_present = for w in visible {
         if w.id == s.selected_id {
-            still_present = true
+            break true
         }
+    } else {
+        false
     }
     if !still_present {
         if !visible.is_empty() {
             let chosen = visible[0].id.clone()
             for w in visible {
-                if is_unhealthy(w) {
+                if domain.is_workload_unhealthy(w) {
                     chosen = w.id.clone()
                     break
                 }
@@ -204,42 +271,57 @@ priv fn apply_loaded_workloads(mut s: State, move workloads: Vec<domain.Workload
         }
     }
     load_selected_details(mut s)
+    match move precomputed_topo {
+        .Some(g) => {
+            s.topology = move g
+            s.topo_loaded = true
+        },
+        .None => {
+            s.topo_loaded = false
+            if s.main_view == MainView.Topology {
+                ensure_topology_loaded(mut s)
+            }
+        },
+    }
     s.status_banner = match s.provider {
         .Docker => "${s.all_workloads.len()} containers across ${s.stacks.len()} stacks",
         .Kubernetes => "${s.all_workloads.len()} pods across ${s.stacks.len()} namespaces",
     }
 }
 
+priv fn clear_on_disconnect(mut s: State, msg: str) {
+    s.connected = false
+    s.stacks = []
+    s.all_workloads = []
+    s.topology = domain.TopologyGraph { nodes: [], edges: [] }
+    s.topo_loaded = false
+    s.selected_id = ""
+    s.selected_detail = .None
+    s.logs = []
+    s.logs_error = ""
+    s.issue_count = 0u64
+    s.confirm_recreate = false
+    s.status_banner = msg.clone()
+}
+
 pub fn refresh_all(mut s: State) needs { docker.Transport, kube.Transport } {
     match s.provider {
         .Docker => {
             match try docker.list_workloads(true) {
-                .Ok(workloads) => apply_loaded_workloads(mut s, move workloads),
-                .Err(err) => {
-                    s.stacks = []
-                    s.all_workloads = []
-                    s.selected_id = ""
-                    s.selected_detail = .None
-                    s.logs = []
-                    s.issue_count = 0u64
-                    sync_log_vlist(mut s)
-                    s.status_banner = "Docker unreachable: $err"
+                .Ok(workloads) => {
+                    let no_topo: Option<domain.TopologyGraph> = .None
+                    apply_loaded_workloads(mut s, move workloads, move no_topo)
                 },
+                .Err(err) => clear_on_disconnect(mut s, "Docker unreachable: $err"),
             }
         },
         .Kubernetes => {
             match try kube.list_workloads() {
-                .Ok(workloads) => apply_loaded_workloads(mut s, move workloads),
-                .Err(err) => {
-                    s.stacks = []
-                    s.all_workloads = []
-                    s.selected_id = ""
-                    s.selected_detail = .None
-                    s.logs = []
-                    s.issue_count = 0u64
-                    sync_log_vlist(mut s)
-                    s.status_banner = "Kubernetes (${s.kube_url}) unreachable: $err (run kubectl proxy)"
+                .Ok(workloads) => {
+                    let no_topo: Option<domain.TopologyGraph> = .None
+                    apply_loaded_workloads(mut s, move workloads, move no_topo)
                 },
+                .Err(err) => clear_on_disconnect(mut s, "Kubernetes (${s.kube_url}) unreachable: $err (run kubectl proxy)"),
             }
         },
     }
@@ -248,26 +330,32 @@ pub fn refresh_all(mut s: State) needs { docker.Transport, kube.Transport } {
 pub fn State.load(
     demo: bool,
     provider: ProviderKind,
+    main_view: MainView,
     socket_path: str,
     kube_url: str,
 ) -> State needs { docker.Transport, kube.Transport } {
     let s = State {
         demo,
+        connected: false,
         provider,
+        main_view,
         socket_path: socket_path.clone(),
         kube_url: kube_url.clone(),
         stacks: [],
         all_workloads: [],
+        topology: domain.TopologyGraph { nodes: [], edges: [] },
+        topo_loaded: false,
         selected_stack: .All,
         filter_mode: .All,
         selected_id: "",
         selected_detail: .None,
         logs: [],
+        logs_error: "",
         bottom_tab: .Logs,
         errors_only: false,
+        confirm_recreate: false,
         status_banner: "Connecting...",
         issue_count: 0u64,
-        log_vlist: build_log_vlist(0u64),
     }
     refresh_all(mut s)
     move s
@@ -320,6 +408,8 @@ priv fn switch_provider_to(mut s: State, next: ProviderKind) needs { docker.Tran
     s.filter_mode = .All
     s.selected_id = ""
     s.errors_only = false
+    s.confirm_recreate = false
+    s.topo_loaded = false
     refresh_all(mut s)
 }
 
@@ -334,6 +424,21 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                 .Kubernetes => ProviderKind.Docker,
             }
             switch_provider_to(mut s, next)
+        },
+        .SetMainView(view_mode) => {
+            s.main_view = view_mode
+            if s.main_view == MainView.Topology {
+                ensure_topology_loaded(mut s)
+            }
+        },
+        .ToggleMainView => {
+            s.main_view = match s.main_view {
+                .List => MainView.Topology,
+                .Topology => MainView.List,
+            }
+            if s.main_view == MainView.Topology {
+                ensure_topology_loaded(mut s)
+            }
         },
         .SelectAllStacks => {
             s.selected_stack = .All
@@ -352,6 +457,12 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                 load_selected_details(mut s)
             }
         },
+        .SelectTopoNode(ix) => {
+            if ix < s.topology.nodes.len() {
+                s.selected_id = s.topology.nodes[ix].workload_id.clone()
+                load_selected_details(mut s)
+            }
+        },
         .NextWorkload => step_selection(mut s, 1i64),
         .PrevWorkload => step_selection(mut s, -1i64),
         .SetFilter(mode) => {
@@ -363,7 +474,9 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
         },
         .ToggleErrorsOnly => {
             s.errors_only = !s.errors_only
-            sync_log_vlist(mut s)
+        },
+        .CancelConfirm => {
+            s.confirm_recreate = false
         },
         .StartSelected => {
             if s.provider == ProviderKind.Docker {
@@ -404,18 +517,27 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                         }
                     },
                     .Kubernetes => {
-                        match try kube.restart_workload(w.id) {
-                            .Ok(_) => {
-                                refresh_all(mut s)
-                                s.status_banner = "Recreated pod ${w.name}"
-                            },
-                            .Err(err) => s.status_banner = "Recreate failed: $err",
+                        if w.managed_by is .None {
+                            s.status_banner = "Refused: ${w.name} has no controller ownerReferences"
+                        } else if !s.confirm_recreate {
+                            s.confirm_recreate = true
+                            s.status_banner = "Click 'Confirm Delete' to delete managed pod ${w.name} (Esc to cancel)"
+                        } else {
+                            s.confirm_recreate = false
+                            match try kube.restart_workload(w.id) {
+                                .Ok(_) => {
+                                    refresh_all(mut s)
+                                    s.status_banner = "Deleted managed pod ${w.name} for controller recreation"
+                                },
+                                .Err(err) => s.status_banner = "Delete failed: $err",
+                            }
                         }
                     },
                 }
             }
         },
         .Refresh => {
+            s.confirm_recreate = false
             refresh_all(mut s)
         },
         .Quit => {

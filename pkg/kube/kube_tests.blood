@@ -1,12 +1,18 @@
 namespace kube
 
-test "parse_pod_ref splits namespace/name or defaults to default" {
-    let (ns1, n1) = parse_pod_ref("production/checkout-api-7f9b8c-xk2p9")
+test "parse_pod_ref validates DNS-1123 names and rejects injection or empty strings" {
+    let (ns1, n1) = parse_pod_ref("production/checkout-api-7f9b8c-xk2p9")?
     assert ns1 == "production"
     assert n1 == "checkout-api-7f9b8c-xk2p9"
-    let (ns2, n2) = parse_pod_ref("standalone-pod")
+    let (ns2, n2) = parse_pod_ref("standalone-pod")?
     assert ns2 == "default"
     assert n2 == "standalone-pod"
+
+    assert (try parse_pod_ref("")) is .Err(_)
+    assert (try parse_pod_ref("production/")) is .Err(_)
+    assert (try parse_pod_ref("prod%2Fsecrets?x=/y")) is .Err(_)
+    assert (try parse_pod_ref("a/b/c")) is .Err(_)
+    assert (try parse_pod_ref("production/..")) is .Err(_)
 }
 
 test "sim cluster groups namespaces and flags CrashLoopBackOff, OOMKilled, and ImagePullBackOff" {
@@ -30,7 +36,99 @@ test "sim cluster groups namespaces and flags CrashLoopBackOff, OOMKilled, and I
     }
 }
 
-test "sim cluster inspect redacts secrets and parses pod logs" {
+test "multi-container pods detect failing sidecars, init containers, CreateContainerError, and InvalidImageName" {
+    let raw = r#"{
+  "items": [
+    {
+      "metadata": {"name": "sidecar-pod", "namespace": "prod"},
+      "spec": {
+        "containers": [
+          {"name": "envoy", "image": "envoy:1"},
+          {"name": "app", "image": "acme/app:1"}
+        ]
+      },
+      "status": {
+        "phase": "Running",
+        "containerStatuses": [
+          {"name": "envoy", "ready": true, "restartCount": 0},
+          {"name": "app", "ready": false, "restartCount": 42, "state": {"waiting": {"reason": "CrashLoopBackOff"}}}
+        ]
+      }
+    },
+    {
+      "metadata": {"name": "init-fail-pod", "namespace": "prod"},
+      "spec": {
+        "initContainers": [{"name": "migrate", "image": "acme/migrate:bad"}],
+        "containers": [{"name": "api", "image": "acme/api:1"}]
+      },
+      "status": {
+        "phase": "Pending",
+        "initContainerStatuses": [
+          {"name": "migrate", "ready": false, "restartCount": 2, "state": {"waiting": {"reason": "ImagePullBackOff"}}}
+        ],
+        "containerStatuses": [
+          {"name": "api", "ready": false, "restartCount": 0, "state": {"waiting": {"reason": "PodInitializing"}}}
+        ]
+      }
+    },
+    {
+      "metadata": {"name": "bad-img-pod", "namespace": "prod"},
+      "spec": {"containers": [{"name": "c", "image": "bad::img"}]},
+      "status": {
+        "phase": "Pending",
+        "containerStatuses": [
+          {"name": "c", "ready": false, "state": {"waiting": {"reason": "InvalidImageName"}}}
+        ]
+      }
+    },
+    {
+      "metadata": {"name": "create-err-pod", "namespace": "prod"},
+      "spec": {"containers": [{"name": "c", "image": "acme/c:1"}]},
+      "status": {
+        "phase": "Pending",
+        "containerStatuses": [
+          {"name": "c", "ready": false, "state": {"waiting": {"reason": "CreateContainerError"}}}
+        ]
+      }
+    }
+  ]
+}"#
+    let workloads = decode_pod_list(std.bytes.of_str(raw))?
+    let issues = domain.diagnose_workloads(workloads)
+    assert issues.len() == 4
+    assert workloads[0].primary_container == "app"
+    assert workloads[0].ready_containers == 1u64
+    assert workloads[0].total_containers == 2u64
+    assert workloads[0].restart_count == .Some(42u64)
+    assert workloads[0].managed_by is .None
+
+    let details = decode_pod_list_details(std.bytes.of_str(raw), true)?
+    assert details[0].workload.image == "acme/app:1"
+    assert details[1].workload.image == "acme/migrate:bad"
+}
+
+test "restart_workload allows controller-managed pods and refuses bare or non-controller pods" {
+    assert is_loopback_http_url("http://127.0.0.1:8001")
+    assert is_loopback_http_url("http://localhost:8001")
+    assert is_loopback_http_url("http://[::1]:8001")
+    assert !is_loopback_http_url("http://localhost.evil.invalid:18001")
+    assert !is_loopback_http_url("http://127.0.0.1.invalid:8001")
+    assert !is_loopback_http_url("http://127.0.0.1@evil.com:8001")
+    assert !is_loopback_http_url("https://127.0.0.1:8001")
+
+    provide { Transport.Sim } {
+        let managed = try restart_workload("production/checkout-api-7f9b8c-xk2p9")
+        assert managed is .Ok(_)
+        let web_managed = try restart_workload("production/web-frontend-6c4d9f-m8q2t")
+        assert web_managed is .Ok(_)
+        let bare = try restart_workload("production/bare-debug-pod")
+        assert bare is .Err(Error.Api { status: 400u16, .. })
+        let non_ctrl = try restart_workload("production/configmap-owned-pod")
+        assert non_ctrl is .Err(Error.Api { status: 400u16, .. })
+    }
+}
+
+test "sim cluster inspect redacts secrets and decodes pod logs lossily" {
     provide { Transport.Sim } {
         let detail = inspect_workload("production/checkout-api-7f9b8c-xk2p9", true)?
         assert detail.restart_count == 14
@@ -40,8 +138,12 @@ test "sim cluster inspect redacts secrets and parses pod logs" {
 
         let logs = tail_logs("production/checkout-api-7f9b8c-xk2p9", 50)?
         assert logs.len() == 4
-        assert logs[2].stream == domain.LogStreamKind.Stderr
+        assert logs[2].stream == domain.LogStreamKind.Stdout
         assert logs[2].text.contains("migration lock timeout")
+
+        let lossy = decode_pod_logs([65u8, 66u8, 0xffu8, 10u8, 67u8, 68u8])
+        assert lossy.len() == 2
+        assert lossy[1].text == "CD"
     }
 }
 

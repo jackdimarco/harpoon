@@ -28,11 +28,70 @@ priv fn trim_trailing_slash(url: str) -> str {
     }
 }
 
+priv fn is_valid_port_str(s: str) -> bool {
+    if s.is_empty() || s.len() > 5 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(s)
+    match parsed {
+        .Some(p) => p >= 1u64 && p <= 65535u64,
+        .None => false,
+    }
+}
+
+pub fn is_loopback_http_url(base: str) -> bool {
+    if !base.starts_with("http://") {
+        return false
+    }
+    let rest = base[7..base.len()].clone()
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    let authority = rest[0..end].clone()
+    if authority.is_empty() || authority.contains("@") {
+        return false
+    }
+    if authority.starts_with("[") {
+        if authority == "[::1]" {
+            return true
+        }
+        if authority.starts_with("[::1]:") {
+            return is_valid_port_str(authority[6..authority.len()].clone())
+        }
+        return false
+    }
+    let colon = try authority.find(":")
+    match colon {
+        .Ok(pos) => {
+            let host = authority[0..pos].clone()
+            let port = if pos + 1 < authority.len() { authority[pos + 1..authority.len()].clone() } else { "" }
+            (host == "127.0.0.1" || host == "localhost") && is_valid_port_str(port)
+        },
+        .Err(_) => authority == "127.0.0.1" || authority == "localhost",
+    }
+}
+
 pub layer Transport.Http(base_url: str): Transport
     needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     fn request(method: http.Method, path: str) -> RawResponse fails { Error } {
         let base = trim_trailing_slash(base_url)
+        if !is_loopback_http_url(base) {
+            fail Error.Transport {
+                detail: "refusing non-loopback plaintext Kubernetes URL '$base' (use local kubectl proxy on 127.0.0.1)",
+            }
+        }
         let req = http.ClientRequest {
             method,
             url: "$base$path",
@@ -68,7 +127,8 @@ priv fn sim_pods_json() -> str {
       "metadata": {
         "name": "checkout-api-7f9b8c-xk2p9",
         "namespace": "production",
-        "labels": {"app": "checkout-api", "tier": "backend"}
+        "labels": {"app": "checkout-api", "tier": "backend"},
+        "ownerReferences": [{"kind": "ReplicaSet", "name": "checkout-api-7f9b8c", "controller": true}]
       },
       "spec": {
         "nodeName": "node-us-east-1a",
@@ -80,6 +140,7 @@ priv fn sim_pods_json() -> str {
             "command": ["/app/checkout", "--listen=:8080"],
             "env": [
               {"name": "ENV", "value": "production"},
+              {"name": "DB_HOST", "value": "postgres.production.svc.cluster.local:5432"},
               {"name": "STRIPE_API_KEY", "value": "sk_live_prod_secret"},
               {"name": "DB_PASSWORD", "value": "super-secret-pg-pass"}
             ],
@@ -108,7 +169,8 @@ priv fn sim_pods_json() -> str {
       "metadata": {
         "name": "web-frontend-6c4d9f-m8q2t",
         "namespace": "production",
-        "labels": {"app": "web-frontend"}
+        "labels": {"app": "web-frontend"},
+        "ownerReferences": [{"kind": "ReplicaSet", "name": "web-frontend-6c4d9f", "controller": true}]
       },
       "spec": {
         "nodeName": "node-us-east-1b",
@@ -116,7 +178,10 @@ priv fn sim_pods_json() -> str {
           {
             "name": "web",
             "image": "ghcr.io/acme/web:4.12.0",
-            "ports": [{"containerPort": 3000, "protocol": "TCP"}]
+            "ports": [{"containerPort": 3000, "protocol": "TCP"}],
+            "env": [
+              {"name": "API_URL", "value": "http://checkout-api.production.svc.cluster.local:8080"}
+            ]
           }
         ]
       },
@@ -133,7 +198,8 @@ priv fn sim_pods_json() -> str {
       "metadata": {
         "name": "postgres-0",
         "namespace": "production",
-        "labels": {"app": "postgres"}
+        "labels": {"app": "postgres"},
+        "ownerReferences": [{"kind": "StatefulSet", "name": "postgres", "controller": true}]
       },
       "spec": {
         "nodeName": "node-us-east-1a",
@@ -158,7 +224,8 @@ priv fn sim_pods_json() -> str {
       "metadata": {
         "name": "billing-worker-5d2a1b-9v7lp",
         "namespace": "payments",
-        "labels": {"app": "billing-worker"}
+        "labels": {"app": "billing-worker"},
+        "ownerReferences": [{"kind": "ReplicaSet", "name": "billing-worker-5d2a1b", "controller": true}]
       },
       "spec": {
         "nodeName": "node-us-east-1c",
@@ -169,6 +236,7 @@ priv fn sim_pods_json() -> str {
             "ports": [{"containerPort": 9090, "protocol": "TCP"}],
             "command": ["/app/worker", "--batch=500"],
             "env": [
+              {"name": "DB_HOST", "value": "postgres.production.svc.cluster.local:5432"},
               {"name": "QUEUE_URL", "value": "redis://redis.payments.svc:6379"},
               {"name": "LEDGER_TOKEN", "value": "tok_live_987654"}
             ],
@@ -197,7 +265,8 @@ priv fn sim_pods_json() -> str {
       "metadata": {
         "name": "fraud-scorer-8b3e1a-p4k8n",
         "namespace": "payments",
-        "labels": {"app": "fraud-scorer"}
+        "labels": {"app": "fraud-scorer"},
+        "ownerReferences": [{"kind": "ReplicaSet", "name": "fraud-scorer-8b3e1a", "controller": true}]
       },
       "spec": {
         "nodeName": "node-us-east-1c",
@@ -230,7 +299,7 @@ priv fn sim_pods_json() -> str {
 priv fn sim_single_pod_json(path: str) -> Option<str> {
     if path.contains("checkout-api-7f9b8c-xk2p9") {
         return .Some(r#"{
-  "metadata": {"name": "checkout-api-7f9b8c-xk2p9", "namespace": "production", "labels": {"app": "checkout-api"}},
+  "metadata": {"name": "checkout-api-7f9b8c-xk2p9", "namespace": "production", "labels": {"app": "checkout-api"}, "ownerReferences": [{"kind": "ReplicaSet", "name": "checkout-api-7f9b8c", "controller": true}]},
   "spec": {
     "nodeName": "node-us-east-1a",
     "containers": [{
@@ -240,6 +309,7 @@ priv fn sim_single_pod_json(path: str) -> Option<str> {
       "command": ["/app/checkout", "--listen=:8080"],
       "env": [
         {"name": "ENV", "value": "production"},
+        {"name": "DB_HOST", "value": "postgres.production.svc.cluster.local:5432"},
         {"name": "STRIPE_API_KEY", "value": "sk_live_prod_secret"},
         {"name": "DB_PASSWORD", "value": "super-secret-pg-pass"}
       ],
@@ -262,7 +332,7 @@ priv fn sim_single_pod_json(path: str) -> Option<str> {
     }
     if path.contains("billing-worker-5d2a1b-9v7lp") {
         return .Some(r#"{
-  "metadata": {"name": "billing-worker-5d2a1b-9v7lp", "namespace": "payments", "labels": {"app": "billing-worker"}},
+  "metadata": {"name": "billing-worker-5d2a1b-9v7lp", "namespace": "payments", "labels": {"app": "billing-worker"}, "ownerReferences": [{"kind": "ReplicaSet", "name": "billing-worker-5d2a1b", "controller": true}]},
   "spec": {
     "nodeName": "node-us-east-1c",
     "containers": [{
@@ -271,6 +341,7 @@ priv fn sim_single_pod_json(path: str) -> Option<str> {
       "ports": [{"containerPort": 9090, "protocol": "TCP"}],
       "command": ["/app/worker", "--batch=500"],
       "env": [
+        {"name": "DB_HOST", "value": "postgres.production.svc.cluster.local:5432"},
         {"name": "QUEUE_URL", "value": "redis://redis.payments.svc:6379"},
         {"name": "LEDGER_TOKEN", "value": "tok_live_987654"}
       ],
@@ -293,7 +364,7 @@ priv fn sim_single_pod_json(path: str) -> Option<str> {
     }
     if path.contains("fraud-scorer-8b3e1a-p4k8n") {
         return .Some(r#"{
-  "metadata": {"name": "fraud-scorer-8b3e1a-p4k8n", "namespace": "payments", "labels": {"app": "fraud-scorer"}},
+  "metadata": {"name": "fraud-scorer-8b3e1a-p4k8n", "namespace": "payments", "labels": {"app": "fraud-scorer"}, "ownerReferences": [{"kind": "ReplicaSet", "name": "fraud-scorer-8b3e1a", "controller": true}]},
   "spec": {
     "nodeName": "node-us-east-1c",
     "containers": [{
@@ -317,10 +388,15 @@ priv fn sim_single_pod_json(path: str) -> Option<str> {
     }
     if path.contains("web-frontend-6c4d9f-m8q2t") {
         return .Some(r#"{
-  "metadata": {"name": "web-frontend-6c4d9f-m8q2t", "namespace": "production", "labels": {"app": "web-frontend"}},
+  "metadata": {"name": "web-frontend-6c4d9f-m8q2t", "namespace": "production", "labels": {"app": "web-frontend"}, "ownerReferences": [{"kind": "ReplicaSet", "name": "web-frontend-6c4d9f", "controller": true}]},
   "spec": {
     "nodeName": "node-us-east-1b",
-    "containers": [{"name": "web", "image": "ghcr.io/acme/web:4.12.0", "ports": [{"containerPort": 3000, "protocol": "TCP"}]}]
+    "containers": [{
+      "name": "web",
+      "image": "ghcr.io/acme/web:4.12.0",
+      "ports": [{"containerPort": 3000, "protocol": "TCP"}],
+      "env": [{"name": "API_URL", "value": "http://checkout-api.production.svc.cluster.local:8080"}]
+    }]
   },
   "status": {
     "phase": "Running",
@@ -332,7 +408,7 @@ priv fn sim_single_pod_json(path: str) -> Option<str> {
     }
     if path.contains("postgres-0") {
         return .Some(r#"{
-  "metadata": {"name": "postgres-0", "namespace": "production", "labels": {"app": "postgres"}},
+  "metadata": {"name": "postgres-0", "namespace": "production", "labels": {"app": "postgres"}, "ownerReferences": [{"kind": "StatefulSet", "name": "postgres", "controller": true}]},
   "spec": {
     "nodeName": "node-us-east-1a",
     "containers": [{"name": "postgres", "image": "postgres:17-alpine", "ports": [{"containerPort": 5432, "protocol": "TCP"}]}]
@@ -343,6 +419,20 @@ priv fn sim_single_pod_json(path: str) -> Option<str> {
     "startTime": "2026-12-27T08:00:00Z",
     "containerStatuses": [{"name": "postgres", "ready": true, "restartCount": 0}]
   }
+}"#)
+    }
+    if path.contains("bare-debug-pod") {
+        return .Some(r#"{
+  "metadata": {"name": "bare-debug-pod", "namespace": "production"},
+  "spec": {"containers": [{"name": "debug", "image": "alpine:3.20"}]},
+  "status": {"phase": "Running", "containerStatuses": [{"name": "debug", "ready": true, "restartCount": 0}]}
+}"#)
+    }
+    if path.contains("configmap-owned-pod") {
+        return .Some(r#"{
+  "metadata": {"name": "configmap-owned-pod", "namespace": "production", "ownerReferences": [{"kind": "ConfigMap", "name": "settings", "controller": false}]},
+  "spec": {"containers": [{"name": "app", "image": "alpine:3.20"}]},
+  "status": {"phase": "Running", "containerStatuses": [{"name": "app", "ready": true, "restartCount": 0}]}
 }"#)
     }
     .None

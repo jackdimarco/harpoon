@@ -1,5 +1,25 @@
 namespace docker
 
+priv fn is_alnum_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+pub fn validate_container_ref(raw: str) -> str fails { Error } {
+    if raw.is_empty() || raw.len() > 128 {
+        fail Error.Api { status: 400u16, message: "invalid container reference: '$raw'" }
+    }
+    if !is_alnum_byte(raw.byte(0)) || raw.contains("..") {
+        fail Error.Api { status: 400u16, message: "invalid container reference: '$raw'" }
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if !is_alnum_byte(b) && b != '_' && b != '.' && b != '-' {
+            fail Error.Api { status: 400u16, message: "invalid container reference: '$raw'" }
+        }
+    }
+    raw.clone()
+}
+
 priv fn check_status(resp: RawResponse, resource_id: str) fails { Error } {
     if resp.status >= 200u16 && resp.status < 300u16 {
         return ()
@@ -35,8 +55,9 @@ pub fn inspect_workload(id: str, redact_secrets: bool) -> domain.WorkloadDetail
     needs { Transport }
     fails { Error }
 {
-    let resp = Transport.request(http.Method.Get, "/containers/$id/json")?
-    check_status(resp, id)?
+    let safe_id = validate_container_ref(id)?
+    let resp = Transport.request(http.Method.Get, "/containers/$safe_id/json")?
+    check_status(resp, safe_id)?
     decode_container_detail(resp.body, redact_secrets)?
 }
 
@@ -44,9 +65,11 @@ pub fn tail_logs(id: str, tail: u64) -> Vec<domain.LogLine>
     needs { Transport }
     fails { Error }
 {
-    let path = "/containers/$id/logs?stdout=1&stderr=1&timestamps=1&tail=$tail"
+    let safe_id = validate_container_ref(id)?
+    let capped = if tail > 2000u64 { 2000u64 } else { tail }
+    let path = "/containers/$safe_id/logs?stdout=1&stderr=1&timestamps=1&tail=$capped"
     let resp = Transport.request(http.Method.Get, path)?
-    check_status(resp, id)?
+    check_status(resp, safe_id)?
     decode_log_frames(resp.body)
 }
 
@@ -54,30 +77,33 @@ pub fn start_workload(id: str) -> ()
     needs { Transport }
     fails { Error }
 {
-    let resp = Transport.request(http.Method.Post, "/containers/$id/start")?
+    let safe_id = validate_container_ref(id)?
+    let resp = Transport.request(http.Method.Post, "/containers/$safe_id/start")?
     if resp.status == 304u16 {
         return ()
     }
-    check_status(resp, id)?
+    check_status(resp, safe_id)?
 }
 
 pub fn stop_workload(id: str) -> ()
     needs { Transport }
     fails { Error }
 {
-    let resp = Transport.request(http.Method.Post, "/containers/$id/stop")?
+    let safe_id = validate_container_ref(id)?
+    let resp = Transport.request(http.Method.Post, "/containers/$safe_id/stop")?
     if resp.status == 304u16 {
         return ()
     }
-    check_status(resp, id)?
+    check_status(resp, safe_id)?
 }
 
 pub fn restart_workload(id: str) -> ()
     needs { Transport }
     fails { Error }
 {
-    let resp = Transport.request(http.Method.Post, "/containers/$id/restart")?
-    check_status(resp, id)?
+    let safe_id = validate_container_ref(id)?
+    let resp = Transport.request(http.Method.Post, "/containers/$safe_id/restart")?
+    check_status(resp, safe_id)?
 }
 
 pub fn diagnose(all: bool) -> Vec<domain.HealthIssue>
@@ -86,4 +112,42 @@ pub fn diagnose(all: bool) -> Vec<domain.HealthIssue>
 {
     let workloads = list_workloads(all)?
     domain.diagnose_workloads(workloads)
+}
+
+pub fn build_topology(all: bool) -> domain.TopologyGraph
+    needs { Transport }
+    fails { Error }
+{
+    let workloads = list_workloads(all)?
+    let details: Vec<domain.WorkloadDetail> = []
+    for w in workloads {
+        match try inspect_workload(w.id, true) {
+            .Ok(d) => {
+                let merged_w = domain.Workload {
+                    ports: if d.workload.ports.is_empty() { w.ports.clone() } else { d.workload.ports.clone() },
+                    status_text: if w.status_text.is_empty() { d.workload.status_text.clone() } else { w.status_text.clone() },
+                    ..d.workload
+                }
+                details.push(domain.WorkloadDetail {
+                    workload: merged_w,
+                    ..d
+                })
+            },
+            .Err(_) => {
+                details.push(domain.WorkloadDetail {
+                    workload: w.clone(),
+                    command: [],
+                    env: [],
+                    mounts: [],
+                    restart_count: 0u64,
+                    exit_code: 0i64,
+                    oom_killed: false,
+                    error_message: "",
+                    started_at: "",
+                    finished_at: "",
+                })
+            },
+        }
+    }
+    domain.build_topology(details)
 }

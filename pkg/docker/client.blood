@@ -1,0 +1,89 @@
+namespace docker
+
+priv fn check_status(resp: RawResponse, resource_id: str) fails { Error } {
+    if resp.status >= 200u16 && resp.status < 300u16 {
+        return ()
+    }
+    if resp.status == 404u16 && !resource_id.is_empty() {
+        fail Error.NotFound { id: resource_id.clone() }
+    }
+    fail Error.Api {
+        status: resp.status,
+        message: decode_api_error_message(resp.body),
+    }
+}
+
+pub fn list_workloads(all: bool) -> Vec<domain.Workload>
+    needs { Transport }
+    fails { Error }
+{
+    let query = if all { "/containers/json?all=1" } else { "/containers/json?all=0" }
+    let resp = Transport.request(http.Method.Get, query)?
+    check_status(resp, "")?
+    decode_containers(resp.body)?
+}
+
+pub fn list_stacks(all: bool) -> Vec<domain.Stack>
+    needs { Transport }
+    fails { Error }
+{
+    let workloads = list_workloads(all)?
+    domain.group_stacks(workloads)
+}
+
+pub fn inspect_workload(id: str, redact_secrets: bool) -> domain.WorkloadDetail
+    needs { Transport }
+    fails { Error }
+{
+    let resp = Transport.request(http.Method.Get, "/containers/$id/json")?
+    check_status(resp, id)?
+    decode_container_detail(resp.body, redact_secrets)?
+}
+
+pub fn tail_logs(id: str, tail: u64) -> Vec<domain.LogLine>
+    needs { Transport }
+    fails { Error }
+{
+    let path = "/containers/$id/logs?stdout=1&stderr=1&timestamps=1&tail=$tail"
+    let resp = Transport.request(http.Method.Get, path)?
+    check_status(resp, id)?
+    decode_log_frames(resp.body)
+}
+
+pub fn start_workload(id: str) -> ()
+    needs { Transport }
+    fails { Error }
+{
+    let resp = Transport.request(http.Method.Post, "/containers/$id/start")?
+    if resp.status == 304u16 {
+        return ()
+    }
+    check_status(resp, id)?
+}
+
+pub fn stop_workload(id: str) -> ()
+    needs { Transport }
+    fails { Error }
+{
+    let resp = Transport.request(http.Method.Post, "/containers/$id/stop")?
+    if resp.status == 304u16 {
+        return ()
+    }
+    check_status(resp, id)?
+}
+
+pub fn restart_workload(id: str) -> ()
+    needs { Transport }
+    fails { Error }
+{
+    let resp = Transport.request(http.Method.Post, "/containers/$id/restart")?
+    check_status(resp, id)?
+}
+
+pub fn diagnose(all: bool) -> Vec<domain.HealthIssue>
+    needs { Transport }
+    fails { Error }
+{
+    let workloads = list_workloads(all)?
+    domain.diagnose_workloads(workloads)
+}

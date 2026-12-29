@@ -20,9 +20,10 @@ Requirements: Blood `0.0.26` and Clang 16+.
 ./scripts/verify.sh
 ```
 
-## Blood Field Notes
+## Documentation
 
-As we build Harpoon on pre-alpha Blood, we track real-world language quirks, stdlib gaps, and upstream issue candidates in [docs/BLOOD_NOTES.md](docs/BLOOD_NOTES.md).
+- [docs/DECISIONS.md](docs/DECISIONS.md): Architecture Decision Records (ADRs) explaining every major design choice and tradeoff.
+- [docs/BLOOD_NOTES.md](docs/BLOOD_NOTES.md): Running field notes on pre-alpha Blood quirks, stdlib gaps, and upstream issue candidates.
 
 ## License
 

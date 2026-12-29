@@ -1,8 +1,85 @@
 namespace domain
 
-test "parse_state maps docker lifecycle states" {
+priv fn sample_workload(
+    id: str,
+    name: str,
+    stack: Option<str>,
+    state: WorkloadState,
+    health: HealthStatus,
+    status_text: str,
+) -> Workload {
+    Workload {
+        id: id.clone(),
+        short_id: shorten_id(id),
+        name: name.clone(),
+        image: "alpine:3.20",
+        stack: stack.clone(),
+        service_name: .None,
+        state,
+        health,
+        status_text: status_text.clone(),
+        created_unix: 1700000000,
+        ports: [],
+        networks: [],
+    }
+}
+
+test "parse_state and parse_health map lifecycle strings" {
     assert parse_state("running") == WorkloadState.Running
     assert parse_state("exited") == WorkloadState.Exited
     assert parse_state("restarting") == WorkloadState.Restarting
     assert parse_state("unexpected") == WorkloadState.Unknown
+    assert parse_health("healthy") == HealthStatus.Healthy
+    assert parse_health("unhealthy") == HealthStatus.Unhealthy
+    assert parse_health("starting") == HealthStatus.Starting
+    assert parse_health("") == HealthStatus.None
+}
+
+test "shorten_id and normalize_name handle edge cases" {
+    assert shorten_id("abcdef1234567890") == "abcdef123456"
+    assert shorten_id("short") == "short"
+    assert normalize_name("/api-1") == "api-1"
+    assert normalize_name("worker") == "worker"
+}
+
+test "group_stacks sorts compose projects and separates standalone" {
+    let items: Vec<Workload> = [
+        sample_workload("111111111111aaaa", "solo-redis", .None, .Running, .Healthy, "Up 5m"),
+        sample_workload("222222222222bbbb", "shop-web", .Some("shop"), .Running, .Healthy, "Up 5m"),
+        sample_workload("333333333333cccc", "shop-api", .Some("shop"), .Running, .Unhealthy, "Up 5m (unhealthy)"),
+        sample_workload("444444444444dddd", "analytics-worker", .Some("analytics"), .Exited, .None, "Exited (137) 2m ago"),
+    ]
+    let stacks = group_stacks(items)
+    assert stacks.len() == 3
+    assert stacks[0].name == "analytics"
+    assert stacks[0].running_count == 0
+    assert stacks[0].unhealthy_count == 1
+    assert stacks[1].name == "shop"
+    assert stacks[1].running_count == 2
+    assert stacks[1].unhealthy_count == 1
+    assert stacks[1].workloads[0].name == "shop-api"
+    assert stacks[1].workloads[1].name == "shop-web"
+    assert stacks[2].name == "standalone"
+    assert stacks[2].is_standalone
+}
+
+test "diagnose_workloads flags failing containers and ignores clean exits" {
+    let items: Vec<Workload> = [
+        sample_workload("111111111111", "ok-job", .Some("batch"), .Exited, .None, "Exited (0) 1m ago"),
+        sample_workload("222222222222", "crash-job", .Some("batch"), .Exited, .None, "Exited (1) 1m ago"),
+        sample_workload("333333333333", "loop-api", .Some("web"), .Restarting, .None, "Restarting (1) 3s ago"),
+        sample_workload("444444444444", "sick-db", .Some("web"), .Running, .Unhealthy, "Up 10m (unhealthy)"),
+    ]
+    let issues = diagnose_workloads(items)
+    assert issues.len() == 3
+    assert issues[0].workload_name == "crash-job"
+    assert issues[1].workload_name == "loop-api"
+    assert issues[2].workload_name == "sick-db"
+}
+
+test "redact_env_entry hides sensitive values while keeping non-secrets" {
+    assert redact_env_entry("DATABASE_PASSWORD=supersecret") == "DATABASE_PASSWORD=<redacted>"
+    assert redact_env_entry("OPENAI_API_KEY=sk-12345") == "OPENAI_API_KEY=<redacted>"
+    assert redact_env_entry("PORT=8080") == "PORT=8080"
+    assert redact_env_entry("NO_EQUALS") == "NO_EQUALS"
 }

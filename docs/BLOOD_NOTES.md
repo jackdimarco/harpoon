@@ -9,4 +9,4 @@ Items with clean, reproducible minimal cases are candidates for upstream issues 
 | # | Blood Version | Area | Summary | Workaround in Harpoon | Upstream Status |
 |---|---|---|---|---|---|
 | 1 | `0.0.26` | `std.sys` | No native Windows Named Pipe client (`\\.\pipe\docker_engine`); `std.sys.Unix` returns `ENOSYS` on Windows. | Isolate transport behind `service DockerTransport`; use `std.sys.Unix` on Linux/WSL2/macOS first, add a thin Win32 Named Pipe adapter later. | Tracking |
-| 2 | `0.0.26` | `pkg/http` | Verify ergonomic high-level HTTP/1.1 client over a raw Unix domain socket `std.os.Fd` (vs. `HttpStream.open_fd_with_cancel`). | Evaluate in `pkg/docker` and log exact API friction if any. | Investigating |
+| 2 | `0.0.26` | `pkg/http` | `http.HttpStream.open_fd` works cleanly over `std.sys.Unix.connect` with `provide { http.TlsNone }`, zero C FFI needed. | Used directly in `docker.Transport.UnixSocket`. | Resolved (works cleanly) |

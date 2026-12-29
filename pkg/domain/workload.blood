@@ -1,6 +1,6 @@
 namespace domain
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum WorkloadState {
     Running,
     Paused,
@@ -11,7 +11,21 @@ pub enum WorkloadState {
     Unknown,
 }
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
+pub enum HealthStatus {
+    Healthy,
+    Unhealthy,
+    Starting,
+    None,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum LogStreamKind {
+    Stdout,
+    Stderr,
+}
+
+@derive(Eq, Show, std.Json)
 pub struct PortMapping {
     pub host_ip: str,
     pub host_port: u16,
@@ -19,16 +33,80 @@ pub struct PortMapping {
     pub protocol: str,
 }
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
+pub struct NetworkEndpoint {
+    pub network_name: str,
+    pub ip_address: str,
+    pub aliases: Vec<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MountPoint {
+    pub kind: str,
+    pub source: str,
+    pub destination: str,
+    pub read_only: bool,
+}
+
+@derive(Eq, Show, std.Json)
 pub struct Workload {
     pub id: str,
+    pub short_id: str,
     pub name: str,
     pub image: str,
     pub stack: Option<str>,
     pub service_name: Option<str>,
     pub state: WorkloadState,
+    pub health: HealthStatus,
     pub status_text: str,
+    pub created_unix: i64,
     pub ports: Vec<PortMapping>,
+    pub networks: Vec<NetworkEndpoint>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WorkloadDetail {
+    pub workload: Workload,
+    pub command: Vec<str>,
+    pub env: Vec<str>,
+    pub mounts: Vec<MountPoint>,
+    pub restart_count: u64,
+    pub exit_code: i64,
+    pub oom_killed: bool,
+    pub error_message: str,
+    pub started_at: str,
+    pub finished_at: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Stack {
+    pub name: str,
+    pub is_standalone: bool,
+    pub workloads: Vec<Workload>,
+    pub running_count: u64,
+    pub unhealthy_count: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LogLine {
+    pub stream: LogStreamKind,
+    pub timestamp: Option<str>,
+    pub text: str,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum IssueSeverity {
+    Critical,
+    Warning,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HealthIssue {
+    pub workload_id: str,
+    pub workload_name: str,
+    pub stack_name: str,
+    pub severity: IssueSeverity,
+    pub summary: str,
 }
 
 pub fn parse_state(raw: str) -> WorkloadState {
@@ -40,5 +118,30 @@ pub fn parse_state(raw: str) -> WorkloadState {
         "dead" => .Dead,
         "created" => .Created,
         _ => .Unknown,
+    }
+}
+
+pub fn parse_health(raw: str) -> HealthStatus {
+    match raw {
+        "healthy" => .Healthy,
+        "unhealthy" => .Unhealthy,
+        "starting" => .Starting,
+        _ => .None,
+    }
+}
+
+pub fn shorten_id(id: str) -> str {
+    if id.len() <= 12 {
+        id.clone()
+    } else {
+        id[0..12].clone()
+    }
+}
+
+pub fn normalize_name(raw: str) -> str {
+    if raw.starts_with("/") {
+        raw[1..raw.len()].clone()
+    } else {
+        raw.clone()
     }
 }

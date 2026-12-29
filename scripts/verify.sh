@@ -22,5 +22,7 @@ echo "==> blood build"
 mkdir -p /tmp/harpoon-build
 blood build harpoon.main -o /tmp/harpoon-build/harpoon
 
-echo "==> smoke run"
-/tmp/harpoon-build/harpoon
+echo "==> smoke run (demo mode)"
+/tmp/harpoon-build/harpoon --demo ps
+/tmp/harpoon-build/harpoon --demo diagnose
+/tmp/harpoon-build/harpoon --demo logs b2c3d4e5f678 --errors

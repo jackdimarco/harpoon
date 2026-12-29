@@ -227,7 +227,7 @@ priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
                 ui.kit.kbd(mut v, "a", "a", .Dark)
                 v.text("l_a", "Auto", text_muted_sm)
                 v.space()
-                ui.kit.kbd(mut v, "tabs", "1-3", .Dark)
+                ui.kit.kbd(mut v, "tabs", if is_k8s { "1-3" } else { "1-2" }, .Dark)
                 v.text("l_tabs", "Tabs", text_muted_sm)
             }
         }
@@ -717,6 +717,34 @@ priv fn draw_logs_view(s: State, p: Palette, lines: [domain.LogLine], mut v: ui.
     }
 }
 
+priv fn draw_mem_bar(p: Palette, mut v: ui.View<Msg>, pct: f64) {
+    let clamped = if pct < 0.0 { 0.0 } else if pct > 100.0 { 100.0 } else { pct }
+    let bar_w: f32 = 140.0
+    let fill_w: f32 = (clamped / 100.0).to_f32() * bar_w
+    let fill_col = if clamped >= 85.0 {
+        p.danger
+    } else if clamped >= 70.0 {
+        p.amber
+    } else {
+        p.emerald
+    }
+    let track_st = v.style(ui.Style {
+        bg: .Some(p.sidebar),
+        border: .Some(p.border_strong),
+        border_w: 1.0,
+        radius: 3.0,
+    })
+    let fill_st = v.style(ui.Style {
+        bg: .Some(fill_col),
+        radius: 2.0,
+    })
+    v.row("mem_track", ui.Box { w: .Fixed { pt: bar_w }, h: .Fixed { pt: 6.0 }, style: track_st }) { mut v =>
+        if fill_w >= 2.0 {
+            v.rect("mem_fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fill_st })
+        }
+    }
+}
+
 priv fn draw_inspect_view(s: State, p: Palette, mut v: ui.View<Msg>) {
     let key_st = v.style(ui.Style {
         font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
@@ -726,15 +754,66 @@ priv fn draw_inspect_view(s: State, p: Palette, mut v: ui.View<Msg>) {
         font: ui.Font.sized(12.5, ui.FACE_MONO),
         color: .Some(p.text),
     })
+    let warn_val_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_MONO),
+        color: .Some(p.crimson_text),
+    })
     let sec_st = v.style(ui.Style {
         font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
         color: .Some(p.text_secondary),
+    })
+    let stat_card_st = v.style(ui.Style {
+        bg: .Some(p.surface),
+        border: .Some(p.border),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets.xy(12.0, 8.0),
     })
 
     v.scroll("inspect_scroll", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 12.0), gap: 10.0 }) { mut v =>
         match s.selected_detail {
             .None => v.text("none", "Select a workload to inspect its configuration.", key_st),
             .Some(d) => {
+                v.row("stats_row", ui.Box { h: .Hug, gap: 24.0, align: .Start, style: stat_card_st }) { mut v =>
+                    match s.selected_stats {
+                        .Some(st) => {
+                            let mem_bad = domain.is_memory_pressure(st)
+                            v.col("s_cpu", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                                v.text("k", "CPU", key_st)
+                                v.row("cv", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center }) { mut v =>
+                                    v.text("v", domain.format_cpu_compact(st), val_st)
+                                }
+                            }
+                            v.col("s_mem", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                                v.text("k", "MEMORY", key_st)
+                                v.row("mv", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, gap: 10.0, align: .Center }) { mut v =>
+                                    v.text("v", domain.format_memory_compact(st), if mem_bad { warn_val_st } else { val_st })
+                                    if st.memory_percent is .Some(pct) {
+                                        draw_mem_bar(p, mut v, pct)
+                                        if pct >= 85.0 {
+                                            draw_status_badge(p, mut v, "mem_p", "HIGH", .Danger)
+                                        } else if pct >= 70.0 {
+                                            ui.kit.badge(mut v, "mem_p", "ELEVATED", .Warn, .Dark)
+                                        }
+                                    }
+                                }
+                            }
+                            if st.pids is .Some(pids) {
+                                v.col("s_pids", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                                    v.text("k", "PIDS", key_st)
+                                    v.row("pv", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center }) { mut v =>
+                                        v.text("v", "$pids", val_st)
+                                    }
+                                }
+                            }
+                        },
+                        .None => {
+                            let note = if !s.stats_note.is_empty() { s.stats_note.clone() } else { "Resource metrics unavailable" }
+                            v.text("s_none", "RESOURCES: $note", key_st)
+                        },
+                    }
+                }
+
                 v.row("meta_row", ui.Box { h: .Hug, gap: 24.0 }) { mut v =>
                     v.col("m1", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
                         v.text("k1", "IMAGE", key_st)
@@ -934,10 +1013,15 @@ pub fn launch(
     needs { docker.Transport, kube.Transport, ui.WindowHost }
 {
     let initial = State.load(demo, provider, main_view, socket_path, kube_url)
-    if provider == ProviderKind.Kubernetes {
-        initial.bottom_tab = initial_tab
+    let want_tab = if provider == ProviderKind.Kubernetes {
+        initial_tab
     } else if initial_tab != BottomTab.Events {
-        initial.bottom_tab = initial_tab
+        initial_tab
+    } else {
+        BottomTab.Logs
+    }
+    if want_tab != initial.bottom_tab {
+        let _ = update(mut initial, .SetBottomTab(want_tab), ui.Cmds.new<Msg>())
     }
     ui.run("Harpoon", 1280.0, 820.0, move initial, draw, update)
 }

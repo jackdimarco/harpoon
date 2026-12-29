@@ -20,37 +20,68 @@ pub service Transport {
     fn request(method: http.Method, path: str) -> RawResponse fails { Error };
 }
 
+pub fn docker_request_timeout(method: http.Method) -> http.ClientTimeout {
+    if method == http.Method.Get || method == http.Method.Head {
+        http.ClientTimeout {
+            connect_ms: 2_500u64,
+            headers_ms: 5_000u64,
+            total_ms: 8_000u64,
+            idle_ms: 5_000u64,
+        }
+    } else {
+        // Docker stop/restart waits out the container's SIGTERM grace period (10s+ default) before replying.
+        http.ClientTimeout {
+            connect_ms: 5_000u64,
+            headers_ms: 30_000u64,
+            total_ms: 35_000u64,
+            idle_ms: 30_000u64,
+        }
+    }
+}
+
 pub layer Transport.UnixSocket(socket_path: str): Transport
-    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
 {
     fn request(method: http.Method, path: str) -> RawResponse fails { Error } {
-        let fd = try std.sys.Unix.connect(socket_path)
-        let conn = match move fd {
-            .Ok(handle) => move handle,
-            .Err(err) => fail Error.Transport { detail: "connect $socket_path: $err" },
-        }
+        let timeout = docker_request_timeout(method)
         let req = http.ClientRequest {
             method,
             url: "http://localhost$path",
+            timeout,
         }
         let cfg = http.StreamConfig {
             allow_http: true,
             allow_private_ips: true,
             max_body_bytes: .Some(16_777_216u64),
         }
-        provide { http.TlsNone } {
-            let opened = try http.HttpStream.open_fd(move conn, req, cfg)
-            let stream = match move opened {
-                .Ok(s) => move s,
-                .Err(err) => fail Error.Transport { detail: err.describe() },
+        let res: Result<RawResponse, Error> = try {
+            with_timeout(std.time.millis(timeout.total_ms.to_i64())) {
+                match try std.sys.Unix.connect(socket_path) {
+                    .Err(err) => Result.Err(Error.Transport { detail: "connect $socket_path: $err" }),
+                    .Ok(conn) => provide { http.TlsNone } {
+                        match try http.HttpStream.open_fd(move conn, req, cfg) {
+                            .Err(err) => Result.Err(Error.Transport { detail: err.describe() }),
+                            .Ok(stream) => {
+                                let status = stream.status()
+                                let read_res = try stream.read_all_bytes()
+                                http.HttpStream.close(move stream)
+                                match move read_res {
+                                    .Ok(body) => Result.Ok(RawResponse { status, body: move body }),
+                                    .Err(err) => Result.Err(Error.Transport { detail: err.describe() }),
+                                }
+                            },
+                        }
+                    },
+                }
             }
-            let status = stream.status()
-            let read_res = try stream.read_all_bytes()
-            http.HttpStream.close(move stream)
-            match move read_res {
-                .Ok(body) => RawResponse { status, body: move body },
-                .Err(err) => fail Error.Transport { detail: err.describe() },
-            }
+        } catch {
+            std.tasks.Timeout {} => Result.Err(Error.Transport {
+                detail: "docker request timed out after ${timeout.total_ms}ms",
+            }),
+        }
+        match move res {
+            .Ok(resp) => move resp,
+            .Err(err) => fail err,
         }
     }
 }
@@ -366,12 +397,65 @@ priv fn sim_logs_for_path(path: str) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
+priv fn sim_stats_json(path: str) -> str {
+    if path.starts_with("/containers/a1b2c3d4e5f6") {
+        return r#"{
+  "cpu_stats": {"cpu_usage": {"total_usage": 1080000000}, "system_cpu_usage": 100000000000, "online_cpus": 4},
+  "precpu_stats": {"cpu_usage": {"total_usage": 1000000000}, "system_cpu_usage": 90000000000, "online_cpus": 4},
+  "memory_stats": {"usage": 146800640, "limit": 536870912, "stats": {"inactive_file": 20971520}},
+  "pids_stats": {"current": 14}
+}"#
+    }
+    if path.starts_with("/containers/c3d4e5f67890") {
+        return r#"{
+  "cpu_stats": {"cpu_usage": {"total_usage": 2150000000}, "system_cpu_usage": 100000000000, "online_cpus": 4},
+  "precpu_stats": {"cpu_usage": {"total_usage": 2000000000}, "system_cpu_usage": 90000000000, "online_cpus": 4},
+  "memory_stats": {"usage": 461373440, "limit": 2147483648, "stats": {"inactive_file": 104857600}},
+  "pids_stats": {"current": 22}
+}"#
+    }
+    if path.starts_with("/containers/d4e5f6789012") {
+        return r#"{
+  "cpu_stats": {"cpu_usage": {"total_usage": 3950000000}, "system_cpu_usage": 100000000000, "online_cpus": 4},
+  "precpu_stats": {"cpu_usage": {"total_usage": 3000000000}, "system_cpu_usage": 90000000000, "online_cpus": 4},
+  "memory_stats": {"usage": 499122176, "limit": 536870912, "stats": {"inactive_file": 16777216}},
+  "pids_stats": {"current": 31}
+}"#
+    }
+    if path.starts_with("/containers/e5f678901234") {
+        return r#"{
+  "cpu_stats": {"cpu_usage": {"total_usage": 1020000000}, "system_cpu_usage": 100000000000, "online_cpus": 4},
+  "precpu_stats": {"cpu_usage": {"total_usage": 1000000000}, "system_cpu_usage": 90000000000, "online_cpus": 4},
+  "memory_stats": {"usage": 52428800, "limit": 268435456, "stats": {"inactive_file": 8388608}},
+  "pids_stats": {"current": 6}
+}"#
+    }
+    r#"{
+  "cpu_stats": {"cpu_usage": {"total_usage": 2620000000}, "system_cpu_usage": 100000000000, "online_cpus": 4},
+  "precpu_stats": {"cpu_usage": {"total_usage": 2000000000}, "system_cpu_usage": 90000000000, "online_cpus": 4},
+  "memory_stats": {"usage": 469762048, "limit": 536870912, "stats": {"inactive_file": 33554432}},
+  "pids_stats": {"current": 48}
+}"#
+}
+
 pub layer Transport.Sim: Transport {
     fn request(method: http.Method, path: str) -> RawResponse fails { Error } {
         if method == http.Method.Get && path.starts_with("/containers/json") {
             return RawResponse {
                 status: 200u16,
                 body: std.bytes.of_str(sim_containers_json()),
+            }
+        }
+        if method == http.Method.Get && path.contains("/stats") {
+            if path.contains("missing") {
+                return RawResponse {
+                    status: 404u16,
+                    body: std.bytes.of_str(r#"{"message":"No such container: missing"}"#),
+                }
+            }
+            return RawResponse {
+                status: 200u16,
+                body: std.bytes.of_str(sim_stats_json(path)),
             }
         }
         if method == http.Method.Get && path.contains("/logs") {

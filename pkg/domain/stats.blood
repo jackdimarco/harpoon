@@ -1,0 +1,357 @@
+namespace domain
+
+@derive(Eq, Show, std.Json)
+pub struct ContainerResourceLimits {
+    pub name: str,
+    pub memory_limit_bytes: Option<u64> = .None,
+    pub cpu_limit_millicores: Option<u64> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ResourceStats {
+    pub workload_id: str,
+    pub cpu_percent: Option<f64> = .None,
+    pub cpu_millicores: Option<u64> = .None,
+    pub cpu_limit_millicores: Option<u64> = .None,
+    pub memory_bytes: Option<u64> = .None,
+    pub memory_limit_bytes: Option<u64> = .None,
+    pub memory_percent: Option<f64> = .None,
+    pub pids: Option<u64> = .None,
+    pub source: str = "",
+}
+
+pub const U64_MAX: u64 = 18_446_744_073_709_551_615u64
+
+pub fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    if U64_MAX - a < b {
+        .None
+    } else {
+        .Some(a + b)
+    }
+}
+
+pub fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    if a == 0u64 || b == 0u64 {
+        return .Some(0u64)
+    }
+    if U64_MAX / a < b {
+        .None
+    } else {
+        .Some(a * b)
+    }
+}
+
+pub fn round1(v: f64) -> f64 {
+    if v < 0.0 || v != v || v > 1.0e15 {
+        return 0.0
+    }
+    let scaled = (v * 10.0 + 0.5).to_u64()
+    scaled.to_f64() / 10.0
+}
+
+pub fn compute_percent(used: u64, limit: u64) -> Option<f64> {
+    if limit == 0u64 {
+        return .None
+    }
+    let raw = (used.to_f64() / limit.to_f64()) * 100.0
+    if raw != raw || raw < 0.0 || raw > 1.0e12 {
+        return .None
+    }
+    .Some(round1(raw))
+}
+
+priv fn split_kube_quantity(raw: str) -> (str, str) {
+    let trimmed = raw.trim()
+    let s = if trimmed.starts_with("+") {
+        if trimmed.len() <= 1u64 { return ("", "") }
+        trimmed[1..trimmed.len()].clone()
+    } else {
+        trimmed
+    }
+    let cut = s.len()
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if (b >= '0' && b <= '9') || b == '.' {
+            i += 1
+            continue
+        }
+        // Scientific exponent: e/E followed by optional +/- and at least one digit.
+        if (b == 'e' || b == 'E') && i > 0u64 {
+            let j = i + 1u64
+            if j < n && (s.byte(j) == '+' || s.byte(j) == '-') {
+                j += 1u64
+            }
+            let exp_start = j
+            while j < n && s.byte(j) >= '0' && s.byte(j) <= '9' {
+                j += 1u64
+            }
+            if j > exp_start {
+                i = j
+                continue
+            }
+        }
+        cut = i
+        break
+    }
+    let num = s[0..cut].clone()
+    let suf = if cut < n { s[cut..n].clone() } else { "" }
+    (num, suf)
+}
+
+priv fn parse_nonneg_mantissa(s: str) -> Option<f64> {
+    if s.is_empty() || s == "." {
+        return .None
+    }
+    let dot = try s.find(".")
+    match dot {
+        .Err(_) => {
+            let n: Option<u64> = try std.num.parse_u64(s)
+            match n {
+                .Some(v) => .Some(v.to_f64()),
+                .None => .None,
+            }
+        },
+        .Ok(pos) => {
+            let int_s = if pos == 0 { "" } else { s[0..pos].clone() }
+            let frac_s = if pos + 1 < s.len() { s[pos + 1..s.len()].clone() } else { "" }
+            if int_s.is_empty() && frac_s.is_empty() {
+                return .None
+            }
+            if frac_s.contains(".") {
+                return .None
+            }
+            let base: f64 = if int_s.is_empty() {
+                0.0
+            } else {
+                let int_v: Option<u64> = try std.num.parse_u64(int_s)
+                match int_v {
+                    .Some(v) => v.to_f64(),
+                    .None => return .None,
+                }
+            }
+            if frac_s.is_empty() {
+                return .Some(base)
+            }
+            let frac_v: Option<u64> = try std.num.parse_u64(frac_s)
+            let fv = match frac_v {
+                .Some(v) => v.to_f64(),
+                .None => return .None,
+            }
+            let scale: f64 = 1.0
+            for _ in 0..frac_s.len() {
+                scale = scale * 10.0
+            }
+            .Some(base + fv / scale)
+        },
+    }
+}
+
+priv fn parse_nonneg_scientific(s: str) -> Option<f64> {
+    if s.is_empty() {
+        return .None
+    }
+    let exp_pos: Option<u64> = for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 'e' || b == 'E' {
+            break Option.Some(i)
+        }
+    } else {
+        Option.None
+    }
+    match exp_pos {
+        .None => parse_nonneg_mantissa(s),
+        .Some(pos) => {
+            let mant_s = s[0..pos].clone()
+            let mant = match parse_nonneg_mantissa(mant_s) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            if pos + 1 >= s.len() {
+                return .None
+            }
+            let exp_raw = s[pos + 1..s.len()].clone()
+            let neg = exp_raw.starts_with("-")
+            let digits = if neg || exp_raw.starts_with("+") {
+                if exp_raw.len() <= 1 { return .None }
+                exp_raw[1..exp_raw.len()].clone()
+            } else {
+                exp_raw
+            }
+            let exp_u: Option<u64> = try std.num.parse_u64(digits)
+            let exp = match exp_u {
+                .Some(e) if e <= 30u64 => e,
+                _ => return .None,
+            }
+            let factor: f64 = 1.0
+            for _ in 0..exp {
+                factor = factor * 10.0
+            }
+            if neg {
+                .Some(mant / factor)
+            } else {
+                .Some(mant * factor)
+            }
+        },
+    }
+}
+
+priv fn exact_bytes_multiplier(suf: str) -> Option<u64> {
+    match suf {
+        "" => .Some(1u64),
+        "Ki" => .Some(1_024u64),
+        "Mi" => .Some(1_048_576u64),
+        "Gi" => .Some(1_073_741_824u64),
+        "Ti" => .Some(1_099_511_627_776u64),
+        "Pi" => .Some(1_125_899_906_842_624u64),
+        "Ei" => .Some(1_152_921_504_606_846_976u64),
+        "k" | "K" => .Some(1_000u64),
+        "M" => .Some(1_000_000u64),
+        "G" => .Some(1_000_000_000u64),
+        "T" => .Some(1_000_000_000_000u64),
+        "P" => .Some(1_000_000_000_000_000u64),
+        "E" => .Some(1_000_000_000_000_000_000u64),
+        _ => .None,
+    }
+}
+
+pub fn parse_kube_quantity_bytes(raw: str) -> Option<u64> {
+    let (num_s, suf) = split_kube_quantity(raw)
+    if num_s.is_empty() {
+        return .None
+    }
+    let has_exp = num_s.contains("e") || num_s.contains("E")
+    if has_exp && !suf.is_empty() {
+        return .None
+    }
+    if !num_s.contains(".") && !has_exp {
+        if exact_bytes_multiplier(suf) is .Some(mult_u) {
+            let base_u: Option<u64> = try std.num.parse_u64(num_s)
+            return match base_u {
+                .Some(v) => checked_mul_u64(v, mult_u),
+                .None => .None,
+            }
+        }
+    }
+    let val = match parse_nonneg_scientific(num_s) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let mult: f64 = match suf {
+        "" => 1.0,
+        "Ki" => 1024.0,
+        "Mi" => 1_048_576.0,
+        "Gi" => 1_073_741_824.0,
+        "Ti" => 1_099_511_627_776.0,
+        "Pi" => 1_125_899_906_842_624.0,
+        "Ei" => 1_152_921_504_606_846_976.0,
+        "k" | "K" => 1_000.0,
+        "M" => 1_000_000.0,
+        "G" => 1_000_000_000.0,
+        "T" => 1_000_000_000_000.0,
+        "P" => 1_000_000_000_000_000.0,
+        "E" => 1_000_000_000_000_000_000.0,
+        "m" => 0.001,
+        _ => return .None,
+    }
+    let total = val * mult
+    if total < 0.0 || total != total || total >= 1.8e19 {
+        return .None
+    }
+    .Some((total + 0.5).to_u64())
+}
+
+pub fn parse_kube_cpu_millicores(raw: str) -> Option<u64> {
+    let (num_s, suf) = split_kube_quantity(raw)
+    if (num_s.contains("e") || num_s.contains("E")) && !suf.is_empty() {
+        return .None
+    }
+    let val = match parse_nonneg_scientific(num_s) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let millis: f64 = match suf {
+        "" => val * 1000.0,
+        "m" => val,
+        "u" => val / 1_000.0,
+        "n" => val / 1_000_000.0,
+        "k" | "K" => val * 1_000_000.0,
+        _ => return .None,
+    }
+    if millis < 0.0 || millis != millis || millis > 1.0e12 {
+        return .None
+    }
+    .Some((millis + 0.5).to_u64())
+}
+
+pub fn format_f64_1(v: f64) -> str {
+    let r = round1(v)
+    let tenths = (r * 10.0 + 0.5).to_u64()
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "$whole.$frac"
+}
+
+pub fn format_bytes_compact(bytes: u64) -> str {
+    let gib: u64 = 1_073_741_824u64
+    let mib: u64 = 1_048_576u64
+    let kib: u64 = 1024u64
+    if bytes >= gib {
+        let g = bytes.to_f64() / gib.to_f64()
+        "${format_f64_1(g)}Gi"
+    } else if bytes >= mib {
+        let m = bytes / mib
+        if m < 10u64 {
+            let mf = bytes.to_f64() / mib.to_f64()
+            "${format_f64_1(mf)}Mi"
+        } else {
+            "${m}Mi"
+        }
+    } else if bytes >= kib {
+        "${bytes / kib}Ki"
+    } else {
+        "${bytes}B"
+    }
+}
+
+pub fn format_cpu_compact(stats: ResourceStats) -> str {
+    if stats.cpu_millicores is .Some(mc) {
+        if stats.cpu_limit_millicores is .Some(lim) && lim > 0u64 {
+            if stats.cpu_percent is .Some(pct) {
+                return "${mc}m / ${lim}m (${format_f64_1(pct)}%)"
+            }
+            return "${mc}m / ${lim}m"
+        }
+        return "${mc}m"
+    }
+    if stats.cpu_percent is .Some(pct) {
+        return "${format_f64_1(pct)}%"
+    }
+    "-"
+}
+
+pub fn format_memory_compact(stats: ResourceStats) -> str {
+    let used_bytes = match stats.memory_bytes {
+        .Some(b) => b,
+        .None => return "-",
+    }
+    let used = format_bytes_compact(used_bytes)
+    match stats.memory_limit_bytes {
+        .Some(lim) if lim > 0u64 => {
+            let lim_s = format_bytes_compact(lim)
+            match stats.memory_percent {
+                .Some(pct) => "$used / $lim_s (${format_f64_1(pct)}%)",
+                .None => "$used / $lim_s",
+            }
+        },
+        _ => used,
+    }
+}
+
+pub fn is_memory_pressure(stats: ResourceStats) -> bool {
+    match stats.memory_percent {
+        .Some(pct) => pct >= 85.0,
+        .None => false,
+    }
+}

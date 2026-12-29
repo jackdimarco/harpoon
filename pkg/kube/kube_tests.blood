@@ -284,3 +284,124 @@ test "kube events decode nullable timestamps, sanitize all fields, and resolve s
         assert (try list_pod_events("prod/bad..name")) is .Err(_)
     }
 }
+
+test "kube stats joins per-container limits, blocks overflow, and degrades on 404 metrics" {
+    provide { Transport.Sim } {
+        let api_opt = get_pod_stats("production/checkout-api-7f9b8c-xk2p9")?
+        assert api_opt is .Some(_)
+        if api_opt is .Some(st) {
+            assert st.cpu_millicores == .Some(410u64)
+            assert st.cpu_limit_millicores == .Some(500u64)
+            assert st.memory_limit_bytes == .Some(268_435_456u64)
+            assert domain.is_memory_pressure(st)
+        }
+
+        // Terminated OOMKilled pod and Pending pod have no live metrics (404) -> .None cleanly.
+        assert (get_pod_stats("payments/billing-worker-5d2a1b-9v7lp")?) is .None
+        assert (get_pod_stats("payments/fraud-scorer-8b3e1a-p4k8n")?) is .None
+
+        let all_st = list_pod_stats()?
+        assert all_st.len() == 3u64
+    }
+
+    // Partial container limits (app limited, sidecar unlimited) must NOT invent false memory pressure.
+    let partial_limits = [
+        domain.ContainerResourceLimits {
+            name: "app",
+            memory_limit_bytes: .Some(104_857_600u64),
+            cpu_limit_millicores: .Some(500u64),
+        },
+        domain.ContainerResourceLimits {
+            name: "sidecar",
+            memory_limit_bytes: .None,
+            cpu_limit_millicores: .None,
+        },
+    ]
+    let multi_metrics = r#"{
+  "metadata": {"name": "web-0", "namespace": "prod"},
+  "containers": [
+    {"name": "app", "usage": {"cpu": "100m", "memory": "40Mi"}},
+    {"name": "sidecar", "usage": {"cpu": "50m", "memory": "300Mi"}}
+  ]
+}"#
+    let partial_st = decode_pod_metrics(std.bytes.of_str(multi_metrics), partial_limits)?
+    assert partial_st.memory_bytes == .Some(356_515_840u64)
+    assert partial_st.memory_limit_bytes is .None
+    assert partial_st.memory_percent is .None
+    assert !domain.is_memory_pressure(partial_st)
+
+    // Huge quantities and aggregate overflow must never trap/crash pod decoding or metrics aggregation.
+    let huge_pod = r#"{
+  "metadata": {"name": "huge-0", "namespace": "prod"},
+  "spec": {
+    "initContainers": [
+      {"name": "envoy", "image": "envoy:1", "restartPolicy": "Always", "resources": {"limits": {"memory": "128Mi", "cpu": "200m"}}}
+    ],
+    "containers": [
+      {"name": "c1", "image": "alpine", "args": ["--password=ARG_SECRET_CANARY"], "resources": {"limits": {"memory": "9223372036854775807"}}},
+      {"name": "c2", "image": "alpine", "resources": {"limits": {"memory": "9000000T"}}},
+      {"name": "c3", "image": "alpine", "resources": {"limits": {"memory": "9000000T"}}}
+    ]
+  },
+  "status": {"phase": "Running"}
+}"#
+    let detail = decode_pod_detail(std.bytes.of_str(huge_pod), true)?
+    // Positional args without explicit command must NEVER populate entrypoint.
+    assert detail.entrypoint.is_empty()
+    assert detail.container_limits.len() == 4u64
+    assert detail.container_limits[0].name == "envoy"
+    assert detail.container_limits[0].memory_limit_bytes == .Some(134_217_728u64)
+    assert detail.container_limits[1].memory_limit_bytes == .Some(9_223_372_036_854_775_807u64)
+    assert detail.memory_limit_bytes is .None
+
+    let bad_metrics = r#"{
+  "metadata": {"name": "huge-0", "namespace": "prod"},
+  "containers": [
+    {"name": "c1", "usage": {"cpu": "1e3", "memory": "9223372036854775807"}},
+    {"name": "c2", "usage": {"cpu": "1E+3", "memory": "9000000T"}},
+    {"name": "c3", "usage": {"cpu": "0m", "memory": "9000000T"}}
+  ]
+}"#
+    let huge_st = decode_pod_metrics(std.bytes.of_str(bad_metrics), [])?
+    assert huge_st.cpu_millicores == .Some(2_000_000u64)
+    assert huge_st.memory_bytes is .None
+
+    // Empty metrics object is rejected instead of returning default/.
+    assert (try decode_pod_metrics(std.bytes.of_str("{}"), [])) is .Err(_)
+
+    // Explicit zero limits ("0") count as unlimited (never produce 200% false pressure).
+    let zero_lim_pod = r#"{
+  "metadata": {"name": "z-0", "namespace": "prod"},
+  "spec": {
+    "containers": [
+      {"name": "app", "image": "app:1", "command": ["/bin/app"], "resources": {"limits": {"memory": "100Mi", "cpu": "500m"}}},
+      {"name": "sidecar", "image": "sidecar:1", "resources": {"limits": {"memory": "0", "cpu": "0"}}}
+    ]
+  },
+  "status": {
+    "phase": "Running",
+    "containerStatuses": [
+      {"name": "app", "ready": true, "restartCount": 18446744073709551615},
+      {"name": "sidecar", "ready": false, "restartCount": 1, "state": {"waiting": {"reason": "CrashLoopBackOff"}}}
+    ]
+  }
+}"#
+    let z_detail = decode_pod_detail(std.bytes.of_str(zero_lim_pod), true)?
+    // Restart saturation does not trap; failing sidecar without command does NOT inherit app's entrypoint.
+    assert z_detail.restart_count == domain.U64_MAX
+    assert z_detail.entrypoint.is_empty()
+    assert z_detail.container_limits[1].memory_limit_bytes is .None
+    assert z_detail.container_limits[1].cpu_limit_millicores is .None
+
+    let z_metrics = r#"{
+  "metadata": {"name": "z-0", "namespace": "prod"},
+  "containers": [
+    {"name": "app", "usage": {"cpu": "400m", "memory": "50Mi"}},
+    {"name": "sidecar", "usage": {"cpu": "350m", "memory": "150Mi"}}
+  ]
+}"#
+    let z_st = decode_pod_metrics(std.bytes.of_str(z_metrics), z_detail.container_limits)?
+    assert z_st.memory_limit_bytes is .None
+    assert z_st.cpu_limit_millicores is .None
+    assert !domain.is_memory_pressure(z_st)
+}

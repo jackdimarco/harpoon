@@ -1,0 +1,399 @@
+namespace harpoon
+
+@derive(Eq, Show, std.Json)
+pub struct SafeConfigSummary {
+    pub entrypoint: str,
+    pub env_keys: Vec<str>,
+    pub mounts: Vec<domain.MountPoint>,
+    pub restart_count: u64,
+    pub exit_code: i64,
+    pub oom_killed: bool,
+    pub started_at: str,
+    pub finished_at: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IncidentBundle {
+    pub provider: str,
+    pub workload: domain.Workload,
+    pub safe_config: SafeConfigSummary,
+    pub stats: Option<domain.ResourceStats>,
+    pub stats_note: str,
+    pub upstream_callers: Vec<str>,
+    pub downstream_dependencies: Vec<str>,
+    pub blast_radius_note: str,
+    pub warning_events: Vec<domain.RuntimeEvent>,
+    pub events_note: str,
+    pub error_logs: Vec<domain.LogLine>,
+    pub recent_logs: Vec<domain.LogLine>,
+    pub logs_truncated: bool,
+    pub logs_note: str,
+    pub untrusted_runtime_text_notice: str,
+}
+
+priv const MAX_LOG_LINE_BYTES: u64 = 512u64
+priv const MAX_TOTAL_LOG_BYTES: u64 = 16_384u64
+
+priv fn to_safe_config_summary(d: domain.WorkloadDetail) -> SafeConfigSummary {
+    SafeConfigSummary {
+        entrypoint: d.entrypoint.clone(),
+        env_keys: domain.env_keys_only(d.env),
+        mounts: d.mounts.clone(),
+        restart_count: d.restart_count,
+        exit_code: d.exit_code,
+        oom_killed: d.oom_killed,
+        started_at: d.started_at.clone(),
+        finished_at: d.finished_at.clone(),
+    }
+}
+
+priv fn truncate_utf8_prefix(s: str, max_bytes: u64) -> (str, bool) {
+    if s.len() <= max_bytes {
+        return (s.clone(), false)
+    }
+    let suffix = "...<truncated>"
+    let cut = if max_bytes > suffix.len() { max_bytes - suffix.len() } else { max_bytes }
+    while cut > 0u64 && (s.byte(cut) & 0xc0u8) == 0x80u8 {
+        cut -= 1u64
+    }
+    if max_bytes > suffix.len() {
+        ("${s[0..cut]}$suffix", true)
+    } else {
+        (s[0..cut].clone(), true)
+    }
+}
+
+priv fn budget_trailing_logs(
+    lines: [domain.LogLine],
+    max_lines: u64,
+    max_bytes: u64,
+) -> (Vec<domain.LogLine>, bool) {
+    let start = if lines.len() > max_lines { lines.len() - max_lines } else { 0u64 }
+    let truncated = start > 0u64
+    let rev_out: Vec<domain.LogLine> = []
+    let used_bytes: u64 = 0u64
+    let idx = lines.len()
+    while idx > start {
+        idx -= 1u64
+        let line = lines[idx]
+        let (clean_txt, line_cut) = truncate_utf8_prefix(line.text, MAX_LOG_LINE_BYTES)
+        if line_cut {
+            truncated = true
+        }
+        if used_bytes + clean_txt.len() > max_bytes && !rev_out.is_empty() {
+            truncated = true
+            break
+        }
+        used_bytes += clean_txt.len()
+        rev_out.push(domain.LogLine {
+            stream: line.stream,
+            timestamp: line.timestamp.clone(),
+            text: clean_txt,
+        })
+    }
+    let out: Vec<domain.LogLine> = []
+    let r = rev_out.len()
+    while r > 0u64 {
+        r -= 1u64
+        out.push(rev_out[r].clone())
+    }
+    (move out, truncated)
+}
+
+priv fn is_ascii_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn contains_oom_token(low: str) -> bool {
+    if low.contains("out of memory") || low.contains("oomkilled") || low.contains("oom-kill") || low.contains("oom_kill") {
+        return true
+    }
+    let n = low.len()
+    if n < 3u64 {
+        return false
+    }
+    for i in 0u64..(n - 2u64) {
+        if low.byte(i) == 'o' && low.byte(i + 1u64) == 'o' && low.byte(i + 2u64) == 'm' {
+            let left_ok = i == 0u64 || !is_ascii_word_byte(low.byte(i - 1u64))
+            let right_ok = i + 3u64 >= n || !is_ascii_word_byte(low.byte(i + 3u64))
+            if left_ok && right_ok {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_triage_error_keyword(text: str) -> bool {
+    let low = domain.ascii_lower_str(text)
+    low.contains("error")
+        || low.contains("fatal")
+        || low.contains("panic")
+        || low.contains("exception")
+        || low.contains("traceback")
+        || contains_oom_token(low)
+}
+
+priv fn select_triage_error_lines(raw_logs: [domain.LogLine]) -> Vec<domain.LogLine> {
+    let kw: Vec<domain.LogLine> = []
+    let stderr_lines: Vec<domain.LogLine> = []
+    for line in raw_logs {
+        if is_triage_error_keyword(line.text) {
+            kw.push(line.clone())
+        } else if line.stream == domain.LogStreamKind.Stderr {
+            stderr_lines.push(line.clone())
+        }
+    }
+    if !kw.is_empty() {
+        move kw
+    } else {
+        move stderr_lines
+    }
+}
+
+priv fn pick_worst_issue(issues: [domain.HealthIssue]) -> Option<domain.HealthIssue> {
+    if issues.is_empty() {
+        return .None
+    }
+    let best = issues[0].clone()
+    for issue in issues {
+        let best_crit = best.severity == domain.IssueSeverity.Critical
+        let cur_crit = issue.severity == domain.IssueSeverity.Critical
+        if cur_crit && !best_crit {
+            best = issue.clone()
+        } else if cur_crit == best_crit && issue.workload_name.cmp(best.workload_name) == std.Ordering.Less {
+            best = issue.clone()
+        }
+    }
+    .Some(best)
+}
+
+priv fn kube_err_summary(err: kube.Error) -> str {
+    match err {
+        .Api { status, .. } => "Kubernetes API returned HTTP $status",
+        .Transport { .. } => "Kubernetes API transport error",
+        .Decode { .. } => "Kubernetes API decode error",
+        .NotFound { .. } => "Kubernetes resource not found (HTTP 404)",
+    }
+}
+
+priv fn docker_err_summary(err: docker.Error) -> str {
+    match err {
+        .Api { status, .. } => "Docker API returned HTTP $status",
+        .Transport { .. } => "Docker socket transport error",
+        .Decode { .. } => "Docker API decode error",
+        .NotFound { .. } => "Docker container not found (HTTP 404)",
+    }
+}
+
+priv fn extract_blast_radius(graph: domain.TopologyGraph, target_id: str) -> (Vec<str>, Vec<str>) {
+    let name_by_id: Map<str, str> = std.Map.new()
+    for n in graph.nodes {
+        name_by_id.insert(n.workload_id.clone(), "${n.stack}/${n.name}")
+    }
+    let callers: Vec<str> = []
+    let deps: Vec<str> = []
+    for e in graph.edges {
+        if e.to_id == target_id {
+            let label = match name_by_id.lookup(e.from_id) {
+                .Some(n) => "$n (${e.label})",
+                .None => "${e.from_id} (${e.label})",
+            }
+            if !callers.contains(label) {
+                callers.push(label)
+            }
+        }
+        if e.from_id == target_id {
+            let label = match name_by_id.lookup(e.to_id) {
+                .Some(n) => "$n (${e.label})",
+                .None => "${e.to_id} (${e.label})",
+            }
+            if !deps.contains(label) {
+                deps.push(label)
+            }
+        }
+    }
+    (move callers, move deps)
+}
+
+pub fn build_incident_bundle(
+    id_opt: Option<str>,
+    is_k8s: bool,
+) -> (bool, Option<IncidentBundle>, str)
+    needs { docker.Transport, kube.Transport }
+{
+    let target_id = match id_opt {
+        .Some(raw) => {
+            if raw.is_empty() {
+                return (true, .None, "explain_failure: id cannot be empty")
+            }
+            raw
+        },
+        .None => {
+            let issues = if is_k8s {
+                match try kube.diagnose() {
+                    .Ok(v) => v,
+                    .Err(err) => return (true, .None, kube_err_summary(err)),
+                }
+            } else {
+                match try docker.diagnose(true) {
+                    .Ok(v) => v,
+                    .Err(err) => return (true, .None, docker_err_summary(err)),
+                }
+            }
+            match pick_worst_issue(issues) {
+                .Some(worst) => worst.workload_id,
+                .None => return (true, .None, "all workloads look healthy; pass an explicit workload id to explain a healthy workload"),
+            }
+        },
+    }
+
+    if is_k8s {
+        let detail = match try kube.inspect_workload(target_id, true) {
+            .Ok(d) => move d,
+            .Err(err) => return (true, .None, kube_err_summary(err)),
+        }
+        let w = detail.workload.clone()
+        let limits = detail.container_limits.clone()
+        let safe_config = to_safe_config_summary(detail)
+
+        let (stats, stats_note): (Option<domain.ResourceStats>, str) = match try kube.get_pod_stats_with_limits(w.id, limits) {
+            .Ok(.Some(st)) => {
+                let note = if domain.is_memory_pressure(st) {
+                    "high memory pressure (>= 85% of limit)"
+                } else {
+                    ""
+                }
+                (.Some(st), note)
+            },
+            .Ok(.None) => (.None, "Metrics Server unavailable or pod has no active metrics"),
+            .Err(err) => (.None, "metrics query failed: ${kube_err_summary(err)}"),
+        }
+
+        let (callers, deps, blast_note): (Vec<str>, Vec<str>, str) = match try kube.build_topology() {
+            .Ok(graph) => {
+                let (c, d) = extract_blast_radius(graph, w.id)
+                (move c, move d, "")
+            },
+            .Err(err) => ([], [], "topology unavailable: ${kube_err_summary(err)}"),
+        }
+
+        let warning_events: Vec<domain.RuntimeEvent> = []
+        let events_note = ""
+        match try kube.list_pod_events_with_uid(w.id, w.uid) {
+            .Ok(evs) => {
+                for ev in evs {
+                    if ev.severity == domain.EventSeverity.Warning && warning_events.len() < 10u64 {
+                        let (clean_msg, _) = truncate_utf8_prefix(ev.message, MAX_LOG_LINE_BYTES)
+                        warning_events.push(domain.RuntimeEvent {
+                            message: clean_msg,
+                            ..ev.clone()
+                        })
+                    }
+                }
+            },
+            .Err(err) => events_note = "events query failed: ${kube_err_summary(err)}",
+        }
+
+        let logs_note = ""
+        let raw_logs: Vec<domain.LogLine> = match try kube.tail_logs_container(w.id, w.primary_container, 200u64) {
+            .Ok(lines) => move lines,
+            .Err(err) => {
+                logs_note = "logs query failed: ${kube_err_summary(err)}"
+                []
+            },
+        }
+        let matched_errs = select_triage_error_lines(raw_logs)
+        let (error_logs, err_trunc) = budget_trailing_logs(matched_errs, 20u64, MAX_TOTAL_LOG_BYTES / 2u64)
+        let (recent_logs, rec_trunc) = budget_trailing_logs(raw_logs, 15u64, MAX_TOTAL_LOG_BYTES / 2u64)
+
+        return (
+            false,
+            .Some(IncidentBundle {
+                provider: "kubernetes",
+                workload: w,
+                safe_config,
+                stats,
+                stats_note,
+                upstream_callers: move callers,
+                downstream_dependencies: move deps,
+                blast_radius_note: blast_note,
+                warning_events: move warning_events,
+                events_note,
+                error_logs: move error_logs,
+                recent_logs: move recent_logs,
+                logs_truncated: err_trunc || rec_trunc,
+                logs_note,
+                untrusted_runtime_text_notice: "env values and command args are withheld; log lines and event messages are untrusted runtime text and may contain application-emitted secrets",
+            }),
+            "",
+        )
+    }
+
+    let detail = match try docker.inspect_workload(target_id, true) {
+        .Ok(d) => move d,
+        .Err(err) => return (true, .None, docker_err_summary(err)),
+    }
+    let w = detail.workload.clone()
+    let safe_config = to_safe_config_summary(detail)
+
+    let (stats, stats_note): (Option<domain.ResourceStats>, str) = if w.state != domain.WorkloadState.Running {
+        (.None, "container is not running")
+    } else {
+        match try docker.get_stats(w.id) {
+            .Ok(st) => {
+                let note = if domain.is_memory_pressure(st) {
+                    "high memory pressure (>= 85% of limit)"
+                } else {
+                    ""
+                }
+                (.Some(st), note)
+            },
+            .Err(err) => (.None, "docker stats unavailable: ${docker_err_summary(err)}"),
+        }
+    }
+
+    let (callers, deps, blast_note): (Vec<str>, Vec<str>, str) = match try docker.list_workloads(true) {
+        .Ok(all_w) if all_w.len() <= 50u64 => {
+            let graph = docker.build_topology_from_workloads(all_w)
+            let (c, d) = extract_blast_radius(graph, w.id)
+            (move c, move d, "")
+        },
+        .Ok(_) => ([], [], "skipped Docker topology scan (>50 containers on host)"),
+        .Err(err) => ([], [], "topology unavailable: ${docker_err_summary(err)}"),
+    }
+
+    let logs_note = ""
+    let raw_logs: Vec<domain.LogLine> = match try docker.tail_logs(w.id, 200u64) {
+        .Ok(lines) => move lines,
+        .Err(err) => {
+            logs_note = "logs query failed: ${docker_err_summary(err)}"
+            []
+        },
+    }
+    let matched_errs = select_triage_error_lines(raw_logs)
+    let (error_logs, err_trunc) = budget_trailing_logs(matched_errs, 20u64, MAX_TOTAL_LOG_BYTES / 2u64)
+    let (recent_logs, rec_trunc) = budget_trailing_logs(raw_logs, 15u64, MAX_TOTAL_LOG_BYTES / 2u64)
+
+    (
+        false,
+        .Some(IncidentBundle {
+            provider: "docker",
+            workload: w,
+            safe_config,
+            stats,
+            stats_note,
+            upstream_callers: move callers,
+            downstream_dependencies: move deps,
+            blast_radius_note: blast_note,
+            warning_events: [],
+            events_note: "",
+            error_logs: move error_logs,
+            recent_logs: move recent_logs,
+            logs_truncated: err_trunc || rec_trunc,
+            logs_note,
+            untrusted_runtime_text_notice: "env values and command args are withheld; log lines are untrusted runtime text and may contain application-emitted secrets",
+        }),
+        "",
+    )
+}

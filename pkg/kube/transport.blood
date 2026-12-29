@@ -178,7 +178,8 @@ priv fn sim_pods_json() -> str {
             ],
             "volumeMounts": [
               {"name": "config", "mountPath": "/etc/checkout", "readOnly": true}
-            ]
+            ],
+            "resources": {"limits": {"cpu": "500m", "memory": "256Mi"}}
           }
         ]
       },
@@ -249,7 +250,8 @@ priv fn sim_pods_json() -> str {
           {
             "name": "postgres",
             "image": "postgres:17-alpine",
-            "ports": [{"containerPort": 5432, "protocol": "TCP"}]
+            "ports": [{"containerPort": 5432, "protocol": "TCP"}],
+            "resources": {"limits": {"cpu": "1000m", "memory": "2Gi"}}
           }
         ]
       },
@@ -285,7 +287,8 @@ priv fn sim_pods_json() -> str {
             ],
             "volumeMounts": [
               {"name": "tmp-spill", "mountPath": "/var/tmp/spill", "readOnly": false}
-            ]
+            ],
+            "resources": {"limits": {"cpu": "500m", "memory": "512Mi"}}
           }
         ]
       },
@@ -358,7 +361,8 @@ priv fn sim_single_pod_json(path: str) -> Option<str> {
         {"name": "STRIPE_API_KEY", "value": "sk_live_prod_secret"},
         {"name": "DB_PASSWORD", "value": "super-secret-pg-pass"}
       ],
-      "volumeMounts": [{"name": "config", "mountPath": "/etc/checkout", "readOnly": true}]
+      "volumeMounts": [{"name": "config", "mountPath": "/etc/checkout", "readOnly": true}],
+      "resources": {"limits": {"cpu": "500m", "memory": "256Mi"}}
     }]
   },
   "status": {
@@ -390,7 +394,8 @@ priv fn sim_single_pod_json(path: str) -> Option<str> {
         {"name": "QUEUE_URL", "value": "redis://redis.payments.svc:6379"},
         {"name": "LEDGER_TOKEN", "value": "tok_live_987654"}
       ],
-      "volumeMounts": [{"name": "tmp-spill", "mountPath": "/var/tmp/spill", "readOnly": false}]
+      "volumeMounts": [{"name": "tmp-spill", "mountPath": "/var/tmp/spill", "readOnly": false}],
+      "resources": {"limits": {"cpu": "500m", "memory": "512Mi"}}
     }]
   },
   "status": {
@@ -456,7 +461,7 @@ priv fn sim_single_pod_json(path: str) -> Option<str> {
   "metadata": {"name": "postgres-0", "namespace": "production", "uid": "55555555-5555-4555-8555-555555555555", "labels": {"app": "postgres"}, "ownerReferences": [{"kind": "StatefulSet", "name": "postgres", "controller": true}]},
   "spec": {
     "nodeName": "node-us-east-1a",
-    "containers": [{"name": "postgres", "image": "postgres:17-alpine", "ports": [{"containerPort": 5432, "protocol": "TCP"}]}]
+    "containers": [{"name": "postgres", "image": "postgres:17-alpine", "ports": [{"containerPort": 5432, "protocol": "TCP"}], "resources": {"limits": {"cpu": "1000m", "memory": "2Gi"}}}]
   },
   "status": {
     "phase": "Running",
@@ -770,7 +775,52 @@ pub layer Transport.Sim: Transport {
     }
 }
 
+priv fn sim_metrics_json(path: str) -> Option<str> {
+    if path == "/apis/metrics.k8s.io/v1beta1/pods" {
+        return .Some(r#"{
+  "apiVersion": "metrics.k8s.io/v1beta1",
+  "kind": "PodMetricsList",
+  "items": [
+    {
+      "metadata": {"name": "checkout-api-7f9b8c-xk2p9", "namespace": "production"},
+      "containers": [{"name": "checkout-api", "usage": {"cpu": "410m", "memory": "232Mi"}}]
+    },
+    {
+      "metadata": {"name": "web-frontend-6c4d9f-m8q2t", "namespace": "production"},
+      "containers": [{"name": "web", "usage": {"cpu": "42m", "memory": "98Mi"}}]
+    },
+    {
+      "metadata": {"name": "postgres-0", "namespace": "production"},
+      "containers": [{"name": "postgres", "usage": {"cpu": "240m", "memory": "612Mi"}}]
+    }
+  ]
+}"#)
+    }
+    if path == "/apis/metrics.k8s.io/v1beta1/namespaces/production/pods/checkout-api-7f9b8c-xk2p9" {
+        return .Some(r#"{"metadata":{"name":"checkout-api-7f9b8c-xk2p9","namespace":"production"},"containers":[{"name":"checkout-api","usage":{"cpu":"410m","memory":"232Mi"}}]}"#)
+    }
+    if path == "/apis/metrics.k8s.io/v1beta1/namespaces/production/pods/web-frontend-6c4d9f-m8q2t" {
+        return .Some(r#"{"metadata":{"name":"web-frontend-6c4d9f-m8q2t","namespace":"production"},"containers":[{"name":"web","usage":{"cpu":"42m","memory":"98Mi"}}]}"#)
+    }
+    if path == "/apis/metrics.k8s.io/v1beta1/namespaces/production/pods/postgres-0" {
+        return .Some(r#"{"metadata":{"name":"postgres-0","namespace":"production"},"containers":[{"name":"postgres","usage":{"cpu":"240m","memory":"612Mi"}}]}"#)
+    }
+    .None
+}
+
 priv fn sim_dispatch(method: http.Method, path: str, _body_json: str) -> RawResponse {
+    if method == http.Method.Get && path.starts_with("/apis/metrics.k8s.io/v1beta1/") {
+        if sim_metrics_json(path) is .Some(body) {
+            return RawResponse {
+                status: 200u16,
+                body: std.bytes.of_str(body),
+            }
+        }
+        return RawResponse {
+            status: 404u16,
+            body: std.bytes.of_str(r#"{"message":"pod metrics not found"}"#),
+        }
+    }
     if method == http.Method.Get && path == "/api/v1/pods" {
         return RawResponse {
             status: 200u16,

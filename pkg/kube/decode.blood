@@ -54,6 +54,17 @@ priv struct RawVolumeMount {
 }
 
 @derive(std.Json)
+priv struct RawResourceMap {
+    pub cpu: Option<str> = .None,
+    pub memory: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct RawResourceRequirements {
+    pub limits: Option<RawResourceMap> = .None,
+}
+
+@derive(std.Json)
 priv struct RawContainerSpec {
     pub name: str = "",
     pub image: str = "",
@@ -62,6 +73,8 @@ priv struct RawContainerSpec {
     pub args: Option<Vec<str>> = .None,
     pub env: Option<Vec<RawEnvVar>> = .None,
     @std.Json(rename: "volumeMounts") pub volume_mounts: Option<Vec<RawVolumeMount>> = .None,
+    pub resources: Option<RawResourceRequirements> = .None,
+    @std.Json(rename: "restartPolicy") pub restart_policy: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -256,7 +269,11 @@ priv fn evaluate_pod_status(pod: RawPod) -> PodSummaryEval {
     let focus_container = if !app_specs.is_empty() { app_specs[0].name.clone() } else { "" }
 
     for cs in init_statuses {
-        restarts += cs.restart_count
+        restarts = if domain.U64_MAX - restarts < cs.restart_count {
+            domain.U64_MAX
+        } else {
+            restarts + cs.restart_count
+        }
         let (rank, st, h, txt, ec, has_ec, oom, msg) = eval_container_severity(cs, true)
         if rank > worst_rank {
             worst_rank = rank
@@ -274,7 +291,11 @@ priv fn evaluate_pod_status(pod: RawPod) -> PodSummaryEval {
     }
 
     for cs in app_statuses {
-        restarts += cs.restart_count
+        restarts = if domain.U64_MAX - restarts < cs.restart_count {
+            domain.U64_MAX
+        } else {
+            restarts + cs.restart_count
+        }
         if cs.ready {
             ready_count += 1u64
         }
@@ -485,12 +506,18 @@ priv fn pod_to_detail(pod: RawPod, redact_secrets: bool) -> domain.WorkloadDetai
         all_specs.push(c.clone())
     }
 
+    let entrypoint = ""
     let raw_cmd: Vec<str> = []
     let focused_image = ""
+    let matched_focus = false
     for c in all_specs {
         if !eval.focus_container.is_empty() && c.name == eval.focus_container {
+            matched_focus = true
             focused_image = c.image.clone()
             if c.command is .Some(cmd) {
+                if !cmd.is_empty() {
+                    entrypoint = cmd[0].clone()
+                }
                 for arg in cmd { raw_cmd.push(arg.clone()) }
             }
             if c.args is .Some(args) {
@@ -499,9 +526,12 @@ priv fn pod_to_detail(pod: RawPod, redact_secrets: bool) -> domain.WorkloadDetai
             break
         }
     }
-    if raw_cmd.is_empty() && !containers.is_empty() {
+    if !matched_focus && !containers.is_empty() {
         let c0 = containers[0]
         if c0.command is .Some(cmd) {
+            if !cmd.is_empty() {
+                entrypoint = cmd[0].clone()
+            }
             for arg in cmd { raw_cmd.push(arg.clone()) }
         }
         if c0.args is .Some(args) {
@@ -511,6 +541,67 @@ priv fn pod_to_detail(pod: RawPod, redact_secrets: bool) -> domain.WorkloadDetai
 
     let env: Vec<str> = []
     let mounts: Vec<domain.MountPoint> = []
+    let container_limits: Vec<domain.ContainerResourceLimits> = []
+    let active_specs: Vec<RawContainerSpec> = []
+    for c in init_specs {
+        if c.restart_policy == .Some("Always") {
+            active_specs.push(c.clone())
+        }
+    }
+    for c in containers {
+        active_specs.push(c.clone())
+    }
+    let total_mem_limit: u64 = 0u64
+    let all_mem_limited = !active_specs.is_empty()
+    let total_cpu_limit: u64 = 0u64
+    let all_cpu_limited = !active_specs.is_empty()
+    for c in active_specs {
+        let c_mem: Option<u64> = match c.resources {
+            .Some(res) => match res.limits {
+                .Some(lims) => match lims.memory {
+                    .Some(ms) => match domain.parse_kube_quantity_bytes(ms) {
+                        .Some(v) if v > 0u64 => .Some(v),
+                        _ => .None,
+                    },
+                    .None => .None,
+                },
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let c_cpu: Option<u64> = match c.resources {
+            .Some(res) => match res.limits {
+                .Some(lims) => match lims.cpu {
+                    .Some(cs) => match domain.parse_kube_cpu_millicores(cs) {
+                        .Some(v) if v > 0u64 => .Some(v),
+                        _ => .None,
+                    },
+                    .None => .None,
+                },
+                .None => .None,
+            },
+            .None => .None,
+        }
+        container_limits.push(domain.ContainerResourceLimits {
+            name: c.name.clone(),
+            memory_limit_bytes: c_mem,
+            cpu_limit_millicores: c_cpu,
+        })
+        match c_mem {
+            .Some(b) => match domain.checked_add_u64(total_mem_limit, b) {
+                .Some(sum) => total_mem_limit = sum,
+                .None => all_mem_limited = false,
+            },
+            .None => all_mem_limited = false,
+        }
+        match c_cpu {
+            .Some(m) => match domain.checked_add_u64(total_cpu_limit, m) {
+                .Some(sum) => total_cpu_limit = sum,
+                .None => all_cpu_limited = false,
+            },
+            .None => all_cpu_limited = false,
+        }
+    }
     for c in all_specs {
         append_container_env(c, redact_secrets, mut env)
         if c.volume_mounts is .Some(vmounts) {
@@ -542,6 +633,7 @@ priv fn pod_to_detail(pod: RawPod, redact_secrets: bool) -> domain.WorkloadDetai
 
     domain.WorkloadDetail {
         workload: move final_workload,
+        entrypoint,
         command,
         env,
         mounts,
@@ -551,6 +643,9 @@ priv fn pod_to_detail(pod: RawPod, redact_secrets: bool) -> domain.WorkloadDetai
         error_message: eval.err_msg,
         started_at: pod.status.start_time.clone(),
         finished_at: "",
+        memory_limit_bytes: if all_mem_limited { .Some(total_mem_limit) } else { .None },
+        cpu_limit_millicores: if all_cpu_limited { .Some(total_cpu_limit) } else { .None },
+        container_limits: move container_limits,
     }
 }
 

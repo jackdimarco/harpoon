@@ -203,3 +203,26 @@ test "Kubernetes Events tab, multi-container switcher, log order, and generation
         let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
     }
 }
+
+test "Inspect tab lazily loads live CPU and memory stats without slowing Logs navigation" {
+    provide { docker.Transport.Sim, kube.Transport.Sim } {
+        let s = State.load(true, .Kubernetes, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
+        assert s.bottom_tab == BottomTab.Logs
+        assert !s.stats_loaded
+        assert s.selected_stats is .None
+
+        // First selected pod (billing-worker) is exited/OOMKilled -> graceful unavailable message.
+        let _ = update(mut s, .SetBottomTab(.Inspect), ui.Cmds.new<Msg>())
+        assert s.stats_loaded
+        assert s.selected_stats is .None
+        assert !s.stats_note.is_empty()
+
+        // Move to running checkout-api -> loads live 90.6% memory pressure metrics.
+        let _ = update(mut s, .NextWorkload, ui.Cmds.new<Msg>())
+        assert s.stats_loaded
+        assert s.selected_stats is .Some(_)
+        if s.selected_stats is .Some(st) {
+            assert domain.is_memory_pressure(st)
+        }
+    }
+}

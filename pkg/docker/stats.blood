@@ -1,0 +1,155 @@
+namespace docker
+
+@derive(std.Json)
+priv struct RawCpuUsage {
+    pub total_usage: Option<u64> = .None,
+    pub percpu_usage: Option<Vec<u64>> = .None,
+}
+
+@derive(std.Json)
+priv struct RawCpuStats {
+    pub cpu_usage: Option<RawCpuUsage> = .None,
+    pub system_cpu_usage: Option<u64> = .None,
+    pub online_cpus: Option<u64> = .None,
+}
+
+@derive(Copy, std.Json)
+priv struct RawMemBreakdown {
+    pub total_inactive_file: Option<u64> = .None,
+    pub inactive_file: Option<u64> = .None,
+}
+
+@derive(std.Json)
+priv struct RawMemoryStats {
+    pub usage: Option<u64> = .None,
+    pub limit: Option<u64> = .None,
+    pub stats: Option<RawMemBreakdown> = .None,
+}
+
+@derive(Copy, std.Json)
+priv struct RawPidsStats {
+    pub current: Option<u64> = .None,
+}
+
+@derive(std.Json)
+priv struct RawContainerStats {
+    pub cpu_stats: Option<RawCpuStats> = .None,
+    pub precpu_stats: Option<RawCpuStats> = .None,
+    pub memory_stats: Option<RawMemoryStats> = .None,
+    pub pids_stats: Option<RawPidsStats> = .None,
+}
+
+priv fn compute_docker_cpu_percent(cur_opt: Option<RawCpuStats>, pre_opt: Option<RawCpuStats>) -> Option<f64> {
+    let cur = match cur_opt {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    let pre = match pre_opt {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let cur_total = match cur.cpu_usage {
+        .Some(u) => match u.total_usage {
+            .Some(v) => v,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    let pre_total = match pre.cpu_usage {
+        .Some(u) => match u.total_usage {
+            .Some(v) => v,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    let cur_sys = match cur.system_cpu_usage {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let pre_sys = match pre.system_cpu_usage {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if cur_total <= pre_total || cur_sys <= pre_sys {
+        return .Some(0.0)
+    }
+    let cpu_delta = (cur_total - pre_total).to_f64()
+    let sys_delta = (cur_sys - pre_sys).to_f64()
+    let cpus: u64 = match cur.online_cpus {
+        .Some(n) if n > 0u64 => n,
+        _ => match cur.cpu_usage {
+            .Some(u) => match u.percpu_usage {
+                .Some(arr) if !arr.is_empty() => arr.len(),
+                _ => 1u64,
+            },
+            .None => 1u64,
+        },
+    }
+    let pct = (cpu_delta / sys_delta) * cpus.to_f64() * 100.0
+    .Some(domain.round1(pct))
+}
+
+// Follows Docker CLI cgroup accounting: prefer total_inactive_file (cgroup v1), then inactive_file (cgroup v2).
+// Never subtracts generic cache (which includes tmpfs/shmem); falls back to raw usage if inactive > usage.
+priv fn compute_docker_memory(mem_opt: Option<RawMemoryStats>) -> (Option<u64>, Option<u64>, Option<f64>) {
+    let mem = match mem_opt {
+        .Some(m) => m,
+        .None => return (.None, .None, .None),
+    }
+    let raw_usage = match mem.usage {
+        .Some(u) => u,
+        .None => return (.None, .None, .None),
+    }
+    let inactive: u64 = match mem.stats {
+        .Some(st) => match st.total_inactive_file {
+            .Some(v) => v,
+            .None => st.inactive_file ?? 0u64,
+        },
+        .None => 0u64,
+    }
+    let working = if inactive < raw_usage { raw_usage - inactive } else { raw_usage }
+    let limit_opt: Option<u64> = match mem.limit {
+        .Some(l) if l > 0u64 => .Some(l),
+        _ => .None,
+    }
+    let pct_opt: Option<f64> = match limit_opt {
+        .Some(lim) => domain.compute_percent(working, lim),
+        .None => .None,
+    }
+    (.Some(working), limit_opt, pct_opt)
+}
+
+pub fn decode_container_stats(workload_id: str, raw: [u8]) -> domain.ResourceStats fails { Error } {
+    let parsed = try std.json.decode_bytes<RawContainerStats>(raw)
+    let st = match move parsed {
+        .Ok(v) => move v,
+        .Err(bad) => fail Error.Decode { detail: bad.format() },
+    }
+    let cpu_pct = compute_docker_cpu_percent(st.cpu_stats, st.precpu_stats)
+    let (mem_bytes, mem_limit, mem_pct) = compute_docker_memory(st.memory_stats)
+    let pids: Option<u64> = match st.pids_stats {
+        .Some(p) => p.current,
+        .None => .None,
+    }
+    domain.ResourceStats {
+        workload_id: workload_id.clone(),
+        cpu_percent: cpu_pct,
+        cpu_millicores: .None,
+        cpu_limit_millicores: .None,
+        memory_bytes: mem_bytes,
+        memory_limit_bytes: mem_limit,
+        memory_percent: mem_pct,
+        pids,
+        source: "docker-stats",
+    }
+}
+
+pub fn get_stats(id: str) -> domain.ResourceStats
+    needs { Transport }
+    fails { Error }
+{
+    let safe_id = validate_container_ref(id)?
+    let resp = Transport.request(http.Method.Get, "/containers/$safe_id/stats?stream=false")?
+    check_status(resp, safe_id)?
+    decode_container_stats(safe_id, resp.body)?
+}

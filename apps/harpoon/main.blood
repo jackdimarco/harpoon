@@ -7,6 +7,7 @@ Usage:
   harpoon [--demo] [--socket PATH] [--json] <command> [args...]
 
 Commands:
+  ui                                   Open the 120 FPS native GPU workstation (default)
   ps [-a|--all]                        List Compose stacks and standalone containers
   inspect <id> [--show-secrets]        Inspect container config, mounts, networks, and env
   logs <id> [--tail N] [--errors]      Show parsed container stdout/stderr logs
@@ -53,7 +54,7 @@ priv fn parse_cli(args: [str]) -> CliConfig {
         }
     }
     if command.is_empty() {
-        command = "help"
+        command = "ui"
     }
     CliConfig {
         demo,
@@ -65,8 +66,11 @@ priv fn parse_cli(args: [str]) -> CliConfig {
 }
 
 priv fn run_command(cfg: CliConfig) -> u8
-    needs { docker.Transport, std.sys.Stdio }
+    needs { docker.Transport, std.sys.Stdio, ui.WindowHost }
 {
+    if cfg.command == "ui" {
+        return workbench.launch(cfg.demo, cfg.socket_path)
+    }
     if cfg.command == "mcp" {
         return run_mcp_stdio()
     }
@@ -204,7 +208,7 @@ priv fn run_command(cfg: CliConfig) -> u8
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, ui.WindowHost } {
         let cfg = parse_cli(std.os.args())
         if cfg.demo {
             provide { docker.Transport.Sim } {

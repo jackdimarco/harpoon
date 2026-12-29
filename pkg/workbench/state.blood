@@ -1,0 +1,328 @@
+namespace workbench
+
+@derive(Copy, Eq, Show)
+pub enum BottomTab {
+    Logs,
+    Inspect,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FilterMode {
+    All,
+    Unhealthy,
+}
+
+@derive(Eq, Show)
+pub enum StackFilter {
+    All,
+    Named { name: str },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    SelectAllStacks,
+    SelectStack(u64),
+    SelectWorkload(u64),
+    NextWorkload,
+    PrevWorkload,
+    SetFilter(FilterMode),
+    SetBottomTab(BottomTab),
+    ToggleErrorsOnly,
+    StartSelected,
+    StopSelected,
+    RestartSelected,
+    Refresh,
+    Quit,
+}
+
+pub struct State {
+    pub demo: bool,
+    pub socket_path: str,
+    pub stacks: Vec<domain.Stack>,
+    pub all_workloads: Vec<domain.Workload>,
+    pub selected_stack: StackFilter,
+    pub filter_mode: FilterMode,
+    pub selected_id: str,
+    pub selected_detail: Option<domain.WorkloadDetail>,
+    pub logs: Vec<domain.LogLine>,
+    pub bottom_tab: BottomTab,
+    pub errors_only: bool,
+    pub status_banner: str,
+    pub issue_count: u64,
+    pub log_vlist: ui.VList,
+}
+
+priv fn build_log_vlist(count: u64) -> ui.VList {
+    let heights: Vec<i64> = []
+    let heads: Vec<bool> = []
+    let row_h = ui.engine.units(20.0)
+    for _ in 0..count {
+        heights.push(row_h)
+        heads.push(false)
+    }
+    ui.VList.from(count, 0u64, heights, heads, 260.0, 120.0)
+}
+
+pub fn is_unhealthy(w: domain.Workload) -> bool {
+    match w.state {
+        .Dead | .Restarting => true,
+        .Exited => !w.status_text.contains("(0)"),
+        .Running => w.health == domain.HealthStatus.Unhealthy,
+        _ => false,
+    }
+}
+
+pub fn visible_workloads(s: State) -> Vec<domain.Workload> {
+    let base: Vec<domain.Workload> = []
+    match s.selected_stack {
+        .All => {
+            for w in s.all_workloads {
+                base.push(w.clone())
+            }
+            base.sort_by { a, b => a.name.cmp(b.name) }
+        },
+        .Named { name } => {
+            for stack in s.stacks {
+                if stack.name == name {
+                    for w in stack.workloads {
+                        base.push(w.clone())
+                    }
+                }
+            }
+        },
+    }
+    if s.filter_mode == FilterMode.All {
+        return move base
+    }
+    let filtered: Vec<domain.Workload> = []
+    for w in base {
+        if is_unhealthy(w) {
+            filtered.push(w.clone())
+        }
+    }
+    move filtered
+}
+
+pub fn filtered_logs(s: State) -> Vec<domain.LogLine> {
+    if !s.errors_only {
+        return s.logs.clone()
+    }
+    let out: Vec<domain.LogLine> = []
+    for line in s.logs {
+        if line.stream == domain.LogStreamKind.Stderr || line.text.contains("ERROR") {
+            out.push(line.clone())
+        }
+    }
+    move out
+}
+
+pub fn selected_workload(s: State) -> Option<domain.Workload> {
+    if s.selected_id.is_empty() {
+        return .None
+    }
+    for w in s.all_workloads {
+        if w.id == s.selected_id {
+            return .Some(w.clone())
+        }
+    }
+    .None
+}
+
+priv fn sync_log_vlist(mut s: State) {
+    let shown = filtered_logs(s)
+    s.log_vlist = build_log_vlist(shown.len())
+}
+
+pub fn load_selected_details(mut s: State) needs { docker.Transport } {
+    if s.selected_id.is_empty() {
+        s.selected_detail = .None
+        s.logs = []
+        sync_log_vlist(mut s)
+        return
+    }
+    let detail_res = try docker.inspect_workload(s.selected_id, true)
+    match move detail_res {
+        .Ok(d) => s.selected_detail = .Some(move d),
+        .Err(_) => s.selected_detail = .None,
+    }
+    let logs_res = try docker.tail_logs(s.selected_id, 500u64)
+    match move logs_res {
+        .Ok(lines) => s.logs = move lines,
+        .Err(_) => s.logs = [],
+    }
+    sync_log_vlist(mut s)
+}
+
+pub fn refresh_all(mut s: State) needs { docker.Transport } {
+    let res = try docker.list_workloads(true)
+    match move res {
+        .Ok(workloads) => {
+            let issues = domain.diagnose_workloads(workloads)
+            s.issue_count = issues.len()
+            s.stacks = domain.group_stacks(workloads)
+            s.all_workloads = move workloads
+            let visible = visible_workloads(s)
+            let still_present = false
+            for w in visible {
+                if w.id == s.selected_id {
+                    still_present = true
+                }
+            }
+            if !still_present {
+                if !visible.is_empty() {
+                    let chosen = visible[0].id.clone()
+                    for w in visible {
+                        if is_unhealthy(w) {
+                            chosen = w.id.clone()
+                            break
+                        }
+                    }
+                    s.selected_id = move chosen
+                } else {
+                    s.selected_id = ""
+                }
+            }
+            load_selected_details(mut s)
+            s.status_banner = "${s.all_workloads.len()} containers across ${s.stacks.len()} stacks"
+        },
+        .Err(err) => {
+            s.status_banner = "Docker unreachable: $err"
+        },
+    }
+}
+
+pub fn State.load(demo: bool, socket_path: str) -> State needs { docker.Transport } {
+    let s = State {
+        demo,
+        socket_path: socket_path.clone(),
+        stacks: [],
+        all_workloads: [],
+        selected_stack: .All,
+        filter_mode: .All,
+        selected_id: "",
+        selected_detail: .None,
+        logs: [],
+        bottom_tab: .Logs,
+        errors_only: false,
+        status_banner: "Connecting...",
+        issue_count: 0u64,
+        log_vlist: build_log_vlist(0u64),
+    }
+    refresh_all(mut s)
+    move s
+}
+
+priv fn ensure_visible_selection(mut s: State) needs { docker.Transport } {
+    let visible = visible_workloads(s)
+    if visible.is_empty() {
+        s.selected_id = ""
+        load_selected_details(mut s)
+        return
+    }
+    for w in visible {
+        if w.id == s.selected_id {
+            return
+        }
+    }
+    s.selected_id = visible[0].id.clone()
+    load_selected_details(mut s)
+}
+
+priv fn step_selection(mut s: State, delta: i64) needs { docker.Transport } {
+    let visible = visible_workloads(s)
+    if visible.is_empty() {
+        return
+    }
+    let idx: u64 = 0
+    for i in 0..visible.len() {
+        if visible[i].id == s.selected_id {
+            idx = i
+        }
+    }
+    let next_idx = if delta > 0 {
+        if idx + 1 < visible.len() { idx + 1 } else { idx }
+    } else {
+        if idx > 0 { idx - 1 } else { 0u64 }
+    }
+    if visible[next_idx].id != s.selected_id {
+        s.selected_id = visible[next_idx].id.clone()
+        load_selected_details(mut s)
+    }
+}
+
+pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
+    needs { docker.Transport }
+{
+    match msg {
+        .SelectAllStacks => {
+            s.selected_stack = .All
+            ensure_visible_selection(mut s)
+        },
+        .SelectStack(ix) => {
+            if ix < s.stacks.len() {
+                s.selected_stack = .Named { name: s.stacks[ix].name.clone() }
+                ensure_visible_selection(mut s)
+            }
+        },
+        .SelectWorkload(ix) => {
+            let visible = visible_workloads(s)
+            if ix < visible.len() {
+                s.selected_id = visible[ix].id.clone()
+                load_selected_details(mut s)
+            }
+        },
+        .NextWorkload => step_selection(mut s, 1i64),
+        .PrevWorkload => step_selection(mut s, -1i64),
+        .SetFilter(mode) => {
+            s.filter_mode = mode
+            ensure_visible_selection(mut s)
+        },
+        .SetBottomTab(tab) => {
+            s.bottom_tab = tab
+        },
+        .ToggleErrorsOnly => {
+            s.errors_only = !s.errors_only
+            sync_log_vlist(mut s)
+        },
+        .StartSelected => {
+            if selected_workload(s) is .Some(w) {
+                match try docker.start_workload(w.id) {
+                    .Ok(_) => {
+                        refresh_all(mut s)
+                        s.status_banner = "Started ${w.name}"
+                    },
+                    .Err(err) => s.status_banner = "Start failed: $err",
+                }
+            }
+        },
+        .StopSelected => {
+            if selected_workload(s) is .Some(w) {
+                match try docker.stop_workload(w.id) {
+                    .Ok(_) => {
+                        refresh_all(mut s)
+                        s.status_banner = "Stopped ${w.name}"
+                    },
+                    .Err(err) => s.status_banner = "Stop failed: $err",
+                }
+            }
+        },
+        .RestartSelected => {
+            if selected_workload(s) is .Some(w) {
+                match try docker.restart_workload(w.id) {
+                    .Ok(_) => {
+                        refresh_all(mut s)
+                        s.status_banner = "Restarted ${w.name}"
+                    },
+                    .Err(err) => s.status_banner = "Restart failed: $err",
+                }
+            }
+        },
+        .Refresh => {
+            refresh_all(mut s)
+        },
+        .Quit => {
+            cmds.quit()
+        },
+    }
+    move cmds
+}

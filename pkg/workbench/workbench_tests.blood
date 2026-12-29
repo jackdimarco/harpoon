@@ -1,0 +1,45 @@
+namespace workbench
+
+test "headless scene renders stacks, navigates with j/k, filters errors, and switches tabs" {
+    provide { docker.Transport.Sim } {
+        let s = State.load(true, docker.DEFAULT_SOCKET_PATH)
+        assert s.stacks.len() == 2
+        assert s.all_workloads.len() == 5
+        assert s.issue_count == 2
+        assert s.bottom_tab == BottomTab.Logs
+        assert !s.errors_only
+
+        let scene = ui.Scene.open<Msg>(128, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+        let first_id = s.selected_id.clone()
+        scene.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: 'e' }, mods: ui.Mods {} }, draw, update)
+        assert s.errors_only
+        let err_logs = filtered_logs(s)
+        assert err_logs.len() == 2
+
+        scene.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: 'j' }, mods: ui.Mods {} }, draw, update)
+        assert s.selected_id != first_id
+
+        scene.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: '2' }, mods: ui.Mods {} }, draw, update)
+        assert s.bottom_tab == BottomTab.Inspect
+        if s.selected_detail is .Some(detail) {
+            assert detail.env.contains("DATABASE_PASSWORD=<redacted>")
+        }
+    }
+}
+
+test "filtering to unhealthy workloads narrows visible list" {
+    provide { docker.Transport.Sim } {
+        let s = State.load(true, docker.DEFAULT_SOCKET_PATH)
+        let scene = ui.Scene.open<Msg>(128, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+        let btn_bad = ui.key("root").child("main").child("topbar").child("flt_bad")
+        scene.input_with(mut s, .Activate { id: btn_bad }, draw, update)
+        assert s.filter_mode == FilterMode.Unhealthy
+        assert visible_workloads(s).len() == 2
+    }
+}

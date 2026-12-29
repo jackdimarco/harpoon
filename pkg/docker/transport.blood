@@ -207,12 +207,28 @@ priv fn sim_inspect_api_json() -> str {
 }"#
 }
 
-priv fn sim_logs_bytes() -> Vec<u8> {
+priv fn sim_logs_for_path(path: str) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
-    out.push_bytes(build_frame(1u8, "2026-12-29T18:00:01.100Z INFO server listening on :8080\n"))
-    out.push_bytes(build_frame(1u8, "2026-12-29T18:00:04.220Z INFO GET /healthz 200 1.2ms\n"))
-    out.push_bytes(build_frame(2u8, "2026-12-29T18:00:12.405Z ERROR db pool exhausted: max_conns=10 waited=5000ms\n"))
-    out.push_bytes(build_frame(2u8, "2026-12-29T18:00:15.002Z ERROR GET /healthz 503 database ping failed\n"))
+    if path.starts_with("/containers/e5f678901234") {
+        out.push_bytes(build_frame(1u8, "2026-12-29T18:00:00.010Z 1:M Ready to accept connections tcp :6379\n"))
+        out.push_bytes(build_frame(1u8, "2026-12-29T18:01:12.440Z 1:M Background saving terminated with success\n"))
+        out.push_bytes(build_frame(1u8, "2026-12-29T18:04:05.002Z 1:M 14820 keys loaded in 1.4ms (memory=14.2MB)\n"))
+    } else if path.starts_with("/containers/d4e5f6789012") {
+        out.push_bytes(build_frame(1u8, "2026-12-29T18:00:02.001Z INFO starting order-fulfillment worker concurrency=4\n"))
+        out.push_bytes(build_frame(2u8, "2026-12-29T18:00:05.118Z ERROR dial tcp 172.22.0.5:8080: connect: connection refused\n"))
+        out.push_bytes(build_frame(2u8, "2026-12-29T18:00:05.120Z FATAL unrecoverable startup failure (exit code 1)\n"))
+    } else if path.starts_with("/containers/c3d4e5f67890") {
+        out.push_bytes(build_frame(1u8, "2026-12-29T17:59:58.012Z LOG: database system is ready to accept connections\n"))
+        out.push_bytes(build_frame(1u8, "2026-12-29T18:02:00.000Z LOG: checkpoint complete: wrote 42 buffers (0.3%)\n"))
+    } else if path.starts_with("/containers/a1b2c3d4e5f6") {
+        out.push_bytes(build_frame(1u8, "2026-12-29T18:00:01.000Z INFO shop-web listening on http://0.0.0.0:3000\n"))
+        out.push_bytes(build_frame(1u8, "2026-12-29T18:00:09.840Z INFO GET /products 200 4.1ms\n"))
+    } else {
+        out.push_bytes(build_frame(1u8, "2026-12-29T18:00:01.100Z INFO server listening on :8080\n"))
+        out.push_bytes(build_frame(1u8, "2026-12-29T18:00:04.220Z INFO GET /healthz 200 1.2ms\n"))
+        out.push_bytes(build_frame(2u8, "2026-12-29T18:00:12.405Z ERROR db pool exhausted: max_conns=10 waited=5000ms\n"))
+        out.push_bytes(build_frame(2u8, "2026-12-29T18:00:15.002Z ERROR GET /healthz 503 database ping failed\n"))
+    }
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -233,7 +249,7 @@ pub layer Transport.Sim: Transport {
             }
             return RawResponse {
                 status: 200u16,
-                body: sim_logs_bytes(),
+                body: sim_logs_for_path(path),
             }
         }
         if method == http.Method.Get && path.starts_with("/containers/") && path.ends_with("/json") {

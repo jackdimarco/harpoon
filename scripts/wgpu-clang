@@ -1,0 +1,13 @@
+#!/bin/sh
+CC="${HARPOON_CLANG:-clang-19}"
+if ! command -v "$CC" >/dev/null 2>&1; then
+  CC="clang"
+fi
+for arg in "$@"; do
+  case "$arg" in
+    -v|--version)
+      exec "$CC" "$@"
+      ;;
+  esac
+done
+exec "$CC" -DUI_LINUX_HAS_WGPU=1 -I/usr/local/include -L/usr/local/lib -Wl,-rpath,/usr/local/lib "$@"

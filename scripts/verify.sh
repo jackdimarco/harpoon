@@ -9,6 +9,11 @@ export BLOOD_DB="${BLOOD_DB:-/tmp/harpoon-blood-store}"
 export BLOOD_CACHE_DIR="${BLOOD_CACHE_DIR:-/tmp/harpoon-blood-cache}"
 mkdir -p "$BLOOD_CACHE_DIR"
 
+if [ "$(uname -s)" = "Linux" ] && [ -f /usr/local/include/webgpu/wgpu.h ] && [ -z "${BLOOD_CC:-}" ]; then
+  chmod +x "$ROOT/scripts/wgpu-clang"
+  export BLOOD_CC="$ROOT/scripts/wgpu-clang"
+fi
+
 echo "==> blood check"
 blood check
 

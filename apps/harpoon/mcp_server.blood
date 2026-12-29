@@ -15,20 +15,53 @@ priv struct InspectArgs {
 @derive(std.Json)
 priv struct TailLogsArgs {
     pub id: str,
+    pub container: str = "",
     pub tail: u64 = 100u64,
     pub only_errors: bool = false,
     pub provider: str = "",
 }
 
+@derive(Eq, Show, std.Json)
+pub struct SafeWorkloadInspect {
+    pub workload: domain.Workload,
+    pub entrypoint: str,
+    pub env_keys: Vec<str>,
+    pub mounts: Vec<domain.MountPoint>,
+    pub restart_count: u64,
+    pub exit_code: i64,
+    pub oom_killed: bool,
+    pub started_at: str,
+    pub finished_at: str,
+}
+
+pub fn to_safe_inspect(move d: domain.WorkloadDetail) -> SafeWorkloadInspect {
+    let entrypoint = if !d.command.is_empty() {
+        d.command[0].clone()
+    } else {
+        ""
+    }
+    SafeWorkloadInspect {
+        workload: d.workload,
+        entrypoint,
+        env_keys: domain.env_keys_only(d.env),
+        mounts: d.mounts,
+        restart_count: d.restart_count,
+        exit_code: d.exit_code,
+        oom_killed: d.oom_killed,
+        started_at: d.started_at,
+        finished_at: d.finished_at,
+    }
+}
+
 priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
     let list_schema = mcp.Schema.parse(
-        r#"{"type":"object","properties":{"all":{"type":"boolean","description":"Include stopped containers (default true)."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider (defaults to server mode)."}}}"#,
+        r#"{"type":"object","properties":{"all":{"type":"boolean","description":"Include stopped containers (default true)."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider (must match server binding unless --allow-all-providers is enabled)."}}}"#,
     )?
     let inspect_schema = mcp.Schema.parse(
-        r#"{"type":"object","properties":{"id":{"type":"string","description":"Container ID/name or Kubernetes namespace/pod."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider (defaults to server mode)."}},"required":["id"]}"#,
+        r#"{"type":"object","properties":{"id":{"type":"string","description":"Validated container ID/name or Kubernetes namespace/pod."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider."}},"required":["id"]}"#,
     )?
     let logs_schema = mcp.Schema.parse(
-        r#"{"type":"object","properties":{"id":{"type":"string","description":"Container ID/name or Kubernetes namespace/pod."},"tail":{"type":"integer","description":"Number of trailing log lines (default 100)."},"only_errors":{"type":"boolean","description":"Return only stderr or ERROR lines."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider (defaults to server mode)."}},"required":["id"]}"#,
+        r#"{"type":"object","properties":{"id":{"type":"string","description":"Validated container ID/name or Kubernetes namespace/pod."},"container":{"type":"string","description":"Optional Kubernetes container name for multi-container pods."},"tail":{"type":"integer","description":"Trailing log lines (1-500, default 100)."},"only_errors":{"type":"boolean","description":"Return only stderr or ERROR/FATAL lines."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider."}},"required":["id"]}"#,
     )?
     let read_only = mcp.Tool.Annotations {
         read_only_hint: .Some(true),
@@ -38,18 +71,24 @@ priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
     mcp.Catalog.new(
         tools: [
             mcp.Tool.new("list_stacks", "List Docker Compose stacks or Kubernetes namespaces (read-only).", list_schema.clone()).with_annotations(read_only.clone()),
-            mcp.Tool.new("list_workloads", "List Docker containers or Kubernetes pods with state, health, ports, and networks (read-only).", list_schema.clone()).with_annotations(read_only.clone()),
-            mcp.Tool.new("inspect_workload", "Inspect container or pod config, mounts, networks, and redacted env vars (read-only).", move inspect_schema).with_annotations(read_only.clone()),
-            mcp.Tool.new("tail_logs", "Fetch recent parsed stdout/stderr log lines for a container or pod (read-only).", move logs_schema).with_annotations(read_only.clone()),
-            mcp.Tool.new("diagnose_unhealthy", "Find crashing, restarting, OOMKilled, ImagePullBackOff, or unhealthy workloads (read-only).", move list_schema).with_annotations(move read_only),
+            mcp.Tool.new("list_workloads", "List Docker containers or Kubernetes pods with state, readiness, restarts, and ports (read-only).", list_schema.clone()).with_annotations(read_only.clone()),
+            mcp.Tool.new("inspect_workload", "Inspect container or pod config, mounts, executable entrypoint, and env variable names only (read-only).", move inspect_schema).with_annotations(read_only.clone()),
+            mcp.Tool.new("tail_logs", "Fetch recent parsed log lines (max 500, untrusted runtime text) for a container or pod (read-only).", move logs_schema).with_annotations(read_only.clone()),
+            mcp.Tool.new("diagnose_unhealthy", "Find crashing, restarting, OOMKilled, ImagePullBackOff, or unhealthy workloads (read-only).", list_schema.clone()).with_annotations(read_only.clone()),
+            mcp.Tool.new("get_topology", "Build the scoped service dependency topology graph across workloads (read-only).", move list_schema).with_annotations(move read_only),
         ],
     )?
 }
 
-priv fn filter_log_lines(lines: [domain.LogLine], only_errors: bool) -> Vec<domain.LogLine> {
+pub fn filter_log_lines(lines: [domain.LogLine], only_errors: bool) -> Vec<domain.LogLine> {
     let out: Vec<domain.LogLine> = []
     for line in lines {
-        if only_errors && line.stream != domain.LogStreamKind.Stderr && !line.text.contains("ERROR") {
+        if only_errors
+            && line.stream != domain.LogStreamKind.Stderr
+            && !line.text.contains("ERROR")
+            && !line.text.contains("FATAL")
+            && !line.text.contains("fatal")
+        {
             continue
         }
         out.push(line.clone())
@@ -57,12 +96,23 @@ priv fn filter_log_lines(lines: [domain.LogLine], only_errors: bool) -> Vec<doma
     move out
 }
 
-priv fn is_kube_provider(requested: str, default_provider: str) -> bool {
-    let chosen = if requested.is_empty() { default_provider } else { requested }
-    chosen == "kubernetes" || chosen == "k8s"
+priv fn resolve_provider(requested: str, bound_provider: str, allow_all: bool) -> Option<bool> {
+    let target = if requested.is_empty() { bound_provider } else { requested }
+    if target != "docker" && target != "kubernetes" {
+        return .None
+    }
+    if !allow_all && target != bound_provider {
+        return .None
+    }
+    .Some(target == "kubernetes")
 }
 
-pub fn dispatch_mcp_tool(name: str, args_json: str, default_provider: str) -> mcp.Tool.Result
+pub fn dispatch_mcp_tool_text(
+    name: str,
+    args_json: str,
+    bound_provider: str,
+    allow_all_providers: bool,
+) -> (bool, str)
     needs { docker.Transport, kube.Transport }
 {
     let raw_args = if args_json.is_empty() { "{}" } else { args_json }
@@ -70,99 +120,157 @@ pub fn dispatch_mcp_tool(name: str, args_json: str, default_provider: str) -> mc
         "list_stacks" => {
             let args = match try std.json.decode<ListArgs>(raw_args) {
                 .Ok(a) => a,
-                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+                .Err(bad) => return (true, bad.format()),
             }
-            if is_kube_provider(args.provider, default_provider) {
+            let is_k8s = match resolve_provider(args.provider, bound_provider, allow_all_providers) {
+                .Some(b) => b,
+                .None => return (true, "provider '${args.provider}' rejected (bound to '$bound_provider')"),
+            }
+            if is_k8s {
                 match try kube.list_stacks() {
-                    .Ok(stacks) => mcp.Tool.Result.text(std.json.encode(stacks)),
-                    .Err(err) => mcp.Tool.Result.error("$err"),
+                    .Ok(stacks) => (false, std.json.encode(stacks)),
+                    .Err(err) => (true, "$err"),
                 }
             } else {
                 match try docker.list_stacks(args.all) {
-                    .Ok(stacks) => mcp.Tool.Result.text(std.json.encode(stacks)),
-                    .Err(err) => mcp.Tool.Result.error("$err"),
+                    .Ok(stacks) => (false, std.json.encode(stacks)),
+                    .Err(err) => (true, "$err"),
                 }
             }
         },
         "list_workloads" => {
             let args = match try std.json.decode<ListArgs>(raw_args) {
                 .Ok(a) => a,
-                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+                .Err(bad) => return (true, bad.format()),
             }
-            if is_kube_provider(args.provider, default_provider) {
+            let is_k8s = match resolve_provider(args.provider, bound_provider, allow_all_providers) {
+                .Some(b) => b,
+                .None => return (true, "provider '${args.provider}' rejected (bound to '$bound_provider')"),
+            }
+            if is_k8s {
                 match try kube.list_workloads() {
-                    .Ok(workloads) => mcp.Tool.Result.text(std.json.encode(workloads)),
-                    .Err(err) => mcp.Tool.Result.error("$err"),
+                    .Ok(workloads) => (false, std.json.encode(workloads)),
+                    .Err(err) => (true, "$err"),
                 }
             } else {
                 match try docker.list_workloads(args.all) {
-                    .Ok(workloads) => mcp.Tool.Result.text(std.json.encode(workloads)),
-                    .Err(err) => mcp.Tool.Result.error("$err"),
+                    .Ok(workloads) => (false, std.json.encode(workloads)),
+                    .Err(err) => (true, "$err"),
                 }
             }
         },
         "inspect_workload" => {
             let args = match try std.json.decode<InspectArgs>(raw_args) {
                 .Ok(a) => a,
-                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+                .Err(bad) => return (true, bad.format()),
             }
-            if is_kube_provider(args.provider, default_provider) {
+            let is_k8s = match resolve_provider(args.provider, bound_provider, allow_all_providers) {
+                .Some(b) => b,
+                .None => return (true, "provider '${args.provider}' rejected (bound to '$bound_provider')"),
+            }
+            if is_k8s {
                 match try kube.inspect_workload(args.id, true) {
-                    .Ok(detail) => mcp.Tool.Result.text(std.json.encode(detail)),
-                    .Err(err) => mcp.Tool.Result.error("$err"),
+                    .Ok(detail) => (false, std.json.encode(to_safe_inspect(move detail))),
+                    .Err(err) => (true, "$err"),
                 }
             } else {
                 match try docker.inspect_workload(args.id, true) {
-                    .Ok(detail) => mcp.Tool.Result.text(std.json.encode(detail)),
-                    .Err(err) => mcp.Tool.Result.error("$err"),
+                    .Ok(detail) => (false, std.json.encode(to_safe_inspect(move detail))),
+                    .Err(err) => (true, "$err"),
                 }
             }
         },
         "tail_logs" => {
             let args = match try std.json.decode<TailLogsArgs>(raw_args) {
                 .Ok(a) => a,
-                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+                .Err(bad) => return (true, bad.format()),
             }
-            if is_kube_provider(args.provider, default_provider) {
-                match try kube.tail_logs(args.id, args.tail) {
-                    .Ok(lines) => {
-                        let filtered = filter_log_lines(lines, args.only_errors)
-                        mcp.Tool.Result.text(std.json.encode(filtered))
-                    },
-                    .Err(err) => mcp.Tool.Result.error("$err"),
+            let is_k8s = match resolve_provider(args.provider, bound_provider, allow_all_providers) {
+                .Some(b) => b,
+                .None => return (true, "provider '${args.provider}' rejected (bound to '$bound_provider')"),
+            }
+            let capped = if args.tail == 0u64 {
+                100u64
+            } else if args.tail > 500u64 {
+                500u64
+            } else {
+                args.tail
+            }
+            if is_k8s {
+                match try kube.tail_logs_container(args.id, args.container, capped) {
+                    .Ok(lines) => (false, std.json.encode(filter_log_lines(lines, args.only_errors))),
+                    .Err(err) => (true, "$err"),
                 }
             } else {
-                match try docker.tail_logs(args.id, args.tail) {
-                    .Ok(lines) => {
-                        let filtered = filter_log_lines(lines, args.only_errors)
-                        mcp.Tool.Result.text(std.json.encode(filtered))
-                    },
-                    .Err(err) => mcp.Tool.Result.error("$err"),
+                match try docker.tail_logs(args.id, capped) {
+                    .Ok(lines) => (false, std.json.encode(filter_log_lines(lines, args.only_errors))),
+                    .Err(err) => (true, "$err"),
                 }
             }
         },
         "diagnose_unhealthy" => {
             let args = match try std.json.decode<ListArgs>(raw_args) {
                 .Ok(a) => a,
-                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+                .Err(bad) => return (true, bad.format()),
             }
-            if is_kube_provider(args.provider, default_provider) {
+            let is_k8s = match resolve_provider(args.provider, bound_provider, allow_all_providers) {
+                .Some(b) => b,
+                .None => return (true, "provider '${args.provider}' rejected (bound to '$bound_provider')"),
+            }
+            if is_k8s {
                 match try kube.diagnose() {
-                    .Ok(issues) => mcp.Tool.Result.text(std.json.encode(issues)),
-                    .Err(err) => mcp.Tool.Result.error("$err"),
+                    .Ok(issues) => (false, std.json.encode(issues)),
+                    .Err(err) => (true, "$err"),
                 }
             } else {
                 match try docker.diagnose(args.all) {
-                    .Ok(issues) => mcp.Tool.Result.text(std.json.encode(issues)),
-                    .Err(err) => mcp.Tool.Result.error("$err"),
+                    .Ok(issues) => (false, std.json.encode(issues)),
+                    .Err(err) => (true, "$err"),
                 }
             }
         },
-        _ => mcp.Tool.Result.error("unknown tool: $name"),
+        "get_topology" => {
+            let args = match try std.json.decode<ListArgs>(raw_args) {
+                .Ok(a) => a,
+                .Err(bad) => return (true, bad.format()),
+            }
+            let is_k8s = match resolve_provider(args.provider, bound_provider, allow_all_providers) {
+                .Some(b) => b,
+                .None => return (true, "provider '${args.provider}' rejected (bound to '$bound_provider')"),
+            }
+            if is_k8s {
+                match try kube.build_topology() {
+                    .Ok(graph) => (false, std.json.encode(graph)),
+                    .Err(err) => (true, "$err"),
+                }
+            } else {
+                match try docker.build_topology(args.all) {
+                    .Ok(graph) => (false, std.json.encode(graph)),
+                    .Err(err) => (true, "$err"),
+                }
+            }
+        },
+        _ => (true, "unknown tool: $name"),
     }
 }
 
-pub fn run_mcp_stdio(default_provider: str) -> u8
+pub fn dispatch_mcp_tool(
+    name: str,
+    args_json: str,
+    bound_provider: str,
+    allow_all_providers: bool,
+) -> mcp.Tool.Result
+    needs { docker.Transport, kube.Transport }
+{
+    let (is_err, payload) = dispatch_mcp_tool_text(name, args_json, bound_provider, allow_all_providers)
+    if is_err {
+        mcp.Tool.Result.error(payload)
+    } else {
+        mcp.Tool.Result.text(payload)
+    }
+}
+
+pub fn run_mcp_stdio(bound_provider: str, allow_all_providers: bool) -> u8
     needs { docker.Transport, kube.Transport, std.sys.Stdio }
 {
     try {
@@ -172,7 +280,7 @@ pub fn run_mcp_stdio(default_provider: str) -> u8
         while runner.next(mut session)? is .Some(event) {
             match move event {
                 .CallTool(call) => {
-                    let result = dispatch_mcp_tool(call.name, call.arguments_raw, default_provider)
+                    let result = dispatch_mcp_tool(call.name, call.arguments_raw, bound_provider, allow_all_providers)
                     let _ = session.reply_tool(call.id, move result)
                 },
                 _ => (),

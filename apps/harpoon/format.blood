@@ -17,21 +17,6 @@ priv fn state_badge(state: domain.WorkloadState, health: domain.HealthStatus) ->
     }
 }
 
-priv fn format_ports(ports: [domain.PortMapping]) -> str {
-    if ports.is_empty() {
-        return "-"
-    }
-    let parts: Vec<str> = []
-    for p in ports {
-        if p.host_port > 0u16 {
-            parts.push(":${p.host_port}->${p.container_port}/${p.protocol}")
-        } else {
-            parts.push("${p.container_port}/${p.protocol}")
-        }
-    }
-    std.text.join(parts, ", ")
-}
-
 pub fn format_stacks(stacks: [domain.Stack]) -> str {
     if stacks.is_empty() {
         return "No containers found.\n"
@@ -46,7 +31,7 @@ pub fn format_stacks(stacks: [domain.Stack]) -> str {
         out.push_str("$header  running=${s.running_count}/${s.workloads.len()}  unhealthy=${s.unhealthy_count}\n")
         for w in s.workloads {
             let badge = state_badge(w.state, w.health)
-            let ports = format_ports(w.ports)
+            let ports = domain.format_ports_compact(w.ports)
             out.push_str("  ${w.short_id}  ${w.name}  $badge  ports=$ports  image=${w.image}\n")
         }
         out.push_str("\n")
@@ -125,6 +110,46 @@ pub fn format_issues(issues: [domain.HealthIssue]) -> str {
             .Warning => "WARN",
         }
         out.push_str("[$sev] ${issue.stack_name}/${issue.workload_name} (${issue.workload_id}): ${issue.summary}\n")
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "<format error>\n" }
+}
+
+priv fn tier_name(t: domain.TopoTier) -> str {
+    match t {
+        .Edge => "EDGE",
+        .Service => "SERVICE",
+        .Data => "DATA",
+    }
+}
+
+pub fn format_topology(graph: domain.TopologyGraph) -> str {
+    if graph.nodes.is_empty() {
+        return "No workloads found for topology.\n"
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("Nodes (${graph.nodes.len()}):\n")
+    for n in graph.nodes {
+        let flag = if n.is_unhealthy { "UNHEALTHY" } else { "ok" }
+        out.push_str("  [${tier_name(n.tier)}] ${n.name} (${n.stack})  status=$flag  net=${n.network_label}\n")
+    }
+    out.push_str("\nEdges (${graph.edges.len()}):\n")
+    if graph.edges.is_empty() {
+        out.push_str("  (none)\n")
+    } else {
+        for e in graph.edges {
+            let from_name = e.from_id.clone()
+            let to_name = e.to_id.clone()
+            for n in graph.nodes {
+                if n.workload_id == e.from_id { from_name = "${n.stack}/${n.name}" }
+                if n.workload_id == e.to_id { to_name = "${n.stack}/${n.name}" }
+            }
+            let kind_lbl = match e.kind {
+                .Dependency => "ref",
+                .SharedNetwork => "net",
+            }
+            let health_lbl = if e.unhealthy { " [TARGET UNHEALTHY]" } else { "" }
+            out.push_str("  $from_name -> $to_name  ($kind_lbl: ${e.label})$health_lbl\n")
+        }
     }
     try { out.to_str()? } catch { std.Malformed { .. } => "<format error>\n" }
 }

@@ -167,7 +167,141 @@ priv fn sim_containers_json() -> str {
 ]"#
 }
 
-priv fn sim_inspect_api_json() -> str {
+priv fn sim_inspect_json(path: str) -> str {
+    if path.starts_with("/containers/a1b2c3d4e5f6") {
+        return r#"{
+  "Id": "a1b2c3d4e5f678901234567890abcdef1234567890abcdef1234567890abcdef",
+  "Name": "/shop-web-1",
+  "Created": "2026-12-28T16:00:00Z",
+  "RestartCount": 0,
+  "State": {
+    "Status": "running",
+    "ExitCode": 0,
+    "OOMKilled": false,
+    "Error": "",
+    "StartedAt": "2026-12-28T16:00:01Z",
+    "FinishedAt": "0001-01-01T00:00:00Z",
+    "Health": {"Status": "healthy"}
+  },
+  "Config": {
+    "Image": "ghcr.io/demo/shop-web:2.4.1",
+    "Cmd": ["node", "server.js"],
+    "Env": [
+      "PORT=3000",
+      "API_URL=http://api:8080"
+    ],
+    "Labels": {
+      "com.docker.compose.project": "shop",
+      "com.docker.compose.service": "web"
+    }
+  },
+  "Mounts": [],
+  "NetworkSettings": {
+    "Networks": {
+      "shop_default": {"IPAddress": "172.22.0.4", "Aliases": ["web"]}
+    }
+  }
+}"#
+    }
+    if path.starts_with("/containers/c3d4e5f67890") {
+        return r#"{
+  "Id": "c3d4e5f678901234567890abcdef1234567890abcdef1234567890abcdef1234",
+  "Name": "/shop-postgres-1",
+  "Created": "2026-12-28T15:58:00Z",
+  "RestartCount": 0,
+  "State": {
+    "Status": "running",
+    "ExitCode": 0,
+    "OOMKilled": false,
+    "Error": "",
+    "StartedAt": "2026-12-28T15:58:05Z",
+    "FinishedAt": "0001-01-01T00:00:00Z",
+    "Health": {"Status": "healthy"}
+  },
+  "Config": {
+    "Image": "postgres:17-alpine",
+    "Cmd": ["postgres"],
+    "Env": [
+      "POSTGRES_DB=shop",
+      "POSTGRES_PASSWORD=pg-secret-demo"
+    ],
+    "Labels": {
+      "com.docker.compose.project": "shop",
+      "com.docker.compose.service": "postgres"
+    }
+  },
+  "Mounts": [
+    {"Type": "volume", "Source": "shop_pgdata", "Destination": "/var/lib/postgresql/data", "RW": true}
+  ],
+  "NetworkSettings": {
+    "Networks": {
+      "shop_default": {"IPAddress": "172.22.0.2", "Aliases": ["postgres"]}
+    }
+  }
+}"#
+    }
+    if path.starts_with("/containers/d4e5f6789012") {
+        return r#"{
+  "Id": "d4e5f678901234567890abcdef1234567890abcdef1234567890abcdef123456",
+  "Name": "/shop-worker-1",
+  "Created": "2026-12-28T16:01:00Z",
+  "RestartCount": 9,
+  "State": {
+    "Status": "restarting",
+    "ExitCode": 1,
+    "OOMKilled": false,
+    "Error": "dial tcp 172.22.0.5:8080: connect: connection refused",
+    "StartedAt": "2026-12-28T16:01:02Z",
+    "FinishedAt": "2026-12-28T18:00:05Z"
+  },
+  "Config": {
+    "Image": "ghcr.io/demo/shop-worker:2.4.1",
+    "Cmd": ["/app/worker", "--concurrency", "4"],
+    "Env": [
+      "DATABASE_URL=postgres://shop:pg-secret-demo@postgres:5432/shop",
+      "WORKER_TOKEN=tok_demo_secret"
+    ],
+    "Labels": {
+      "com.docker.compose.project": "shop",
+      "com.docker.compose.service": "worker"
+    }
+  },
+  "Mounts": [],
+  "NetworkSettings": {
+    "Networks": {
+      "shop_default": {"IPAddress": "172.22.0.6", "Aliases": ["worker"]}
+    }
+  }
+}"#
+    }
+    if path.starts_with("/containers/e5f678901234") {
+        return r#"{
+  "Id": "e5f678901234567890abcdef1234567890abcdef1234567890abcdef12345678",
+  "Name": "/local-redis",
+  "Created": "2026-12-28T12:00:00Z",
+  "RestartCount": 0,
+  "State": {
+    "Status": "running",
+    "ExitCode": 0,
+    "OOMKilled": false,
+    "Error": "",
+    "StartedAt": "2026-12-28T12:00:01Z",
+    "FinishedAt": "0001-01-01T00:00:00Z"
+  },
+  "Config": {
+    "Image": "valkey/valkey:8-alpine",
+    "Cmd": ["valkey-server"],
+    "Env": ["VALKEY_PORT=6379"],
+    "Labels": {}
+  },
+  "Mounts": [],
+  "NetworkSettings": {
+    "Networks": {
+      "bridge": {"IPAddress": "172.17.0.2", "Aliases": ["redis"]}
+    }
+  }
+}"#
+    }
     r#"{
   "Id": "b2c3d4e5f678901234567890abcdef1234567890abcdef1234567890abcdef12",
   "Name": "/shop-api-1",
@@ -187,7 +321,7 @@ priv fn sim_inspect_api_json() -> str {
     "Cmd": ["/app/server", "--port", "8080"],
     "Env": [
       "PORT=8080",
-      "DATABASE_URL=postgres://shop@postgres:5432/shop",
+      "DATABASE_URL=postgres://shop:pg-secret-demo@postgres:5432/shop",
       "DATABASE_PASSWORD=prod-secret-value",
       "STRIPE_API_KEY=sk_live_demo_999"
     ],
@@ -261,7 +395,7 @@ pub layer Transport.Sim: Transport {
             }
             return RawResponse {
                 status: 200u16,
-                body: std.bytes.of_str(sim_inspect_api_json()),
+                body: std.bytes.of_str(sim_inspect_json(path)),
             }
         }
         if method == http.Method.Post

@@ -1,14 +1,5 @@
 namespace domain
 
-priv fn is_workload_unhealthy(w: Workload) -> bool {
-    match w.state {
-        .Dead | .Restarting => true,
-        .Exited => !w.status_text.contains("(0)"),
-        .Running => w.health == HealthStatus.Unhealthy,
-        _ => false,
-    }
-}
-
 pub fn group_stacks(workloads: [Workload]) -> Vec<Stack> {
     let groups: Map<str, Vec<Workload>> = Map.new()
     let standalone: Vec<Workload> = []
@@ -99,7 +90,7 @@ pub fn diagnose_workloads(workloads: [Workload]) -> Vec<HealthIssue> {
                 severity: .Critical,
                 summary: "Workload is stuck in a restart loop (${w.status_text})",
             }),
-            .Exited if !w.status_text.contains("(0)") => issues.push(HealthIssue {
+            .Exited if !is_clean_exit(w) => issues.push(HealthIssue {
                 workload_id: w.short_id.clone(),
                 workload_name: w.name.clone(),
                 stack_name,
@@ -140,24 +131,214 @@ priv fn ascii_upper(s: str) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
 }
 
+priv fn split_key_segments(upper: str) -> Vec<str> {
+    let segs: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0..upper.len() {
+        let b = upper.byte(i)
+        if b == '_' || b == '-' || b == '.' {
+            if i > start {
+                segs.push(upper[start..i].clone())
+            }
+            start = i + 1u64
+        }
+    }
+    if start < upper.len() {
+        segs.push(upper[start..upper.len()].clone())
+    }
+    move segs
+}
+
+pub fn is_secret_env_key(key: str) -> bool {
+    let upper = ascii_upper(key)
+    let segs = split_key_segments(upper)
+    if segs.is_empty() {
+        return false
+    }
+    let last = segs[segs.len() - 1]
+    let ends_in_endpoint = last == "URL"
+        || last == "URI"
+        || last == "HOST"
+        || last == "PORT"
+        || last == "ADDR"
+        || last == "ENDPOINT"
+        || last == "DOMAIN"
+        || last == "ORIGIN"
+    if upper.contains("PASSWORD")
+        || upper.contains("PASSWD")
+        || upper.contains("SECRET")
+        || upper.contains("TOKEN")
+        || upper.contains("APIKEY")
+    {
+        return true
+    }
+    for seg in segs {
+        if seg == "PWD"
+            || seg == "PASS"
+            || seg == "PASSPHRASE"
+            || seg == "PRIVATE"
+            || seg == "CREDENTIAL"
+            || seg == "CREDENTIALS"
+            || seg == "COOKIE"
+            || seg == "JWT"
+            || seg == "PEM"
+            || seg == "CERT"
+        {
+            return true
+        }
+        if seg == "KEY" && !ends_in_endpoint {
+            return true
+        }
+        if seg == "AUTH" && !ends_in_endpoint {
+            return true
+        }
+    }
+    false
+}
+
+priv fn scrub_url_query(url: str) -> str {
+    let q_opt = try url.find("?")
+    match q_opt {
+        .Ok(qpos) if qpos + 1 < url.len() => {
+            let base = url[0..qpos].clone()
+            let query = url[qpos + 1..url.len()].clone()
+            let pairs = query.split("&")
+            let cleaned: Vec<str> = []
+            for pair in pairs {
+                let eq = try pair.find("=")
+                match eq {
+                    .Ok(ep) if ep > 0 => {
+                        let k = pair[0..ep].clone()
+                        if is_secret_env_key(k) {
+                            cleaned.push("$k=<redacted>")
+                        } else {
+                            cleaned.push(pair.clone())
+                        }
+                    },
+                    _ => cleaned.push(pair.clone()),
+                }
+            }
+            "$base?${std.text.join(cleaned, "&")}"
+        },
+        _ => url.clone(),
+    }
+}
+
+pub fn scrub_url_userinfo(val: str) -> str {
+    let scheme_pos = try val.find("://")
+    let after_auth = match scheme_pos {
+        .Ok(sp) => {
+            let auth_start = sp + 3u64
+            let auth_end = val.len()
+            for i in auth_start..val.len() {
+                let b = val.byte(i)
+                if b == '/' || b == '?' || b == '#' {
+                    auth_end = i
+                    break
+                }
+            }
+            let at_pos: Option<u64> = .None
+            for i in auth_start..auth_end {
+                if val.byte(i) == '@' {
+                    at_pos = .Some(i)
+                }
+            }
+            match at_pos {
+                .Some(at) => {
+                    let prefix = val[0..auth_start].clone()
+                    let userinfo = val[auth_start..at].clone()
+                    let suffix = val[at..val.len()].clone()
+                    let colon = try userinfo.find(":")
+                    match colon {
+                        .Ok(c) => "$prefix${userinfo[0..c].clone()}:<redacted>$suffix",
+                        .Err(_) => "$prefix<redacted>$suffix",
+                    }
+                },
+                .None => val.clone(),
+            }
+        },
+        .Err(_) => val.clone(),
+    }
+    scrub_url_query(after_auth)
+}
+
 pub fn redact_env_entry(entry: str) -> str {
     let eq_idx = try entry.find("=")
     match eq_idx {
         .Ok(pos) => {
             let key = entry[0..pos].clone()
-            let upper = ascii_upper(key)
-            if upper.contains("SECRET")
-                || upper.contains("PASSWORD")
-                || upper.contains("TOKEN")
-                || upper.contains("API_KEY")
-                || upper.contains("PRIVATE_KEY")
-                || upper.contains("AUTH")
-            {
+            let val = if pos + 1 < entry.len() {
+                entry[pos + 1..entry.len()].clone()
+            } else {
+                ""
+            }
+            if is_secret_env_key(key) {
                 "${key}=<redacted>"
             } else {
-                entry.clone()
+                "${key}=${scrub_url_userinfo(val)}"
             }
         },
         .Err(_) => entry.clone(),
     }
+}
+
+pub fn env_keys_only(env: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in env {
+        let eq_idx = try entry.find("=")
+        match eq_idx {
+            .Ok(pos) if pos > 0 => out.push(entry[0..pos].clone()),
+            _ => {
+                if !entry.is_empty() {
+                    out.push(entry.clone())
+                }
+            },
+        }
+    }
+    move out
+}
+
+priv fn is_secret_flag(flag: str) -> bool {
+    let upper = ascii_upper(flag)
+    upper.contains("PASS")
+        || upper.contains("SECRET")
+        || upper.contains("TOKEN")
+        || upper.contains("API-KEY")
+        || upper.contains("API_KEY")
+        || upper.contains("AUTH")
+        || flag == "-p"
+}
+
+pub fn scrub_command_args(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let mask_next = false
+    for arg in args {
+        if mask_next {
+            out.push("<redacted>")
+            mask_next = false
+            continue
+        }
+        if arg.starts_with("-") {
+            let eq = try arg.find("=")
+            match eq {
+                .Ok(pos) => {
+                    let flag_name = arg[0..pos].clone()
+                    if is_secret_flag(flag_name) {
+                        out.push("$flag_name=<redacted>")
+                    } else {
+                        out.push("$flag_name=${scrub_url_userinfo(arg[pos + 1..arg.len()].clone())}")
+                    }
+                },
+                .Err(_) => {
+                    out.push(arg.clone())
+                    if is_secret_flag(arg) {
+                        mask_next = true
+                    }
+                },
+            }
+        } else {
+            out.push(scrub_url_userinfo(arg))
+        }
+    }
+    move out
 }

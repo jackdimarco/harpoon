@@ -66,6 +66,7 @@ test "group_stacks sorts compose projects and separates standalone" {
 test "diagnose_workloads flags failing containers and ignores clean exits" {
     let items: Vec<Workload> = [
         sample_workload("111111111111", "ok-job", .Some("batch"), .Exited, .None, "Exited (0) 1m ago"),
+        sample_workload("111111111112", "stopped-svc", .Some("batch"), .Exited, .None, "Exited (143) 1m ago"),
         sample_workload("222222222222", "crash-job", .Some("batch"), .Exited, .None, "Exited (1) 1m ago"),
         sample_workload("333333333333", "loop-api", .Some("web"), .Restarting, .None, "Restarting (1) 3s ago"),
         sample_workload("444444444444", "sick-db", .Some("web"), .Running, .Unhealthy, "Up 10m (unhealthy)"),
@@ -77,9 +78,43 @@ test "diagnose_workloads flags failing containers and ignores clean exits" {
     assert issues[2].workload_name == "sick-db"
 }
 
-test "redact_env_entry hides sensitive values while keeping non-secrets" {
+test "redact_env_entry and scrub_command_args strip secrets without breaking benign URLs" {
     assert redact_env_entry("DATABASE_PASSWORD=supersecret") == "DATABASE_PASSWORD=<redacted>"
+    assert redact_env_entry("PGPASSWORD=pgpass") == "PGPASSWORD=<redacted>"
+    assert redact_env_entry("accessToken=tok123") == "accessToken=<redacted>"
     assert redact_env_entry("OPENAI_API_KEY=sk-12345") == "OPENAI_API_KEY=<redacted>"
+    assert redact_env_entry("MYSQL_PWD=rootpass") == "MYSQL_PWD=<redacted>"
+    assert redact_env_entry("AWS_ACCESS_KEY_ID=AKIA1234") == "AWS_ACCESS_KEY_ID=<redacted>"
+    assert redact_env_entry("DATABASE_URL=postgres://user:HUNTER2@db:5432/shop?token=QSECRET") == "DATABASE_URL=postgres://user:<redacted>@db:5432/shop?token=<redacted>"
+    assert redact_env_entry("AUTH_SERVICE_URL=http://auth:8080") == "AUTH_SERVICE_URL=http://auth:8080"
     assert redact_env_entry("PORT=8080") == "PORT=8080"
     assert redact_env_entry("NO_EQUALS") == "NO_EQUALS"
+
+    let oom_137 = Workload {
+        id: "oom137",
+        short_id: "oom137",
+        name: "oom-worker",
+        image: "alpine",
+        stack: .Some("batch"),
+        service_name: .None,
+        state: .Exited,
+        health: .None,
+        status_text: "Exited (137) 1m ago",
+        created_unix: 0i64,
+        ports: [],
+        networks: [],
+        exit_code: .Some(137i64),
+        oom_killed: false,
+    }
+    assert is_workload_unhealthy(oom_137)
+
+    let scrubbed = scrub_command_args(["redis-server", "--requirepass", "CMDLEAK", "--url=postgres://u:PASS@db/x"])
+    assert scrubbed == ["redis-server", "--requirepass", "<redacted>", "--url=postgres://u:<redacted>@db/x"]
+
+    let ports = format_ports_compact([
+        PortMapping { host_ip: "0.0.0.0", host_port: 3000u16, container_port: 3000u16, protocol: "tcp" },
+        PortMapping { host_ip: "::", host_port: 3000u16, container_port: 3000u16, protocol: "tcp" },
+        PortMapping { host_ip: "127.0.0.1", host_port: 5433u16, container_port: 5432u16, protocol: "tcp" },
+    ])
+    assert ports == "*:3000, 127.0.0.1:5433->5432"
 }

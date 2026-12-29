@@ -1,31 +1,39 @@
 namespace workbench
 
 priv fn status_dot_color(p: Palette, w: domain.Workload) -> ui.Color {
+    if domain.is_workload_unhealthy(w) {
+        return p.danger
+    }
     match w.state {
         .Running => match w.health {
-            .Unhealthy => p.danger,
             .Starting => p.amber,
             _ => p.emerald,
         },
-        .Restarting | .Dead => p.danger,
         .Paused => p.amber,
-        .Exited => if w.status_text.contains("(0)") { p.text_muted } else { p.danger },
         _ => p.text_muted,
     }
 }
 
-priv fn status_badge_info(w: domain.Workload) -> (str, ui.kit.BadgeTone) {
-    if w.status_text.contains("CrashLoopBackOff") {
+pub fn workload_badge_info(
+    state: domain.WorkloadState,
+    health: domain.HealthStatus,
+    status_text: str,
+    clean_exit: bool,
+) -> (str, ui.kit.BadgeTone) {
+    if status_text.contains("CrashLoopBackOff") {
         return ("CrashLoop", .Danger)
     }
-    if w.status_text.contains("OOMKilled") {
+    if status_text.contains("OOMKilled") {
         return ("OOMKilled", .Danger)
     }
-    if w.status_text.contains("ImagePullBackOff") || w.status_text.contains("ErrImagePull") {
+    if status_text.contains("ImagePullBackOff") || status_text.contains("ErrImagePull") || status_text.contains("InvalidImageName") {
         return ("ImagePull", .Danger)
     }
-    match w.state {
-        .Running => match w.health {
+    if status_text.contains("CreateContainer") {
+        return ("ConfigErr", .Danger)
+    }
+    match state {
+        .Running => match health {
             .Healthy => ("healthy", .Ok),
             .Unhealthy => ("unhealthy", .Danger),
             .Starting => ("starting", .Warn),
@@ -34,25 +42,37 @@ priv fn status_badge_info(w: domain.Workload) -> (str, ui.kit.BadgeTone) {
         .Restarting => ("restarting", .Danger),
         .Dead => ("dead", .Danger),
         .Paused => ("paused", .Warn),
-        .Exited => if w.status_text.contains("(0)") { ("exited 0", .Neutral) } else { ("crashed", .Danger) },
-        .Created => ("created", .Neutral),
+        .Exited => if clean_exit { ("stopped", .Neutral) } else { ("crashed", .Danger) },
+        .Created => ("pending", .Neutral),
         .Unknown => ("unknown", .Neutral),
     }
 }
 
-priv fn format_ports_short(ports: [domain.PortMapping]) -> str {
-    if ports.is_empty() {
-        return "-"
-    }
-    let parts: Vec<str> = []
-    for p in ports {
-        if p.host_port > 0u16 {
-            parts.push(":${p.host_port}->${p.container_port}")
-        } else {
-            parts.push("${p.container_port}/${p.protocol}")
+pub fn draw_status_badge(
+    p: Palette,
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    tone: ui.kit.BadgeTone,
+) {
+    if tone == ui.kit.BadgeTone.Danger {
+        let bg_st = v.style(ui.Style {
+            bg: .Some(p.danger_badge_bg),
+            border: .Some(p.crimson.with_alpha(0.9)),
+            border_w: 1.0,
+            radius: 5.0,
+            pad: ui.Insets.xy(7.0, 2.0),
+        })
+        let txt_st = v.style(ui.Style {
+            font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+            color: .Some(p.danger_badge_text),
+        })
+        v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: bg_st }) { mut v =>
+            v.text("lbl", label, txt_st)
         }
+    } else {
+        ui.kit.badge(mut v, key, label, tone, .Dark)
     }
-    std.text.join(parts, ", ")
 }
 
 priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
@@ -72,14 +92,14 @@ priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
         radius: 4.0,
     })
     let section_st = v.style(ui.Style {
-        font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD),
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
         color: .Some(p.text_muted),
     })
     let pill_active = v.style(ui.Style {
-        bg: .Some(p.crimson_soft),
-        hover_bg: .Some(p.crimson_soft),
-        border: .Some(p.crimson),
-        border_w: 1.0,
+        bg: .Some(p.surface_selected),
+        hover_bg: .Some(p.surface_selected),
+        border: .Some(p.selection_border),
+        border_w: 1.25,
         radius: 6.0,
         pad: ui.Insets.xy(10.0, 5.0),
     })
@@ -91,9 +111,9 @@ priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
         radius: 6.0,
         pad: ui.Insets.xy(10.0, 5.0),
     })
-    let text_crimson = v.style(ui.Style {
+    let text_active = v.style(ui.Style {
         font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
-        color: .Some(p.crimson_text),
+        color: .Some(p.text),
     })
     let text_muted_sm = v.style(ui.Style {
         font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
@@ -115,11 +135,11 @@ priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
         v.row("providers", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
             v.row("docker_tab", ui.Box { w: .Fill, h: .Hug, justify: .Center, style: if is_k8s { pill_muted } else { pill_active } }) { mut v =>
                 v.on_click(.SwitchProvider(.Docker))
-                v.text("lbl", "Docker", if is_k8s { text_muted_sm } else { text_crimson })
+                v.text("lbl", "Docker", if is_k8s { text_muted_sm } else { text_active })
             }
             v.row("k8s_tab", ui.Box { w: .Fill, h: .Hug, justify: .Center, style: if is_k8s { pill_active } else { pill_muted } }) { mut v =>
                 v.on_click(.SwitchProvider(.Kubernetes))
-                v.text("lbl", "Kubernetes", if is_k8s { text_crimson } else { text_muted_sm })
+                v.text("lbl", "Kubernetes", if is_k8s { text_active } else { text_muted_sm })
             }
         }
 
@@ -130,7 +150,7 @@ priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
         let all_row_st = v.style(ui.Style {
             bg: .Some(if all_selected { p.surface_selected } else { p.sidebar }),
             hover_bg: .Some(p.surface_hover),
-            border: .Some(if all_selected { p.crimson } else { p.sidebar }),
+            border: .Some(if all_selected { p.selection_border } else { p.sidebar }),
             border_w: 1.0,
             radius: 6.0,
             pad: ui.Insets.xy(10.0, 7.0),
@@ -145,7 +165,7 @@ priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
             v.space()
             v.text("cnt", "${s.all_workloads.len()}", mono_muted)
             if s.issue_count > 0 {
-                ui.kit.badge(mut v, "err", "${s.issue_count}", .Danger, .Dark)
+                draw_status_badge(p, mut v, "err", "${s.issue_count}", .Danger)
             }
         }
 
@@ -159,7 +179,7 @@ priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
                 let row_st = v.style(ui.Style {
                     bg: .Some(if active { p.surface_selected } else { p.sidebar }),
                     hover_bg: .Some(p.surface_hover),
-                    border: .Some(if active { p.crimson } else { p.sidebar }),
+                    border: .Some(if active { p.selection_border } else { p.sidebar }),
                     border_w: 1.0,
                     radius: 6.0,
                     pad: ui.Insets.xy(10.0, 7.0),
@@ -174,7 +194,7 @@ priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
                     v.space()
                     v.text("ratio", "${st.running_count}/${st.workloads.len()}", mono_muted)
                     if st.unhealthy_count > 0 {
-                        ui.kit.badge(mut v, "warn", "${st.unhealthy_count}", .Danger, .Dark)
+                        draw_status_badge(p, mut v, "warn", "${st.unhealthy_count}", .Danger)
                     }
                 }
             }
@@ -190,11 +210,11 @@ priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
                 v.text("l2", "Errors", text_muted_sm)
             }
             v.row("h2", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                ui.kit.kbd(mut v, "tabs", "1/2", .Dark)
-                v.text("l3", "Tabs", text_muted_sm)
+                ui.kit.kbd(mut v, "t", "t", .Dark)
+                v.text("l3", "Map", text_muted_sm)
                 v.space()
-                ui.kit.kbd(mut v, "tab", "Tab", .Dark)
-                v.text("l4", "Provider", text_muted_sm)
+                ui.kit.kbd(mut v, "r", "r", .Dark)
+                v.text("l4", "Refresh", text_muted_sm)
             }
         }
     }
@@ -202,7 +222,7 @@ priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
 
 @derive(Copy, Eq)
 priv enum BtnKind {
-    Primary,
+    Danger,
     Secondary,
     Ghost,
 }
@@ -217,7 +237,7 @@ priv fn draw_btn(
     msg: Msg,
 ) {
     let (bg, hover, pressed, border, fg) = match kind {
-        .Primary => (p.crimson, p.crimson_hover, p.crimson_pressed, p.crimson_hover, p.text),
+        .Danger => (p.crimson, p.crimson_hover, p.crimson_pressed, p.crimson_hover, p.text),
         .Secondary => (p.surface, p.surface_hover, p.sidebar, p.border_strong, p.text_secondary),
         .Ghost => (p.bg.with_alpha(0.0), p.surface_hover, p.surface, p.bg.with_alpha(0.0), p.text_secondary),
     }
@@ -229,7 +249,7 @@ priv fn draw_btn(
         border_w: 1.0,
         radius: 6.0,
         pad: ui.Insets.xy(10.0, 5.0),
-        opacity: if disabled { 0.45 } else { 1.0 },
+        opacity: if disabled { 0.4 } else { 1.0 },
     })
     let txt_st = v.style(ui.Style {
         font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
@@ -243,6 +263,32 @@ priv fn draw_btn(
     }
 }
 
+priv fn draw_seg_item(
+    p: Palette,
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(if active { p.surface_selected } else { p.sidebar }),
+        hover_bg: .Some(p.surface_hover),
+        border: .Some(if active { p.border_strong } else { p.sidebar }),
+        border_w: 1.0,
+        radius: 5.0,
+        pad: ui.Insets.xy(10.0, 4.0),
+    })
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }),
+        color: .Some(if active { p.text } else { p.text_muted }),
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: st }) { mut v =>
+        v.on_click(msg)
+        v.text("lbl", label, txt_st)
+    }
+}
+
 priv fn draw_topbar(s: State, p: Palette, visible_count: u64, mut v: ui.View<Msg>) {
     let is_k8s = s.provider == ProviderKind.Kubernetes
     let bar_st = v.style(ui.Style {
@@ -251,12 +297,19 @@ priv fn draw_topbar(s: State, p: Palette, visible_count: u64, mut v: ui.View<Msg
         border_w: 1.0,
         pad: ui.Insets.xy(18.0, 10.0),
     })
+    let seg_st = v.style(ui.Style {
+        bg: .Some(p.sidebar),
+        border: .Some(p.border),
+        border_w: 1.0,
+        radius: 7.0,
+        pad: ui.Insets.all(2.0),
+    })
     let title_st = v.style(ui.Style {
         font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD),
         color: .Some(p.text),
     })
     let sub_st = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
         color: .Some(p.text_muted),
     })
     let sep_st = v.style(ui.Style {
@@ -266,13 +319,24 @@ priv fn draw_topbar(s: State, p: Palette, visible_count: u64, mut v: ui.View<Msg
         .All => if is_k8s { "All Pods" } else { "All Containers" },
         .Named { name } => name.clone(),
     }
-    let mode_lbl = if is_k8s {
-        if s.demo { "K8S DEMO" } else { "K8S LIVE" }
+    let (mode_lbl, mode_tone) = if !s.connected {
+        ("DISCONNECTED", ui.kit.BadgeTone.Danger)
+    } else if is_k8s {
+        if s.demo { ("K8S DEMO", ui.kit.BadgeTone.Warn) } else { ("K8S LIVE", ui.kit.BadgeTone.Ok) }
     } else {
-        if s.demo { "DOCKER DEMO" } else { "DOCKER LIVE" }
+        if s.demo { ("DOCKER DEMO", ui.kit.BadgeTone.Warn) } else { ("DOCKER LIVE", ui.kit.BadgeTone.Ok) }
     }
-    let mode_tone = if s.demo { ui.kit.BadgeTone.Warn } else { ui.kit.BadgeTone.Ok }
-    let has_sel = !s.selected_id.is_empty()
+    let scoped_bad = scoped_unhealthy_count(s)
+    let sel_opt = selected_workload(s)
+    let has_sel = sel_opt is .Some(_)
+    let is_running = match sel_opt {
+        .Some(w) => w.state == domain.WorkloadState.Running,
+        .None => false,
+    }
+    let is_managed = match sel_opt {
+        .Some(w) => w.managed_by is .Some(_),
+        .None => false,
+    }
 
     v.row("topbar", ui.Box { h: .Hug, align: .Center, gap: 8.0, style: bar_st }) { mut v =>
         v.col("head", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
@@ -285,19 +349,28 @@ priv fn draw_topbar(s: State, p: Palette, visible_count: u64, mut v: ui.View<Msg
 
         v.space()
 
-        draw_btn(p, mut v, "flt_all", "All", if s.filter_mode == FilterMode.All { .Primary } else { .Ghost }, false, .SetFilter(.All))
-        draw_btn(p, mut v, "flt_bad", "Unhealthy (${s.issue_count})", if s.filter_mode == FilterMode.Unhealthy { .Primary } else { .Ghost }, false, .SetFilter(.Unhealthy))
+        v.row("seg_view", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: seg_st }) { mut v =>
+            draw_seg_item(p, mut v, "view_list", "List", s.main_view == MainView.List, .SetMainView(.List))
+            draw_seg_item(p, mut v, "view_topo", "Topology", s.main_view == MainView.Topology, .SetMainView(.Topology))
+        }
+
+        v.row("seg_flt", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: seg_st }) { mut v =>
+            draw_seg_item(p, mut v, "flt_all", "All", s.filter_mode == FilterMode.All, .SetFilter(.All))
+            draw_seg_item(p, mut v, "flt_bad", "Unhealthy (${scoped_bad})", s.filter_mode == FilterMode.Unhealthy, .SetFilter(.Unhealthy))
+        }
 
         v.rect("sep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 18.0 }, style: sep_st })
 
         if is_k8s {
-            draw_btn(p, mut v, "btn_restart", "Recreate Pod", .Primary, !has_sel, .RestartSelected)
+            let lbl = if s.confirm_recreate { "Confirm Delete?" } else { "Recreate Pod" }
+            let kind = if s.confirm_recreate { BtnKind.Danger } else { BtnKind.Secondary }
+            draw_btn(p, mut v, "btn_restart", lbl, kind, !has_sel || !is_managed, .RestartSelected)
         } else {
-            draw_btn(p, mut v, "btn_start", "Start", .Secondary, !has_sel, .StartSelected)
-            draw_btn(p, mut v, "btn_stop", "Stop", .Secondary, !has_sel, .StopSelected)
-            draw_btn(p, mut v, "btn_restart", "Restart", .Primary, !has_sel, .RestartSelected)
+            draw_btn(p, mut v, "btn_start", "Start", .Secondary, !has_sel || is_running, .StartSelected)
+            draw_btn(p, mut v, "btn_stop", "Stop", .Secondary, !has_sel || !is_running, .StopSelected)
+            draw_btn(p, mut v, "btn_restart", "Restart", .Secondary, !has_sel, .RestartSelected)
         }
-        draw_btn(p, mut v, "btn_refresh", "Refresh", .Ghost, false, .Refresh)
+        draw_btn(p, mut v, "btn_refresh", if s.connected { "Refresh" } else { "Retry" }, .Secondary, false, .Refresh)
     }
 }
 
@@ -310,36 +383,46 @@ priv fn draw_table(s: State, p: Palette, visible: [domain.Workload], mut v: ui.V
         pad: ui.Insets.xy(22.0, 7.0),
     })
     let col_lbl = v.style(ui.Style {
-        font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD),
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
         color: .Some(p.text_muted),
     })
     let name_st = v.style(ui.Style {
         font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
         color: .Some(p.text),
     })
-    let mono_id = v.style(ui.Style {
-        font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO),
+    let mono_sub = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO),
         color: .Some(p.text_muted),
     })
-    let mono_port = v.style(ui.Style {
+    let mono_val = v.style(ui.Style {
         font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO),
         color: .Some(p.text_secondary),
     })
+    let mono_bad = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO),
+        color: .Some(p.crimson_text),
+    })
     let img_st = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_MONO),
+        font: ui.Font.sized(11.5, ui.FACE_MONO),
         color: .Some(p.text_muted),
     })
 
     v.col("table_wrap", ui.Box { h: .Fill }) { mut v =>
         v.row("thead", ui.Box { h: .Hug, gap: 12.0, align: .Center, style: head_st }) { mut v =>
             v.rect("h_dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 1.0 } })
-            v.row("h_name", ui.Box { w: .Fixed { pt: 260.0 }, h: .Hug }) { mut v =>
+            v.row("h_name", ui.Box { w: .Fixed { pt: 235.0 }, h: .Hug }) { mut v =>
                 v.text("c_name", if is_k8s { "POD" } else { "CONTAINER" }, col_lbl)
             }
-            v.row("h_status", ui.Box { w: .Fixed { pt: 115.0 }, h: .Hug }) { mut v =>
+            v.row("h_status", ui.Box { w: .Fixed { pt: 102.0 }, h: .Hug }) { mut v =>
                 v.text("c_status", "STATUS", col_lbl)
             }
-            v.row("h_ports", ui.Box { w: .Fixed { pt: 135.0 }, h: .Hug }) { mut v =>
+            v.row("h_ready", ui.Box { w: .Fixed { pt: 54.0 }, h: .Hug }) { mut v =>
+                v.text("c_ready", "READY", col_lbl)
+            }
+            v.row("h_restarts", ui.Box { w: .Fixed { pt: 68.0 }, h: .Hug }) { mut v =>
+                v.text("c_restarts", "RESTARTS", col_lbl)
+            }
+            v.row("h_ports", ui.Box { w: .Fixed { pt: 155.0 }, h: .Hug }) { mut v =>
                 v.text("c_ports", "PORTS", col_lbl)
             }
             v.space()
@@ -347,29 +430,46 @@ priv fn draw_table(s: State, p: Palette, visible: [domain.Workload], mut v: ui.V
         }
 
         v.scroll("tbody", ui.Box { h: .Fill, pad: ui.Insets.xy(10.0, 8.0), gap: 4.0 }) { mut v =>
-            if visible.is_empty() {
+            if !s.connected {
+                v.text("disc", s.status_banner, mono_bad)
+            } else if visible.is_empty() {
                 v.text("empty", if is_k8s { "No pods match the current filter." } else { "No containers match the current filter." }, img_st)
             } else {
                 for i in 0..visible.len() {
                     let w = visible[i]
                     let is_sel = w.id == s.selected_id
+                    let is_bad = domain.is_workload_unhealthy(w)
+                    let row_bg = if is_sel {
+                        p.surface_selected
+                    } else if is_bad {
+                        p.danger_soft
+                    } else {
+                        p.surface
+                    }
+                    let row_border = if is_sel {
+                        p.selection_border
+                    } else if is_bad {
+                        p.crimson.with_alpha(0.5)
+                    } else {
+                        p.border
+                    }
                     let row_st = v.style(ui.Style {
-                        bg: .Some(if is_sel { p.surface_selected } else { p.surface }),
+                        bg: .Some(row_bg),
                         hover_bg: .Some(p.surface_hover),
-                        border: .Some(if is_sel { p.crimson.with_alpha(0.65) } else { p.border }),
-                        border_w: 1.0,
-                        radius: 7.0,
-                        pad: ui.Insets.xy(12.0, 9.0),
+                        border: .Some(row_border),
+                        border_w: if is_sel { 1.5 } else { 1.0 },
+                        radius: 6.0,
+                        pad: ui.Insets.xy(12.0, 8.0),
                     })
                     let dot_st = v.style(ui.Style {
                         bg: .Some(status_dot_color(p, w)),
                         radius: 4.0,
                     })
-                    let (badge_txt, badge_tone) = status_badge_info(w)
+                    let (badge_txt, badge_tone) = workload_badge_info(w.state, w.health, w.status_text, domain.is_clean_exit(w))
                     v.row_at("wrow", i, ui.Box { h: .Hug, gap: 12.0, align: .Center, style: row_st }) { mut v =>
                         v.on_click(.SelectWorkload(i))
                         v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_st })
-                        v.col("ident", ui.Box { w: .Fixed { pt: 260.0 }, h: .Hug, gap: 2.0 }) { mut v =>
+                        v.col("ident", ui.Box { w: .Fixed { pt: 235.0 }, h: .Hug, gap: 2.0 }) { mut v =>
                             let sub_id = if is_k8s {
                                 match w.stack {
                                     .Some(ns) => ns.clone(),
@@ -379,13 +479,26 @@ priv fn draw_table(s: State, p: Palette, visible: [domain.Workload], mut v: ui.V
                                 w.short_id.clone()
                             }
                             v.text("name", w.name, name_st)
-                            v.text("id", sub_id, mono_id)
+                            v.text("id", sub_id, mono_sub)
                         }
-                        v.row("st_wrap", ui.Box { w: .Fixed { pt: 115.0 }, h: .Hug, align: .Center }) { mut v =>
-                            ui.kit.badge(mut v, "badge", badge_txt, badge_tone, .Dark)
+                        v.row("st_wrap", ui.Box { w: .Fixed { pt: 102.0 }, h: .Hug, align: .Center }) { mut v =>
+                            draw_status_badge(p, mut v, "badge", badge_txt, badge_tone)
                         }
-                        v.row("p_wrap", ui.Box { w: .Fixed { pt: 135.0 }, h: .Hug, align: .Center }) { mut v =>
-                            v.text("ports", format_ports_short(w.ports), mono_port)
+                        v.row("rdy_wrap", ui.Box { w: .Fixed { pt: 54.0 }, h: .Hug, align: .Center }) { mut v =>
+                            let rdy_st = if w.ready_containers < w.total_containers { mono_bad } else { mono_val }
+                            v.text("rdy", "${w.ready_containers}/${w.total_containers}", rdy_st)
+                        }
+                        v.row("rst_wrap", ui.Box { w: .Fixed { pt: 68.0 }, h: .Hug, align: .Center }) { mut v =>
+                            match w.restart_count {
+                                .Some(r) => {
+                                    let rst_st = if r > 0u64 { mono_bad } else { mono_sub }
+                                    v.text("rst", "$r", rst_st)
+                                },
+                                .None => v.text("rst", "-", mono_sub),
+                            }
+                        }
+                        v.row("p_wrap", ui.Box { w: .Fixed { pt: 155.0 }, h: .Hug, align: .Center }) { mut v =>
+                            v.text("ports", domain.format_ports_compact(w.ports), mono_val)
                         }
                         v.space()
                         v.text("image", w.image, img_st)
@@ -409,24 +522,34 @@ priv fn draw_bottom_pane(s: State, p: Palette, mut v: ui.View<Msg>) {
         pad: ui.Insets.xy(14.0, 8.0),
     })
     let sel_mono = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_MONO),
+        font: ui.Font.sized(11.5, ui.FACE_MONO),
         color: .Some(p.text_secondary),
+    })
+    let seg_st = v.style(ui.Style {
+        bg: .Some(p.bg),
+        border: .Some(p.border),
+        border_w: 1.0,
+        radius: 7.0,
+        pad: ui.Insets.all(2.0),
     })
     let shown_logs = filtered_logs(s)
 
     v.col("bottom", ui.Box { h: .Fixed { pt: 300.0 }, style: pane_st }) { mut v =>
         v.row("tabbar", ui.Box { h: .Hug, gap: 8.0, align: .Center, style: tabbar_st }) { mut v =>
-            draw_btn(p, mut v, "tab_logs", "Logs (${shown_logs.len()})", if s.bottom_tab == BottomTab.Logs { .Primary } else { .Ghost }, false, .SetBottomTab(.Logs))
-            draw_btn(p, mut v, "tab_inspect", "Inspect", if s.bottom_tab == BottomTab.Inspect { .Primary } else { .Ghost }, false, .SetBottomTab(.Inspect))
+            v.row("seg_tabs", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: seg_st }) { mut v =>
+                draw_seg_item(p, mut v, "tab_logs", "Logs (${shown_logs.len()})", s.bottom_tab == BottomTab.Logs, .SetBottomTab(.Logs))
+                draw_seg_item(p, mut v, "tab_inspect", "Inspect", s.bottom_tab == BottomTab.Inspect, .SetBottomTab(.Inspect))
+            }
 
             if s.bottom_tab == BottomTab.Logs {
-                draw_btn(p, mut v, "btn_err_only", if s.errors_only { "Errors only: ON" } else { "Errors only" }, if s.errors_only { .Primary } else { .Secondary }, false, .ToggleErrorsOnly)
+                let err_btn_kind = if s.errors_only { BtnKind.Danger } else { BtnKind.Secondary }
+                draw_btn(p, mut v, "btn_err_only", if s.errors_only { "Errors only: ON" } else { "Errors only" }, err_btn_kind, false, .ToggleErrorsOnly)
             }
 
             v.space()
             if selected_workload(s) is .Some(w) {
                 let tag = if s.provider == ProviderKind.Kubernetes {
-                    w.id.clone()
+                    if !w.primary_container.is_empty() { "${w.id} [${w.primary_container}]" } else { w.id.clone() }
                 } else {
                     "${w.name} (${w.short_id})"
                 }
@@ -454,14 +577,30 @@ priv fn draw_logs_view(s: State, p: Palette, lines: [domain.LogLine], mut v: ui.
         font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO),
         color: .Some(p.crimson_text),
     })
-    let out_txt = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_MONO),
+    // 12.5pt avoids a Blood v0.0.26 FreeType R8 glyph clipping bug on underscores at 12.0pt.
+    let log_txt = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_MONO),
         color: .Some(p.text),
     })
-    let err_txt = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_MONO),
-        color: .Some(p.crimson_text),
+    let err_bar = v.style(ui.Style {
+        bg: .Some(p.crimson_text),
+        radius: 1.0,
     })
+    let err_row_st = v.style(ui.Style {
+        bg: .Some(p.danger_soft),
+        radius: 3.0,
+        pad: ui.Insets.xy(4.0, 2.0),
+    })
+    let ok_row_st = v.style(ui.Style {
+        pad: ui.Insets.xy(4.0, 2.0),
+    })
+
+    if !s.logs_error.is_empty() {
+        v.col("err_logs", ui.Box { h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
+            v.text("msg", s.logs_error, err_tag)
+        }
+        return
+    }
 
     if lines.is_empty() {
         v.col("empty_logs", ui.Box { h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
@@ -470,18 +609,28 @@ priv fn draw_logs_view(s: State, p: Palette, lines: [domain.LogLine], mut v: ui.
         return
     }
 
-    let at = s.log_vlist.shown()
-    let end = if at.end <= lines.len() { at.end } else { lines.len() }
-    v.list("log_vlist", ui.Box { h: .Fill, pad: ui.Insets.xy(14.0, 10.0), gap: 2.0 }, at) { mut v =>
-        for i in at.first..end {
+    v.scroll("log_scroll", ui.Box { h: .Fill, pad: ui.Insets.xy(12.0, 8.0), gap: 2.0 }) { mut v =>
+        for i in 0..lines.len() {
             let line = lines[i]
-            let is_err = line.stream == domain.LogStreamKind.Stderr
-            v.row_at("log", i, ui.Box { h: .Fixed { pt: 20.0 }, gap: 8.0, align: .Center }) { mut v =>
-                v.text("tag", if is_err { "ERR" } else { "OUT" }, if is_err { err_tag } else { out_tag })
+            let is_err = is_error_log_line(line)
+            let stream_tag = if s.provider == ProviderKind.Kubernetes {
+                "LOG"
+            } else if line.stream == domain.LogStreamKind.Stderr {
+                "ERR"
+            } else {
+                "OUT"
+            }
+            v.row_at("log", i, ui.Box { h: .Hug, gap: 8.0, align: .Center, style: if is_err { err_row_st } else { ok_row_st } }) { mut v =>
+                if is_err {
+                    v.rect("bar", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: 14.0 }, style: err_bar })
+                } else {
+                    v.rect("bar", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: 14.0 } })
+                }
+                v.text("tag", stream_tag, if is_err { err_tag } else { out_tag })
                 if line.timestamp is .Some(ts) {
                     v.text("ts", ts, ts_st)
                 }
-                v.text("txt", line.text, if is_err { err_txt } else { out_txt })
+                v.text("txt", line.text, log_txt)
             }
         }
     }
@@ -489,16 +638,16 @@ priv fn draw_logs_view(s: State, p: Palette, lines: [domain.LogLine], mut v: ui.
 
 priv fn draw_inspect_view(s: State, p: Palette, mut v: ui.View<Msg>) {
     let key_st = v.style(ui.Style {
-        font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD),
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
         color: .Some(p.text_muted),
     })
     let val_st = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_MONO),
+        font: ui.Font.sized(12.5, ui.FACE_MONO),
         color: .Some(p.text),
     })
     let sec_st = v.style(ui.Style {
         font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
-        color: .Some(p.crimson_text),
+        color: .Some(p.text_secondary),
     })
 
     v.scroll("inspect_scroll", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 12.0), gap: 10.0 }) { mut v =>
@@ -517,6 +666,12 @@ priv fn draw_inspect_view(s: State, p: Palette, mut v: ui.View<Msg>) {
                     v.col("m3", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
                         v.text("k3", "EXIT CODE / OOM", key_st)
                         v.text("v3", "${d.exit_code} / oom=${d.oom_killed}", val_st)
+                    }
+                    if d.workload.managed_by is .Some(owner) {
+                        v.col("m_owner", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                            v.text("ko", "CONTROLLER", key_st)
+                            v.text("vo", owner, val_st)
+                        }
                     }
                     if !d.command.is_empty() {
                         v.col("m4", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
@@ -550,7 +705,7 @@ priv fn draw_inspect_view(s: State, p: Palette, mut v: ui.View<Msg>) {
                 }
 
                 if !d.env.is_empty() {
-                    v.text("env_hdr", "ENVIRONMENT (SECRETS REDACTED)", sec_st)
+                    v.text("env_hdr", "ENVIRONMENT (URL CREDENTIALS & SECRET KEYS REDACTED)", sec_st)
                     for i in 0..d.env.len() {
                         v.row_at("env", i, ui.Box { h: .Hug }) { mut v =>
                             v.text("kv", d.env[i], val_st)
@@ -569,7 +724,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         bg: .Some(p.sidebar),
         border: .Some(p.border),
         border_w: 1.0,
-        pad: ui.Insets.xy(14.0, 4.0),
+        pad: ui.Insets.xy(14.0, 5.0),
     })
     let footer_txt = v.style(ui.Style {
         font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO),
@@ -578,7 +733,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     let visible = visible_workloads(s)
 
     v.row("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
-        v.key(ui.KeyIn.Tab, ui.Mods {}, .ToggleProvider)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CancelConfirm)
+        v.key(ui.KeyIn.Char { ch: 'p' }, ui.Mods {}, .ToggleProvider)
+        v.key(ui.KeyIn.Char { ch: 't' }, ui.Mods {}, .ToggleMainView)
         v.key(ui.KeyIn.Char { ch: 'j' }, ui.Mods {}, .NextWorkload)
         v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods {}, .PrevWorkload)
         v.key(ui.KeyIn.Down, ui.Mods {}, .NextWorkload)
@@ -593,20 +750,29 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
 
         v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             draw_topbar(s, p, visible.len(), mut v)
-            draw_table(s, p, visible, mut v)
+            match s.main_view {
+                .List => draw_table(s, p, visible, mut v),
+                .Topology => draw_topology(s, p, mut v),
+            }
             draw_bottom_pane(s, p, mut v)
             v.row("statusbar", ui.Box { h: .Hug, align: .Center, style: footer_st }) { mut v =>
                 v.text("status", s.status_banner, footer_txt)
                 v.space()
-                v.text("mcp", "MCP: read-only (harpoon mcp)", footer_txt)
+                v.text("mcp", "MCP: read-only, env keys only (harpoon mcp)", footer_txt)
             }
         }
     }
 }
 
-pub fn launch(demo: bool, provider: ProviderKind, socket_path: str, kube_url: str) -> u8
+pub fn launch(
+    demo: bool,
+    provider: ProviderKind,
+    main_view: MainView,
+    socket_path: str,
+    kube_url: str,
+) -> u8
     needs { docker.Transport, kube.Transport, ui.WindowHost }
 {
-    let initial = State.load(demo, provider, socket_path, kube_url)
+    let initial = State.load(demo, provider, main_view, socket_path, kube_url)
     ui.run("Harpoon", 1280.0, 820.0, move initial, draw, update)
 }

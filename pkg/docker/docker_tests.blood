@@ -88,3 +88,18 @@ test "sim transport surfaces NotFound on unknown container" {
         assert res is .Err(Error.NotFound { .. })
     }
 }
+
+test "validate_container_ref rejects path injection and decode handles null json fields" {
+    assert (try validate_container_ref("abc/json?")) is .Err(_)
+    assert (try validate_container_ref("abc/archive?path=/run/secrets&")) is .Err(_)
+    assert (try validate_container_ref("..")) is .Err(_)
+    assert (try validate_container_ref("")) is .Err(_)
+    assert (try validate_container_ref("shop-api_1.2")) is .Ok(_)
+
+    let null_json = r#"[{"Id":"abc123456789","Names":["/null-test"],"Image":"alpine","State":"exited","Status":"Exited (143) 1m ago","Labels":null,"Ports":null,"NetworkSettings":null}]"#
+    let items = decode_containers(std.bytes.of_str(null_json))?
+    assert items.len() == 1
+    assert items[0].name == "null-test"
+    assert items[0].exit_code == .Some(143i64)
+    assert !domain.is_workload_unhealthy(items[0])
+}

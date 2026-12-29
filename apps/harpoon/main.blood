@@ -1,28 +1,31 @@
 namespace harpoon
 
 priv const USAGE: str = """
-harpoon 0.1.0 - fast native workstation for Docker, Compose, and Kubernetes
+harpoon 0.1.0 - fast native diagnostic workstation for Docker, Compose, and Kubernetes
 
 Usage:
   harpoon [--demo] [--k8s] [--socket PATH] [--k8s-url URL] [--json] <command> [args...]
 
 Commands:
-  ui                                   Open the 120 FPS native GPU workstation (default)
-  ps [-a|--all]                        List Compose stacks or Kubernetes namespaces
-  inspect <id> [--show-secrets]        Inspect container or pod config, mounts, networks, and env
-  logs <id> [--tail N] [--errors]      Show parsed container or pod stdout/stderr logs
-  diagnose                             Flag unhealthy, crashing, OOMKilled, or failing workloads
-  start <id>                           Start a stopped Docker container
-  stop <id>                            Stop a running Docker container
-  restart <id>                         Restart a Docker container or recreate a Kubernetes pod
-  mcp                                  Start read-only stdio MCP server for coding agents
-  help                                 Show this help message
+  ui [--topology]                       Open the native GPU workstation (default)
+  ps [-a|--all]                         List Compose stacks or Kubernetes namespaces
+  topology [-a|--all]                   Show scoped service dependency topology graph
+  inspect <id> [--show-secrets]         Inspect container or pod config, mounts, networks, and env
+  logs <id> [--container C] [--tail N] [--errors]
+                                        Show parsed container or pod logs
+  diagnose                              Flag unhealthy, crashing, OOMKilled, or failing workloads
+  start <id>                            Start a stopped Docker container
+  stop <id>                             Stop a running Docker container
+  restart <id> [--confirm]              Restart a Docker container or delete a managed Kubernetes pod
+  mcp [--allow-all-providers]           Start read-only stdio MCP server for coding agents
+  help                                  Show this help message
 """
 
 priv struct CliConfig {
     pub demo: bool = false,
     pub k8s: bool = false,
     pub json: bool = false,
+    pub allow_all_providers: bool = false,
     pub socket_path: str = docker.DEFAULT_SOCKET_PATH,
     pub kube_url: str = kube.DEFAULT_PROXY_URL,
     pub command: str = "help",
@@ -33,6 +36,7 @@ priv fn parse_cli(args: [str]) -> CliConfig {
     let demo = false
     let k8s = false
     let json = false
+    let allow_all_providers = false
     let socket_path = docker.DEFAULT_SOCKET_PATH
     let kube_url = kube.DEFAULT_PROXY_URL
     let command = ""
@@ -40,19 +44,22 @@ priv fn parse_cli(args: [str]) -> CliConfig {
     let i: u64 = 0
     while i < args.len() {
         let arg = args[i]
-        if command.is_empty() && arg == "--demo" {
+        if arg == "--demo" {
             demo = true
             i += 1
-        } else if command.is_empty() && arg == "--k8s" {
+        } else if arg == "--k8s" {
             k8s = true
             i += 1
-        } else if command.is_empty() && arg == "--json" {
+        } else if arg == "--json" {
             json = true
             i += 1
-        } else if command.is_empty() && arg == "--socket" && i + 1 < args.len() {
+        } else if arg == "--allow-all-providers" {
+            allow_all_providers = true
+            i += 1
+        } else if arg == "--socket" && i + 1 < args.len() {
             socket_path = args[i + 1].clone()
             i += 2
-        } else if command.is_empty() && arg == "--k8s-url" && i + 1 < args.len() {
+        } else if arg == "--k8s-url" && i + 1 < args.len() {
             kube_url = args[i + 1].clone()
             i += 2
         } else if command.is_empty() {
@@ -70,6 +77,7 @@ priv fn parse_cli(args: [str]) -> CliConfig {
         demo,
         k8s,
         json,
+        allow_all_providers,
         socket_path,
         kube_url,
         command,
@@ -86,10 +94,15 @@ priv fn run_command(cfg: CliConfig) -> u8
         } else {
             workbench.ProviderKind.Docker
         }
-        return workbench.launch(cfg.demo, initial_provider, cfg.socket_path, cfg.kube_url)
+        let initial_view = if cfg.rest.contains("--topology") {
+            workbench.MainView.Topology
+        } else {
+            workbench.MainView.List
+        }
+        return workbench.launch(cfg.demo, initial_provider, initial_view, cfg.socket_path, cfg.kube_url)
     }
     if cfg.command == "mcp" {
-        return run_mcp_stdio(if cfg.k8s { "kubernetes" } else { "docker" })
+        return run_mcp_stdio(if cfg.k8s { "kubernetes" } else { "docker" }, cfg.allow_all_providers)
     }
     if cfg.command == "help" || cfg.command == "--help" || cfg.command == "-h" {
         return try {
@@ -109,6 +122,17 @@ priv fn run_command(cfg: CliConfig) -> u8
                     "${std.json.encode(stacks)}\n"
                 } else {
                     format_stacks(stacks)
+                }
+                std.sys.Stdio.write_out(body)?
+                0u8
+            },
+            "topology" => {
+                let all = cfg.rest.contains("--all") || cfg.rest.contains("-a")
+                let graph = if cfg.k8s { kube.build_topology()? } else { docker.build_topology(all)? }
+                let body = if cfg.json {
+                    "${std.json.encode(graph)}\n"
+                } else {
+                    format_topology(graph)
                 }
                 std.sys.Stdio.write_out(body)?
                 0u8
@@ -151,6 +175,7 @@ priv fn run_command(cfg: CliConfig) -> u8
                 let id = cfg.rest[0]
                 let tail: u64 = 100u64
                 let only_errors = false
+                let container = ""
                 let j: u64 = 1
                 while j < cfg.rest.len() {
                     if cfg.rest[j] == "--errors" {
@@ -159,26 +184,30 @@ priv fn run_command(cfg: CliConfig) -> u8
                     } else if cfg.rest[j] == "--tail" && j + 1 < cfg.rest.len() {
                         tail = std.num.parse_u64(cfg.rest[j + 1]) ?? 100u64
                         j += 2
+                    } else if cfg.rest[j] == "--container" && j + 1 < cfg.rest.len() {
+                        container = cfg.rest[j + 1].clone()
+                        j += 2
                     } else {
                         j += 1
                     }
                 }
-                let lines = if cfg.k8s {
-                    kube.tail_logs(id, tail)?
+                let raw_lines = if cfg.k8s {
+                    kube.tail_logs_container(id, container, tail)?
                 } else {
                     docker.tail_logs(id, tail)?
                 }
+                let lines = filter_log_lines(raw_lines, only_errors)
                 let body = if cfg.json {
                     "${std.json.encode(lines)}\n"
                 } else {
-                    format_logs(lines, only_errors)
+                    format_logs(lines, false)
                 }
                 std.sys.Stdio.write_out(body)?
                 0u8
             },
             "start" => {
                 if cfg.k8s {
-                    std.sys.Stdio.eprintln("harpoon: Kubernetes pods do not support start; use 'harpoon --k8s restart <ns/pod>'")
+                    std.sys.Stdio.eprintln("harpoon: Kubernetes pods do not support start; use 'harpoon --k8s restart <ns/pod> --confirm'")
                     return 2u8
                 }
                 if cfg.rest.is_empty() {
@@ -191,7 +220,7 @@ priv fn run_command(cfg: CliConfig) -> u8
             },
             "stop" => {
                 if cfg.k8s {
-                    std.sys.Stdio.eprintln("harpoon: Kubernetes pods do not support stop; use 'harpoon --k8s restart <ns/pod>'")
+                    std.sys.Stdio.eprintln("harpoon: Kubernetes pods do not support stop; use 'harpoon --k8s restart <ns/pod> --confirm'")
                     return 2u8
                 }
                 if cfg.rest.is_empty() {
@@ -208,8 +237,12 @@ priv fn run_command(cfg: CliConfig) -> u8
                     return 2u8
                 }
                 if cfg.k8s {
+                    if !cfg.rest.contains("--confirm") {
+                        std.sys.Stdio.eprintln("harpoon restart: deleting a Kubernetes pod requires --confirm (only controller-managed pods are allowed)")
+                        return 2u8
+                    }
                     kube.restart_workload(cfg.rest[0])?
-                    std.sys.Stdio.write_out("recreated pod ${cfg.rest[0]}\n")?
+                    std.sys.Stdio.write_out("deleted managed pod ${cfg.rest[0]} for controller recreation\n")?
                 } else {
                     docker.restart_workload(cfg.rest[0])?
                     std.sys.Stdio.write_out("restarted ${cfg.rest[0]}\n")?

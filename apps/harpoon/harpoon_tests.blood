@@ -1,45 +1,96 @@
 namespace harpoon
 
-test "mcp dispatch list_stacks and diagnose_unhealthy work against Docker and Kubernetes sim transports" {
+test "mcp enforces provider boundaries and rejects invalid providers" {
     provide { docker.Transport.Sim, kube.Transport.Sim } {
-        let stacks_res = dispatch_mcp_tool("list_stacks", r#"{"all":true}"#, "docker")
-        assert !stacks_res.is_error()
-        let diag_res = dispatch_mcp_tool("diagnose_unhealthy", "{}", "docker")
-        assert !diag_res.is_error()
+        let (ok_err, _) = dispatch_mcp_tool_text("list_stacks", r#"{"all":true}"#, "docker", false)
+        assert !ok_err
 
-        let k8s_stacks = dispatch_mcp_tool("list_stacks", r#"{"provider":"kubernetes"}"#, "docker")
-        assert !k8s_stacks.is_error()
-        let k8s_diag = dispatch_mcp_tool("diagnose_unhealthy", "{}", "kubernetes")
-        assert !k8s_diag.is_error()
+        let (cross_err, _) = dispatch_mcp_tool_text("list_stacks", r#"{"provider":"kubernetes"}"#, "docker", false)
+        assert cross_err
+
+        let (bogus_err, _) = dispatch_mcp_tool_text("list_stacks", r#"{"provider":"bogus"}"#, "kubernetes", true)
+        assert bogus_err
+
+        let (allowed_err, _) = dispatch_mcp_tool_text("list_stacks", r#"{"provider":"kubernetes"}"#, "docker", true)
+        assert !allowed_err
+
+        let (topo_err, topo_json) = dispatch_mcp_tool_text("get_topology", "{}", "docker", false)
+        assert !topo_err
+        assert topo_json.contains("shop-api-1")
     }
 }
 
-test "mcp dispatch inspect_workload always redacts secrets on Docker and Kubernetes" {
+test "mcp inspect confidentiality contract never exposes secret values and blocks path injection" {
     provide { docker.Transport.Sim, kube.Transport.Sim } {
-        let res = dispatch_mcp_tool("inspect_workload", r#"{"id":"b2c3d4e5f678"}"#, "docker")
-        assert !res.is_error()
-        let missing = dispatch_mcp_tool("inspect_workload", r#"{"id":"missing"}"#, "docker")
-        assert missing.is_error()
+        let (is_err, body) = dispatch_mcp_tool_text("inspect_workload", r#"{"id":"b2c3d4e5f678"}"#, "docker", false)
+        assert !is_err
+        assert body.contains("env_keys")
+        assert body.contains("STRIPE_API_KEY")
+        assert !body.contains("prod-secret-value")
+        assert !body.contains("sk_live_demo_999")
+        assert !body.contains("pg-secret-demo")
 
-        let k8s_ok = dispatch_mcp_tool("inspect_workload", r#"{"id":"production/checkout-api-7f9b8c-xk2p9","provider":"kubernetes"}"#, "docker")
-        assert !k8s_ok.is_error()
-        let k8s_missing = dispatch_mcp_tool("inspect_workload", r#"{"id":"production/missing","provider":"kubernetes"}"#, "docker")
-        assert k8s_missing.is_error()
+        let (k_err, k_body) = dispatch_mcp_tool_text("inspect_workload", r#"{"id":"production/checkout-api-7f9b8c-xk2p9"}"#, "kubernetes", false)
+        assert !k_err
+        assert k_body.contains("STRIPE_API_KEY")
+        assert !k_body.contains("sk_live_prod_secret")
+        assert !k_body.contains("super-secret-pg-pass")
+
+        let shell_leak = to_safe_inspect(domain.WorkloadDetail {
+            workload: domain.Workload {
+                id: "x",
+                short_id: "x",
+                name: "x",
+                image: "alpine",
+                stack: .None,
+                service_name: .None,
+                state: .Running,
+                health: .Healthy,
+                status_text: "Up",
+                created_unix: 0i64,
+                ports: [],
+                networks: [],
+            },
+            command: ["sh", "-c", "exec server --password SHELL_CANARY"],
+            env: ["API_TOKEN=ENV_CANARY"],
+            mounts: [],
+            restart_count: 0u64,
+            exit_code: 0i64,
+            oom_killed: false,
+            error_message: "",
+            started_at: "",
+            finished_at: "",
+        })
+        let safe_json = std.json.encode(shell_leak)
+        assert shell_leak.entrypoint == "sh"
+        assert !safe_json.contains("SHELL_CANARY")
+        assert !safe_json.contains("ENV_CANARY")
+
+        let (inj1, _) = dispatch_mcp_tool_text("tail_logs", r#"{"id":"abc/json?"}"#, "docker", false)
+        assert inj1
+        let (inj2, _) = dispatch_mcp_tool_text("tail_logs", r#"{"id":"abc/archive?path=/run/secrets&"}"#, "docker", false)
+        assert inj2
+        let (inj3, _) = dispatch_mcp_tool_text("inspect_workload", r#"{"id":"prod%2Fsecrets?x=/y"}"#, "kubernetes", false)
+        assert inj3
+        let (inj4, _) = dispatch_mcp_tool_text("inspect_workload", r#"{"id":""}"#, "kubernetes", false)
+        assert inj4
     }
 }
 
-test "mcp dispatch tail_logs filters errors cleanly on both providers" {
+test "mcp tail_logs filters errors cleanly on both providers" {
     provide { docker.Transport.Sim, kube.Transport.Sim } {
-        let all_res = dispatch_mcp_tool("tail_logs", r#"{"id":"b2c3d4e5f678","tail":50,"only_errors":false}"#, "docker")
-        assert !all_res.is_error()
-        let err_res = dispatch_mcp_tool("tail_logs", r#"{"id":"b2c3d4e5f678","tail":50,"only_errors":true}"#, "docker")
-        assert !err_res.is_error()
-        let k8s_err = dispatch_mcp_tool("tail_logs", r#"{"id":"production/checkout-api-7f9b8c-xk2p9","only_errors":true}"#, "kubernetes")
-        assert !k8s_err.is_error()
+        let (e1, _) = dispatch_mcp_tool_text("tail_logs", r#"{"id":"b2c3d4e5f678","tail":50,"only_errors":false}"#, "docker", false)
+        assert !e1
+        let (e2, err_json) = dispatch_mcp_tool_text("tail_logs", r#"{"id":"b2c3d4e5f678","tail":50,"only_errors":true}"#, "docker", false)
+        assert !e2
+        assert err_json.contains("db pool exhausted")
+        let (e3, k_err_json) = dispatch_mcp_tool_text("tail_logs", r#"{"id":"production/checkout-api-7f9b8c-xk2p9","only_errors":true}"#, "kubernetes", false)
+        assert !e3
+        assert k_err_json.contains("migration lock timeout")
     }
 }
 
-test "formatters render stacks and issues cleanly for Docker and Kubernetes" {
+test "formatters render stacks, topology, and issues cleanly for Docker and Kubernetes" {
     provide { docker.Transport.Sim, kube.Transport.Sim } {
         let stacks = docker.list_stacks(true)?
         let out = format_stacks(stacks)

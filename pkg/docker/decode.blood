@@ -16,20 +16,20 @@ priv struct RawNetworkInfo {
 
 @derive(std.Json)
 priv struct RawNetworkSettings {
-    @std.Json(rename: "Networks") pub networks: Map<str, RawNetworkInfo> = Map.new(),
+    @std.Json(rename: "Networks") pub networks: Option<Map<str, RawNetworkInfo>> = .None,
 }
 
 @derive(std.Json)
 priv struct RawContainerSummary {
     @std.Json(rename: "Id") pub id: str = "",
-    @std.Json(rename: "Names") pub names: Vec<str> = [],
+    @std.Json(rename: "Names") pub names: Option<Vec<str>> = .None,
     @std.Json(rename: "Image") pub image: str = "",
     @std.Json(rename: "Created") pub created: i64 = 0i64,
     @std.Json(rename: "State") pub state: str = "",
     @std.Json(rename: "Status") pub status: str = "",
-    @std.Json(rename: "Labels") pub labels: Map<str, str> = Map.new(),
-    @std.Json(rename: "Ports") pub ports: Vec<RawPort> = [],
-    @std.Json(rename: "NetworkSettings") pub network_settings: RawNetworkSettings = RawNetworkSettings {},
+    @std.Json(rename: "Labels") pub labels: Option<Map<str, str>> = .None,
+    @std.Json(rename: "Ports") pub ports: Option<Vec<RawPort>> = .None,
+    @std.Json(rename: "NetworkSettings") pub network_settings: Option<RawNetworkSettings> = .None,
 }
 
 @derive(std.Json)
@@ -51,9 +51,10 @@ priv struct RawInspectState {
 @derive(std.Json)
 priv struct RawInspectConfig {
     @std.Json(rename: "Image") pub image: str = "",
+    @std.Json(rename: "Entrypoint") pub entrypoint: Option<Vec<str>> = .None,
     @std.Json(rename: "Cmd") pub cmd: Option<Vec<str>> = .None,
     @std.Json(rename: "Env") pub env: Option<Vec<str>> = .None,
-    @std.Json(rename: "Labels") pub labels: Map<str, str> = Map.new(),
+    @std.Json(rename: "Labels") pub labels: Option<Map<str, str>> = .None,
 }
 
 @derive(std.Json)
@@ -71,8 +72,8 @@ priv struct RawContainerInspect {
     @std.Json(rename: "RestartCount") pub restart_count: u64 = 0u64,
     @std.Json(rename: "State") pub state: RawInspectState = RawInspectState {},
     @std.Json(rename: "Config") pub config: RawInspectConfig = RawInspectConfig {},
-    @std.Json(rename: "Mounts") pub mounts: Vec<RawMount> = [],
-    @std.Json(rename: "NetworkSettings") pub network_settings: RawNetworkSettings = RawNetworkSettings {},
+    @std.Json(rename: "Mounts") pub mounts: Option<Vec<RawMount>> = .None,
+    @std.Json(rename: "NetworkSettings") pub network_settings: Option<RawNetworkSettings> = .None,
 }
 
 @derive(std.Json)
@@ -92,15 +93,38 @@ priv fn health_from_status_text(status_text: str) -> domain.HealthStatus {
     }
 }
 
-priv fn convert_networks(settings: RawNetworkSettings) -> Vec<domain.NetworkEndpoint> {
+priv fn parse_exit_code_from_status(status_text: str) -> Option<i64> {
+    if !status_text.starts_with("Exited (") {
+        return .None
+    }
+    let close = try status_text.find(")")
+    match close {
+        .Ok(pos) if pos > 8 => {
+            let digits = status_text[8..pos].clone()
+            let parsed: Option<i64> = try std.num.parse_i64(digits)
+            parsed
+        },
+        _ => .None,
+    }
+}
+
+priv fn convert_networks(settings_opt: Option<RawNetworkSettings>) -> Vec<domain.NetworkEndpoint> {
+    let out: Vec<domain.NetworkEndpoint> = []
+    let settings = match settings_opt {
+        .Some(s) => s,
+        .None => return move out,
+    }
+    let nets = match settings.networks {
+        .Some(m) => m,
+        .None => return move out,
+    }
     let names: Vec<str> = []
-    for k in settings.networks.keys_view() {
+    for k in nets.keys_view() {
         names.push(k.clone())
     }
     names.sort()
-    let out: Vec<domain.NetworkEndpoint> = []
     for net_name in names {
-        if settings.networks.lookup(net_name) is .Some(info) {
+        if nets.lookup(net_name) is .Some(info) {
             let aliases = match info.aliases {
                 .Some(a) => a.clone(),
                 .None => [],
@@ -132,21 +156,35 @@ pub fn decode_containers(raw: [u8]) -> Vec<domain.Workload> fails { Error } {
 
     let out: Vec<domain.Workload> = []
     for c in summaries {
-        let name = if !c.names.is_empty() {
-            domain.normalize_name(c.names[0])
-        } else {
-            domain.shorten_id(c.id)
+        let name = match c.names {
+            .Some(ns) if !ns.is_empty() => domain.normalize_name(ns[0]),
+            _ => domain.shorten_id(c.id),
         }
-        let stack = c.labels.lookup("com.docker.compose.project")
-        let service_name = c.labels.lookup("com.docker.compose.service")
+        let stack: Option<str> = match c.labels {
+            .Some(lbls) => lbls.lookup("com.docker.compose.project"),
+            .None => .None,
+        }
+        let service_name: Option<str> = match c.labels {
+            .Some(lbls) => lbls.lookup("com.docker.compose.service"),
+            .None => .None,
+        }
         let ports: Vec<domain.PortMapping> = []
-        for p in c.ports {
-            ports.push(domain.PortMapping {
-                host_ip: p.ip.clone(),
-                host_port: p.public_port,
-                container_port: p.private_port,
-                protocol: p.kind.clone(),
-            })
+        if c.ports is .Some(raw_ports) {
+            for p in raw_ports {
+                ports.push(domain.PortMapping {
+                    host_ip: p.ip.clone(),
+                    host_port: p.public_port,
+                    container_port: p.private_port,
+                    protocol: p.kind.clone(),
+                })
+            }
+        }
+        let state = domain.parse_state(c.state)
+        let health = health_from_status_text(c.status)
+        let ready: u64 = if state == domain.WorkloadState.Running && health != domain.HealthStatus.Unhealthy {
+            1u64
+        } else {
+            0u64
         }
         out.push(domain.Workload {
             id: c.id.clone(),
@@ -155,12 +193,19 @@ pub fn decode_containers(raw: [u8]) -> Vec<domain.Workload> fails { Error } {
             image: c.image.clone(),
             stack,
             service_name,
-            state: domain.parse_state(c.state),
-            health: health_from_status_text(c.status),
+            state,
+            health,
             status_text: c.status.clone(),
             created_unix: c.created,
             ports,
             networks: convert_networks(c.network_settings),
+            ready_containers: ready,
+            total_containers: 1u64,
+            restart_count: .None,
+            managed_by: .None,
+            primary_container: "",
+            exit_code: parse_exit_code_from_status(c.status),
+            oom_killed: false,
         })
     }
     move out
@@ -177,8 +222,20 @@ pub fn decode_container_detail(raw: [u8], redact_secrets: bool) -> domain.Worklo
         .Some(h) => domain.parse_health(h.status),
         .None => domain.HealthStatus.None,
     }
-    let stack = c.config.labels.lookup("com.docker.compose.project")
-    let service_name = c.config.labels.lookup("com.docker.compose.service")
+    let stack: Option<str> = match c.config.labels {
+        .Some(lbls) => lbls.lookup("com.docker.compose.project"),
+        .None => .None,
+    }
+    let service_name: Option<str> = match c.config.labels {
+        .Some(lbls) => lbls.lookup("com.docker.compose.service"),
+        .None => .None,
+    }
+    let state = domain.parse_state(c.state.status)
+    let ready: u64 = if state == domain.WorkloadState.Running && health != domain.HealthStatus.Unhealthy {
+        1u64
+    } else {
+        0u64
+    }
     let workload = domain.Workload {
         id: c.id.clone(),
         short_id: domain.shorten_id(c.id),
@@ -186,18 +243,38 @@ pub fn decode_container_detail(raw: [u8], redact_secrets: bool) -> domain.Worklo
         image: c.config.image.clone(),
         stack,
         service_name,
-        state: domain.parse_state(c.state.status),
+        state,
         health,
         status_text: c.state.status.clone(),
         created_unix: 0i64,
         ports: [],
         networks: convert_networks(c.network_settings),
+        ready_containers: ready,
+        total_containers: 1u64,
+        restart_count: .Some(c.restart_count),
+        managed_by: .None,
+        primary_container: "",
+        exit_code: .Some(c.state.exit_code),
+        oom_killed: c.state.oom_killed,
     }
 
-    let command = match c.config.cmd {
-        .Some(cmd) => cmd.clone(),
-        .None => [],
+    let raw_cmd: Vec<str> = []
+    if c.config.entrypoint is .Some(ep) {
+        for arg in ep {
+            raw_cmd.push(arg.clone())
+        }
     }
+    if c.config.cmd is .Some(cmd) {
+        for arg in cmd {
+            raw_cmd.push(arg.clone())
+        }
+    }
+    let command = if redact_secrets {
+        domain.scrub_command_args(raw_cmd)
+    } else {
+        move raw_cmd
+    }
+
     let env: Vec<str> = []
     if c.config.env is .Some(raw_env) {
         for e in raw_env {
@@ -209,13 +286,15 @@ pub fn decode_container_detail(raw: [u8], redact_secrets: bool) -> domain.Worklo
         }
     }
     let mounts: Vec<domain.MountPoint> = []
-    for m in c.mounts {
-        mounts.push(domain.MountPoint {
-            kind: m.kind.clone(),
-            source: m.source.clone(),
-            destination: m.destination.clone(),
-            read_only: !m.rw,
-        })
+    if c.mounts is .Some(raw_mounts) {
+        for m in raw_mounts {
+            mounts.push(domain.MountPoint {
+                kind: m.kind.clone(),
+                source: m.source.clone(),
+                destination: m.destination.clone(),
+                read_only: !m.rw,
+            })
+        }
     }
 
     domain.WorkloadDetail {

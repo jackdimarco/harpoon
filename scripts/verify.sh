@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+export PATH="$HOME/.local/blood:$PATH"
+export BLOOD_DB="${BLOOD_DB:-/tmp/harpoon-blood-store}"
+export BLOOD_CACHE_DIR="${BLOOD_CACHE_DIR:-/tmp/harpoon-blood-cache}"
+mkdir -p "$BLOOD_CACHE_DIR"
+
+echo "==> blood check"
+blood check
+
+echo "==> blood lint"
+blood lint
+
+echo "==> blood test"
+blood test
+
+echo "==> blood build"
+mkdir -p /tmp/harpoon-build
+blood build harpoon.main -o /tmp/harpoon-build/harpoon
+
+echo "==> smoke run"
+/tmp/harpoon-build/harpoon

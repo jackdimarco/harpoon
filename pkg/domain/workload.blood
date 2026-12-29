@@ -1,0 +1,44 @@
+namespace domain
+
+@derive(Copy, Eq, Show)
+pub enum WorkloadState {
+    Running,
+    Paused,
+    Restarting,
+    Exited,
+    Dead,
+    Created,
+    Unknown,
+}
+
+@derive(Eq, Show)
+pub struct PortMapping {
+    pub host_ip: str,
+    pub host_port: u16,
+    pub container_port: u16,
+    pub protocol: str,
+}
+
+@derive(Eq, Show)
+pub struct Workload {
+    pub id: str,
+    pub name: str,
+    pub image: str,
+    pub stack: Option<str>,
+    pub service_name: Option<str>,
+    pub state: WorkloadState,
+    pub status_text: str,
+    pub ports: Vec<PortMapping>,
+}
+
+pub fn parse_state(raw: str) -> WorkloadState {
+    match raw {
+        "running" => .Running,
+        "paused" => .Paused,
+        "restarting" => .Restarting,
+        "exited" => .Exited,
+        "dead" => .Dead,
+        "created" => .Created,
+        _ => .Unknown,
+    }
+}

@@ -1,0 +1,26 @@
+# Blood build outputs and local stores
+.blood/
+.build/
+target/
+*.k2
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+harpoon
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Local agent / scratch clutter
+.claude/
+.t3/
+scratch/
+*.log

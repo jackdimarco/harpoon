@@ -1,0 +1,8 @@
+namespace domain
+
+test "parse_state maps docker lifecycle states" {
+    assert parse_state("running") == WorkloadState.Running
+    assert parse_state("exited") == WorkloadState.Exited
+    assert parse_state("restarting") == WorkloadState.Restarting
+    assert parse_state("unexpected") == WorkloadState.Unknown
+}

@@ -141,12 +141,30 @@ pub fn tail_logs(id: str, tail: u64) -> Vec<domain.LogLine>
     tail_logs_container(id, "", tail)?
 }
 
-// Only delete controller-managed pods so bare standalone pods are never permanently destroyed.
-pub fn restart_workload(id: str) -> ()
+priv fn is_valid_uid(uid: str) -> bool {
+    if uid.is_empty() || uid.len() > 64 {
+        return false
+    }
+    for i in 0..uid.len() {
+        let b = uid.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+// Only delete controller-managed pods with a verified UID precondition so standalone pods
+// are never destroyed and replacement pods are never deleted in a TOCTOU race.
+pub fn restart_workload_with_uid(id: str, expected_uid: str) -> ()
     needs { Transport }
     fails { Error }
 {
     let (ns, name) = parse_pod_ref(id)?
+    if !expected_uid.is_empty() && !is_valid_uid(expected_uid) {
+        fail Error.Api { status: 400u16, message: "invalid expected pod uid: '$expected_uid'" }
+    }
     let detail = inspect_workload("$ns/$name", true)?
     if detail.workload.managed_by is .None {
         fail Error.Api {
@@ -154,8 +172,92 @@ pub fn restart_workload(id: str) -> ()
             message: "refusing to delete unmanaged standalone pod '$ns/$name' (no ownerReferences)",
         }
     }
-    let resp = Transport.request(http.Method.Delete, "/api/v1/namespaces/$ns/pods/$name")?
+    let live_uid = detail.workload.uid
+    if !is_valid_uid(live_uid) {
+        fail Error.Api {
+            status: 409u16,
+            message: "refusing to delete pod '$ns/$name': missing or invalid metadata.uid for DeleteOptions precondition",
+        }
+    }
+    if !expected_uid.is_empty() && live_uid != expected_uid {
+        fail Error.Api {
+            status: 409u16,
+            message: "pod '$ns/$name' was replaced (expected uid $expected_uid, found $live_uid)",
+        }
+    }
+    let path = "/api/v1/namespaces/$ns/pods/$name"
+    let body = "{\"apiVersion\":\"v1\",\"kind\":\"DeleteOptions\",\"preconditions\":{\"uid\":\"$live_uid\"}}"
+    let resp = Transport.request_json(http.Method.Delete, path, body)?
     check_status(resp, id)?
+}
+
+pub fn restart_workload(id: str) -> ()
+    needs { Transport }
+    fails { Error }
+{
+    restart_workload_with_uid(id, "")?
+}
+
+pub fn resolve_event_scope(id: str, ns: str) -> (Option<str>, str) fails { Error } {
+    if !ns.is_empty() && !validate_dns_label(ns, 63u64) {
+        fail Error.Api { status: 400u16, message: "invalid namespace: '$ns'" }
+    }
+    if id.is_empty() {
+        return (.None, ns.clone())
+    }
+    if id.contains("/") {
+        let (parsed_ns, parsed_name) = parse_pod_ref(id)?
+        if !ns.is_empty() && ns != parsed_ns {
+            fail Error.Api {
+                status: 400u16,
+                message: "conflicting namespace '$ns' for pod '$parsed_ns/$parsed_name'",
+            }
+        }
+        return (.Some("$parsed_ns/$parsed_name"), parsed_ns)
+    }
+    let target_ns = if ns.is_empty() { "default" } else { ns.clone() }
+    let (_, parsed_name) = parse_pod_ref("$target_ns/$id")?
+    (.Some("$target_ns/$parsed_name"), target_ns)
+}
+
+pub fn list_events(ns: str) -> Vec<domain.RuntimeEvent>
+    needs { Transport }
+    fails { Error }
+{
+    let path = if ns.is_empty() {
+        "/api/v1/events"
+    } else {
+        if !validate_dns_label(ns, 63u64) {
+            fail Error.Api { status: 400u16, message: "invalid namespace: '$ns'" }
+        }
+        "/api/v1/namespaces/$ns/events"
+    }
+    let resp = Transport.request(http.Method.Get, path)?
+    check_status(resp, ns)?
+    decode_events(resp.body)?
+}
+
+pub fn list_pod_events_with_uid(id: str, uid: str) -> Vec<domain.RuntimeEvent>
+    needs { Transport }
+    fails { Error }
+{
+    let (ns, name) = parse_pod_ref(id)?
+    let uid_q = if is_valid_uid(uid) {
+        ",involvedObject.uid=$uid"
+    } else {
+        ""
+    }
+    let path = "/api/v1/namespaces/$ns/events?fieldSelector=involvedObject.kind=Pod,involvedObject.name=$name$uid_q"
+    let resp = Transport.request(http.Method.Get, path)?
+    check_status(resp, id)?
+    decode_events(resp.body)?
+}
+
+pub fn list_pod_events(id: str) -> Vec<domain.RuntimeEvent>
+    needs { Transport }
+    fails { Error }
+{
+    list_pod_events_with_uid(id, "")?
 }
 
 pub fn diagnose() -> Vec<domain.HealthIssue>

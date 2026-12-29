@@ -32,7 +32,8 @@ priv fn push_text_lines(mut out: Vec<domain.LogLine>, stream: domain.LogStreamKi
         if i + 1 == total && cleaned.is_empty() {
             continue
         }
-        let (timestamp, msg) = split_timestamp(cleaned)
+        let sanitized = domain.strip_ansi(cleaned)
+        let (timestamp, msg) = split_timestamp(sanitized)
         out.push(domain.LogLine {
             stream,
             timestamp,

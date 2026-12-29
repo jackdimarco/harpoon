@@ -144,6 +144,14 @@ test "sim cluster inspect redacts secrets and decodes pod logs lossily" {
         let lossy = decode_pod_logs([65u8, 66u8, 0xffu8, 10u8, 67u8, 68u8])
         assert lossy.len() == 2
         assert lossy[1].text == "CD"
+
+        let ts_ansi = decode_pod_logs(std.bytes.of_str("2026-12-29T18:00:00\x1b[31mZ\x1b[0m hello\n"))
+        assert ts_ansi.len() == 1u64
+        assert ts_ansi[0].timestamp == .Some("2026-12-29T18:00:00Z")
+        assert ts_ansi[0].text == "hello"
+
+        let api_err = decode_api_error_message(std.bytes.of_str(r#"{"message":"\u001b[31mforbidden\u001b[0m\nforged"}"#))
+        assert api_err == "forbidden forged"
     }
 }
 
@@ -151,5 +159,128 @@ test "sim cluster surfaces NotFound on unknown pod" {
     provide { Transport.Sim } {
         let res = try inspect_workload("production/missing", true)
         assert res is .Err(Error.NotFound { .. })
+    }
+}
+
+@derive(std.Json)
+priv struct TestDeletePreconditions {
+    pub uid: str = "",
+}
+
+@derive(std.Json)
+priv struct TestDeleteOptions {
+    pub kind: str = "",
+    pub preconditions: TestDeletePreconditions = TestDeletePreconditions {},
+}
+
+priv layer AssertingDeleteTransport(expected_path: str, expected_uid: str): Transport {
+    fn request(method: http.Method, path: str) -> RawResponse fails { Error } {
+        if method == http.Method.Delete {
+            fail Error.Api { status: 400u16, message: "unexpected bodyless DELETE to $path" }
+        }
+        provide { Transport.Sim } {
+            Transport.request(method, path)?
+        }
+    }
+
+    fn request_json(method: http.Method, path: str, body_json: str) -> RawResponse fails { Error } {
+        if method == http.Method.Delete {
+            if path != expected_path {
+                fail Error.Api { status: 400u16, message: "unexpected DELETE path: $path" }
+            }
+            let opts = match try std.json.decode<TestDeleteOptions>(body_json) {
+                .Ok(o) => o,
+                .Err(bad) => fail Error.Api { status: 400u16, message: "bad DeleteOptions JSON: ${bad.format()}" },
+            }
+            if opts.kind != "DeleteOptions" || opts.preconditions.uid != expected_uid {
+                fail Error.Api { status: 400u16, message: "bad preconditions.uid in body: $body_json" }
+            }
+            return RawResponse { status: 200u16, body: std.bytes.of_str(r#"{"status":"Success"}"#) }
+        }
+        provide { Transport.Sim } {
+            Transport.request_json(method, path, body_json)?
+        }
+    }
+}
+
+test "restart_workload sends DeleteOptions UID precondition and rejects UID mismatch" {
+    provide {
+        AssertingDeleteTransport(
+            "/api/v1/namespaces/production/pods/checkout-api-7f9b8c-xk2p9",
+            "11111111-1111-4111-8111-111111111111",
+        ),
+    } {
+        restart_workload_with_uid(
+            "production/checkout-api-7f9b8c-xk2p9",
+            "11111111-1111-4111-8111-111111111111",
+        )?
+        let mismatch = try restart_workload_with_uid(
+            "production/checkout-api-7f9b8c-xk2p9",
+            "99999999-9999-4999-8999-999999999999",
+        )
+        assert mismatch is .Err(Error.Api { status: 409u16, .. })
+    }
+}
+
+test "kube events decode nullable timestamps, sanitize all fields, and resolve scope cleanly" {
+    let raw = r#"{
+  "items": [
+    {
+      "type": "Warning",
+      "reason": "\u001b[2JOOMKilling\nforged",
+      "message": "\u001b[31mKilled process 42\u001b[0m\nnext line",
+      "count": null,
+      "lastTimestamp": null,
+      "firstTimestamp": null,
+      "eventTime": "2026-12-29T18:15:00.500000Z",
+      "series": {"count": 3, "lastObservedTime": "2026-12-29T18:15:01.000000Z"},
+      "reportingComponent": "kernel-monitor",
+      "source": {"component": null},
+      "involvedObject": {"kind": "Pod", "namespace": "payments", "name": "billing-worker"}
+    },
+    {
+      "type": "Normal",
+      "reason": "Scheduled",
+      "message": "Assigned pod",
+      "count": 1,
+      "lastTimestamp": "2026-12-29T18:10:00Z",
+      "eventTime": null,
+      "series": null,
+      "source": {"component": "default-scheduler"},
+      "involvedObject": {"kind": "Pod", "namespace": "payments", "name": "billing-worker"}
+    }
+  ]
+}"#
+    let decoded = decode_events(std.bytes.of_str(raw))?
+    assert decoded.len() == 2u64
+    assert decoded[0].severity == domain.EventSeverity.Warning
+    assert decoded[0].reason == "OOMKilling forged"
+    assert decoded[0].count == 3u64
+    assert decoded[0].source == "kernel-monitor"
+    assert decoded[0].message == "Killed process 42 next line"
+    assert decoded[1].reason == "Scheduled"
+
+    let (sc_pod, sc_ns) = resolve_event_scope("api", "dev")?
+    assert sc_pod == .Some("dev/api")
+    assert sc_ns == "dev"
+    assert (try resolve_event_scope("prod/api", "dev")) is .Err(_)
+
+    provide { Transport.Sim } {
+        let pod_evs = list_pod_events_with_uid("payments/fraud-scorer-8b3e1a-p4k8n", "33333333-3333-4333-8333-333333333333")?
+        assert pod_evs.len() == 3u64
+        assert pod_evs[0].severity == domain.EventSeverity.Warning
+        assert pod_evs[0].reason == "BackOff"
+
+        let pay_evs = list_events("payments")?
+        assert pay_evs.len() == 2u64
+        for ev in pay_evs {
+            assert ev.object_ref.starts_with("payments/")
+        }
+
+        let all_evs = list_events("")?
+        assert all_evs.len() == 4u64
+
+        assert (try list_events("prod%2Fsecrets")) is .Err(_)
+        assert (try list_pod_events("prod/bad..name")) is .Err(_)
     }
 }

@@ -68,6 +68,8 @@ pub struct Workload {
     pub restart_count: Option<u64> = .None,
     pub managed_by: Option<str> = .None,
     pub primary_container: str = "",
+    pub uid: str = "",
+    pub containers: Vec<str> = [],
     pub exit_code: Option<i64> = .None,
     pub oom_killed: bool = false,
 }
@@ -194,4 +196,25 @@ pub fn normalize_name(raw: str) -> str {
     } else {
         raw.clone()
     }
+}
+
+pub fn workload_matches_query(w: Workload, query: str) -> bool {
+    let trimmed = query.trim()
+    if trimmed.is_empty() {
+        return true
+    }
+    if contains_ci(w.name, trimmed)
+        || contains_ci(w.image, trimmed)
+        || contains_ci(w.status_text, trimmed)
+        || contains_ci(w.short_id, trimmed)
+    {
+        return true
+    }
+    if w.stack is .Some(st) && contains_ci(st, trimmed) {
+        return true
+    }
+    if w.service_name is .Some(svc) && contains_ci(svc, trimmed) {
+        return true
+    }
+    false
 }

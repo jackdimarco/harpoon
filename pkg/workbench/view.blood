@@ -201,20 +201,34 @@ priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
         }
 
         ui.kit.divider_h(mut v, "div_keys", .Dark)
-        v.col("hints", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+        v.col("hints", ui.Box { h: .Hug, gap: 5.0 }) { mut v =>
             v.row("h1", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
                 ui.kit.kbd(mut v, "jk", "j/k", .Dark)
                 v.text("l1", "Move", text_muted_sm)
                 v.space()
-                ui.kit.kbd(mut v, "e", "e", .Dark)
-                v.text("l2", "Errors", text_muted_sm)
+                ui.kit.kbd(mut v, "slash", "/", .Dark)
+                v.text("l_s", "Search", text_muted_sm)
             }
             v.row("h2", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
                 ui.kit.kbd(mut v, "t", "t", .Dark)
                 v.text("l3", "Map", text_muted_sm)
                 v.space()
-                ui.kit.kbd(mut v, "r", "r", .Dark)
-                v.text("l4", "Refresh", text_muted_sm)
+                ui.kit.kbd(mut v, "p", "p", .Dark)
+                v.text("l_p", "Runtime", text_muted_sm)
+            }
+            v.row("h3", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                ui.kit.kbd(mut v, "e", "e", .Dark)
+                v.text("l2", "Errors", text_muted_sm)
+                v.space()
+                ui.kit.kbd(mut v, "n", "n", .Dark)
+                v.text("l_n", "Order", text_muted_sm)
+            }
+            v.row("h4", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                ui.kit.kbd(mut v, "a", "a", .Dark)
+                v.text("l_a", "Auto", text_muted_sm)
+                v.space()
+                ui.kit.kbd(mut v, "tabs", "1-3", .Dark)
+                v.text("l_tabs", "Tabs", text_muted_sm)
             }
         }
     }
@@ -223,6 +237,7 @@ priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
 @derive(Copy, Eq)
 priv enum BtnKind {
     Danger,
+    Active,
     Secondary,
     Ghost,
 }
@@ -234,10 +249,11 @@ priv fn draw_btn(
     label: str,
     kind: BtnKind,
     disabled: bool,
-    msg: Msg,
+    move msg: Msg,
 ) {
     let (bg, hover, pressed, border, fg) = match kind {
         .Danger => (p.crimson, p.crimson_hover, p.crimson_pressed, p.crimson_hover, p.text),
+        .Active => (p.surface_selected, p.surface_hover, p.sidebar, p.selection_border, p.text),
         .Secondary => (p.surface, p.surface_hover, p.sidebar, p.border_strong, p.text_secondary),
         .Ghost => (p.bg.with_alpha(0.0), p.surface_hover, p.surface, p.bg.with_alpha(0.0), p.text_secondary),
     }
@@ -257,7 +273,7 @@ priv fn draw_btn(
     })
     v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: st }) { mut v =>
         if !disabled {
-            v.on_click(msg)
+            v.on_click(move msg)
         }
         v.text("lbl", label, txt_st)
     }
@@ -269,7 +285,7 @@ priv fn draw_seg_item(
     key: str,
     label: str,
     active: bool,
-    msg: Msg,
+    move msg: Msg,
 ) {
     let st = v.style(ui.Style {
         bg: .Some(if active { p.surface_selected } else { p.sidebar }),
@@ -284,7 +300,7 @@ priv fn draw_seg_item(
         color: .Some(if active { p.text } else { p.text_muted }),
     })
     v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: st }) { mut v =>
-        v.on_click(msg)
+        v.on_click(move msg)
         v.text("lbl", label, txt_st)
     }
 }
@@ -295,7 +311,7 @@ priv fn draw_topbar(s: State, p: Palette, visible_count: u64, mut v: ui.View<Msg
         bg: .Some(p.bg),
         border: .Some(p.border),
         border_w: 1.0,
-        pad: ui.Insets.xy(18.0, 10.0),
+        pad: ui.Insets.xy(14.0, 10.0),
     })
     let seg_st = v.style(ui.Style {
         bg: .Some(p.sidebar),
@@ -338,7 +354,23 @@ priv fn draw_topbar(s: State, p: Palette, visible_count: u64, mut v: ui.View<Msg
         .None => false,
     }
 
-    v.row("topbar", ui.Box { h: .Hug, align: .Center, gap: 8.0, style: bar_st }) { mut v =>
+    let search_st = v.style(ui.Style {
+        bg: .Some(p.sidebar),
+        border: .Some(if !s.search_query.is_empty() { p.selection_border } else { p.border_strong }),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets.xy(8.0, 4.0),
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+        color: .Some(p.text),
+        focus_for: search_field_id(),
+    })
+    let search_spec = ui.FieldSpec {
+        w: ui.Sizing.Fixed { pt: 136.0 },
+        h: ui.Sizing.Fixed { pt: 28.0 },
+        style: search_st,
+    }
+
+    v.row("topbar", ui.Box { h: .Hug, align: .Center, gap: 6.0, style: bar_st }) { mut v =>
         v.col("head", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
             v.row("line", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 v.text("title", heading, title_st)
@@ -348,6 +380,11 @@ priv fn draw_topbar(s: State, p: Palette, visible_count: u64, mut v: ui.View<Msg
         }
 
         v.space()
+
+        v.field("search_input", "Filter... (/)", s.search_query, search_spec, { move next => .SetSearch(move next) })
+        if !s.search_query.is_empty() {
+            draw_btn(p, mut v, "btn_clear_search", "Clear", .Ghost, false, .ClearSearch)
+        }
 
         v.row("seg_view", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: seg_st }) { mut v =>
             draw_seg_item(p, mut v, "view_list", "List", s.main_view == MainView.List, .SetMainView(.List))
@@ -370,6 +407,7 @@ priv fn draw_topbar(s: State, p: Palette, visible_count: u64, mut v: ui.View<Msg
             draw_btn(p, mut v, "btn_stop", "Stop", .Secondary, !has_sel || !is_running, .StopSelected)
             draw_btn(p, mut v, "btn_restart", "Restart", .Secondary, !has_sel, .RestartSelected)
         }
+        draw_btn(p, mut v, "btn_auto", if s.auto_refresh { "Auto 5s" } else { "Auto" }, if s.auto_refresh { BtnKind.Active } else { BtnKind.Secondary }, false, .ToggleAutoRefresh)
         draw_btn(p, mut v, "btn_refresh", if s.connected { "Refresh" } else { "Retry" }, .Secondary, false, .Refresh)
     }
 }
@@ -533,23 +571,65 @@ priv fn draw_bottom_pane(s: State, p: Palette, mut v: ui.View<Msg>) {
         pad: ui.Insets.all(2.0),
     })
     let shown_logs = filtered_logs(s)
+    let warn_events = domain.count_warning_events(s.events)
+    let events_lbl = if warn_events > 0u64 {
+        "Events (${warn_events} warn)"
+    } else if !s.events.is_empty() {
+        "Events (${s.events.len()})"
+    } else {
+        "Events"
+    }
 
     v.col("bottom", ui.Box { h: .Fixed { pt: 300.0 }, style: pane_st }) { mut v =>
         v.row("tabbar", ui.Box { h: .Hug, gap: 8.0, align: .Center, style: tabbar_st }) { mut v =>
             v.row("seg_tabs", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: seg_st }) { mut v =>
                 draw_seg_item(p, mut v, "tab_logs", "Logs (${shown_logs.len()})", s.bottom_tab == BottomTab.Logs, .SetBottomTab(.Logs))
                 draw_seg_item(p, mut v, "tab_inspect", "Inspect", s.bottom_tab == BottomTab.Inspect, .SetBottomTab(.Inspect))
+                if s.provider == ProviderKind.Kubernetes {
+                    draw_seg_item(p, mut v, "tab_events", events_lbl, s.bottom_tab == BottomTab.Events, .SetBottomTab(.Events))
+                }
             }
 
             if s.bottom_tab == BottomTab.Logs {
                 let err_btn_kind = if s.errors_only { BtnKind.Danger } else { BtnKind.Secondary }
                 draw_btn(p, mut v, "btn_err_only", if s.errors_only { "Errors only: ON" } else { "Errors only" }, err_btn_kind, false, .ToggleErrorsOnly)
+                draw_btn(p, mut v, "btn_order", if s.logs_newest_first { "Newest first" } else { "Oldest first" }, .Secondary, false, .ToggleLogOrder)
+            }
+
+            if s.provider == ProviderKind.Kubernetes && s.bottom_tab == BottomTab.Logs {
+                if selected_workload(s) is .Some(w) && w.containers.len() > 1u64 {
+                    let max_pills = if w.containers.len() > 3u64 { 3u64 } else { w.containers.len() }
+                    let active_ix: u64 = 0u64
+                    for ci in 0..w.containers.len() {
+                        if w.containers[ci] == s.selected_container {
+                            active_ix = ci
+                            break
+                        }
+                    }
+                    let next_ix = (active_ix + 1u64) % w.containers.len()
+                    v.row("seg_containers", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: seg_st }) { mut v =>
+                        for ci in 0..max_pills {
+                            let cname = w.containers[ci]
+                            let active = cname == s.selected_container
+                            draw_seg_item(p, mut v, "ctr_$ci", cname, active, .SelectContainer(ci))
+                        }
+                        if w.containers.len() > max_pills {
+                            let more_n = w.containers.len() - max_pills
+                            draw_seg_item(p, mut v, "ctr_next", "+$more_n", active_ix >= max_pills, .SelectContainer(next_ix))
+                        }
+                    }
+                }
             }
 
             v.space()
             if selected_workload(s) is .Some(w) {
+                let active_c = if !s.selected_container.is_empty() { s.selected_container.clone() } else { w.primary_container.clone() }
                 let tag = if s.provider == ProviderKind.Kubernetes {
-                    if !w.primary_container.is_empty() { "${w.id} [${w.primary_container}]" } else { w.id.clone() }
+                    if s.bottom_tab == BottomTab.Logs && !active_c.is_empty() {
+                        "${w.id} [$active_c]"
+                    } else {
+                        w.id.clone()
+                    }
                 } else {
                     "${w.name} (${w.short_id})"
                 }
@@ -560,6 +640,7 @@ priv fn draw_bottom_pane(s: State, p: Palette, mut v: ui.View<Msg>) {
         match s.bottom_tab {
             .Logs => draw_logs_view(s, p, shown_logs, mut v),
             .Inspect => draw_inspect_view(s, p, mut v),
+            .Events => draw_events_view(s, p, mut v),
         }
     }
 }
@@ -717,6 +798,80 @@ priv fn draw_inspect_view(s: State, p: Palette, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn draw_events_view(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let ts_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO),
+        color: .Some(p.text_muted),
+    })
+    let reason_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+        color: .Some(p.text),
+    })
+    let msg_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_MONO),
+        color: .Some(p.text_secondary),
+    })
+    let err_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MONO),
+        color: .Some(p.crimson_text),
+    })
+    let warn_row_st = v.style(ui.Style {
+        bg: .Some(p.danger_soft),
+        border: .Some(p.crimson.with_alpha(0.4)),
+        border_w: 1.0,
+        radius: 5.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+    let norm_row_st = v.style(ui.Style {
+        bg: .Some(p.surface),
+        border: .Some(p.border),
+        border_w: 1.0,
+        radius: 5.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+
+    if s.provider == ProviderKind.Docker {
+        v.col("docker_ev_empty", ui.Box { h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
+            v.text("msg", "Kubernetes pod events appear in Kubernetes mode. Use Inspect [2] for Docker exit codes and health checks.", ts_st)
+        }
+        return
+    }
+
+    if !s.events_error.is_empty() {
+        v.col("ev_err", ui.Box { h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
+            v.text("msg", s.events_error, err_st)
+        }
+        return
+    }
+
+    if s.events.is_empty() {
+        v.col("ev_empty", ui.Box { h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
+            v.text("msg", "No Kubernetes events recorded for this pod.", ts_st)
+        }
+        return
+    }
+
+    v.scroll("events_scroll", ui.Box { h: .Fill, pad: ui.Insets.xy(12.0, 8.0), gap: 6.0 }) { mut v =>
+        for i in 0..s.events.len() {
+            let ev = s.events[i]
+            let is_warn = ev.severity == domain.EventSeverity.Warning
+            let (sev_lbl, sev_tone) = if is_warn { ("WARN", ui.kit.BadgeTone.Danger) } else { ("INFO", ui.kit.BadgeTone.Neutral) }
+            v.row_at("ev", i, ui.Box { h: .Hug, gap: 10.0, align: .Start, style: if is_warn { warn_row_st } else { norm_row_st } }) { mut v =>
+                v.row("ev_sev", ui.Box { w: .Fixed { pt: 54.0 }, h: .Hug }) { mut v =>
+                    draw_status_badge(p, mut v, "sev", sev_lbl, sev_tone)
+                }
+                v.row("ev_rsn", ui.Box { w: .Fixed { pt: 146.0 }, h: .Hug }) { mut v =>
+                    v.text("reason", "${ev.reason} (x${ev.count})", reason_st)
+                }
+                v.row("ev_ts", ui.Box { w: .Fixed { pt: 168.0 }, h: .Hug }) { mut v =>
+                    v.text("ts", if ev.last_seen.is_empty() { "-" } else { ev.last_seen }, ts_st)
+                }
+                v.text("msg", ev.message, msg_st)
+            }
+        }
+    }
+}
+
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let p = Palette.obsidian()
     let root_st = v.style(ui.Style { bg: .Some(p.bg) })
@@ -734,6 +889,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
 
     v.row("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
         v.key(ui.KeyIn.Escape, ui.Mods {}, .CancelConfirm)
+        v.key(ui.KeyIn.Char { ch: '/' }, ui.Mods {}, .FocusSearch)
         v.key(ui.KeyIn.Char { ch: 'p' }, ui.Mods {}, .ToggleProvider)
         v.key(ui.KeyIn.Char { ch: 't' }, ui.Mods {}, .ToggleMainView)
         v.key(ui.KeyIn.Char { ch: 'j' }, ui.Mods {}, .NextWorkload)
@@ -741,8 +897,11 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Down, ui.Mods {}, .NextWorkload)
         v.key(ui.KeyIn.Up, ui.Mods {}, .PrevWorkload)
         v.key(ui.KeyIn.Char { ch: 'e' }, ui.Mods {}, .ToggleErrorsOnly)
+        v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods {}, .ToggleLogOrder)
+        v.key(ui.KeyIn.Char { ch: 'a' }, ui.Mods {}, .ToggleAutoRefresh)
         v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods {}, .SetBottomTab(.Logs))
         v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods {}, .SetBottomTab(.Inspect))
+        v.key(ui.KeyIn.Char { ch: '3' }, ui.Mods {}, .SetBottomTab(.Events))
         v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods {}, .Refresh)
         v.key(ui.KeyIn.Char { ch: 'q' }, ui.Mods {}, .Quit)
 
@@ -768,11 +927,17 @@ pub fn launch(
     demo: bool,
     provider: ProviderKind,
     main_view: MainView,
+    initial_tab: BottomTab,
     socket_path: str,
     kube_url: str,
 ) -> u8
     needs { docker.Transport, kube.Transport, ui.WindowHost }
 {
     let initial = State.load(demo, provider, main_view, socket_path, kube_url)
+    if provider == ProviderKind.Kubernetes {
+        initial.bottom_tab = initial_tab
+    } else if initial_tab != BottomTab.Events {
+        initial.bottom_tab = initial_tab
+    }
     ui.run("Harpoon", 1280.0, 820.0, move initial, draw, update)
 }

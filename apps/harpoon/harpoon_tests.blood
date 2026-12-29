@@ -111,5 +111,43 @@ test "formatters render stacks, topology, and issues cleanly for Docker and Kube
         let kdiag = format_issues(kissues)
         assert kdiag.contains("billing-worker-5d2a1b-9v7lp")
         assert kdiag.contains("fraud-scorer-8b3e1a-p4k8n")
+
+        let kevs = kube.list_pod_events("payments/fraud-scorer-8b3e1a-p4k8n")?
+        let ev_out = format_events(kevs)
+        assert ev_out.contains("[WARN]")
+        assert ev_out.contains("BackOff")
+    }
+}
+
+test "mcp list_events enforces provider binding, strict args, limit truncation, and injection checks" {
+    provide { docker.Transport.Sim, kube.Transport.Sim } {
+        let (k_err, k_body) = dispatch_mcp_tool_text("list_events", r#"{"id":"payments/fraud-scorer-8b3e1a-p4k8n","only_warnings":true}"#, "kubernetes", false)
+        assert !k_err
+        assert k_body.contains("BackOff")
+        assert !k_body.contains("Scheduled")
+        assert k_body.contains(r#""truncated":false"#)
+
+        let (lim_err, lim_body) = dispatch_mcp_tool_text("list_events", r#"{"limit":1}"#, "kubernetes", false)
+        assert !lim_err
+        assert lim_body.contains(r#""truncated":true"#)
+        assert lim_body.contains(r#""total_matched":4"#)
+
+        let (typo_err, _) = dispatch_mcp_tool_text("list_events", r#"{"namesapce":"payments"}"#, "kubernetes", false)
+        assert typo_err
+
+        let (empty_ns_err, _) = dispatch_mcp_tool_text("list_events", r#"{"namespace":""}"#, "kubernetes", false)
+        assert empty_ns_err
+
+        let (empty_id_err, _) = dispatch_mcp_tool_text("list_events", r#"{"id":""}"#, "kubernetes", false)
+        assert empty_id_err
+
+        let (conflict_err, _) = dispatch_mcp_tool_text("list_events", r#"{"id":"payments/fraud-scorer-8b3e1a-p4k8n","namespace":"production"}"#, "kubernetes", false)
+        assert conflict_err
+
+        let (d_err, _) = dispatch_mcp_tool_text("list_events", "{}", "docker", false)
+        assert d_err
+
+        let (inj_err, _) = dispatch_mcp_tool_text("list_events", r#"{"namespace":"prod%2Fsecrets"}"#, "kubernetes", false)
+        assert inj_err
     }
 }

@@ -37,4 +37,5 @@ echo "==> smoke run (demo Kubernetes mode)"
 /tmp/harpoon-build/harpoon --demo --k8s ps
 /tmp/harpoon-build/harpoon --demo --k8s diagnose
 /tmp/harpoon-build/harpoon --demo --k8s topology
+/tmp/harpoon-build/harpoon --demo --k8s events payments/fraud-scorer-8b3e1a-p4k8n
 /tmp/harpoon-build/harpoon --demo --k8s logs production/checkout-api-7f9b8c-xk2p9 --errors

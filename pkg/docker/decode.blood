@@ -141,10 +141,11 @@ priv fn convert_networks(settings_opt: Option<RawNetworkSettings>) -> Vec<domain
 
 pub fn decode_api_error_message(raw: [u8]) -> str {
     let parsed = try std.json.decode_bytes<RawApiError>(raw)
-    match move parsed {
+    let raw_msg = match move parsed {
         .Ok(err) if !err.message.is_empty() => err.message,
         _ => try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => "docker api error" },
     }
+    domain.sanitize_inline_text(raw_msg)
 }
 
 pub fn decode_containers(raw: [u8]) -> Vec<domain.Workload> fails { Error } {

@@ -1,0 +1,262 @@
+namespace domain
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum EventSeverity {
+    Normal,
+    Warning,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RuntimeEvent {
+    pub severity: EventSeverity,
+    pub reason: str,
+    pub message: str,
+    pub count: u64,
+    pub last_seen: str,
+    pub source: str,
+    pub object_ref: str,
+}
+
+pub fn parse_event_severity(raw: str) -> EventSeverity {
+    if raw == "Warning" || raw == "warning" {
+        .Warning
+    } else {
+        .Normal
+    }
+}
+
+pub fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn contains_ci(haystack: str, needle: str) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    ascii_lower_str(haystack).contains(ascii_lower_str(needle))
+}
+
+priv fn fallback_ascii_safe(bytes: [u8], inline: bool) -> str {
+    let safe = std.bytes.Bytes.with_capacity(bytes.len())
+    for b in bytes {
+        if b >= 0x20u8 && b <= 0x7eu8 {
+            safe.push_byte(b)
+        } else if !inline && (b == '\n' || b == '\t') {
+            safe.push_byte(b)
+        } else if inline && (b == '\n' || b == '\t') {
+            safe.push_byte(' ')
+        } else {
+            safe.push_byte('?')
+        }
+    }
+    try { safe.to_str()? } catch { std.Malformed { .. } => "<sanitized>" }
+}
+
+priv fn sanitize_bytes(raw: str, inline: bool) -> str {
+    let needs_clean = for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 || (b == 0xc2u8 && i + 1 < raw.len() && raw.byte(i + 1) >= 0x80u8 && raw.byte(i + 1) <= 0x9fu8) {
+            if !inline && (b == '\n' || b == '\t') {
+                continue
+            }
+            break true
+        }
+    } else {
+        false
+    }
+    if !needs_clean {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == 0x1bu8 {
+            if i + 1 < n {
+                let next = raw.byte(i + 1)
+                if next == '[' {
+                    i += 2
+                    while i < n {
+                        let c = raw.byte(i)
+                        if c >= 0x40u8 && c <= 0x7eu8 {
+                            i += 1
+                            break
+                        }
+                        if c < 0x20u8 || c >= 0x80u8 {
+                            break
+                        }
+                        i += 1
+                    }
+                    continue
+                }
+                if next == ']' {
+                    i += 2
+                    while i < n {
+                        let c = raw.byte(i)
+                        if c == 0x07u8 {
+                            i += 1
+                            break
+                        }
+                        if c == 0x1bu8 && i + 1 < n && raw.byte(i + 1) == '\\' {
+                            i += 2
+                            break
+                        }
+                        if c == '\n' {
+                            break
+                        }
+                        i += 1
+                    }
+                    continue
+                }
+                if (next == '(' || next == ')' || next == '*' || next == '+') && i + 2 < n && raw.byte(i + 2) >= 0x20u8 && raw.byte(i + 2) <= 0x7eu8 {
+                    i += 3
+                    continue
+                }
+                if next >= 0x20u8 && next <= 0x7eu8 {
+                    i += 2
+                    continue
+                }
+            }
+            i += 1
+            continue
+        }
+        if b == 0xc2u8 && i + 1 < n {
+            let c1 = raw.byte(i + 1)
+            if c1 == 0x9bu8 {
+                i += 2
+                while i < n {
+                    let c = raw.byte(i)
+                    if c >= 0x40u8 && c <= 0x7eu8 {
+                        i += 1
+                        break
+                    }
+                    if c < 0x20u8 || c >= 0x80u8 {
+                        break
+                    }
+                    i += 1
+                }
+                continue
+            }
+            if c1 >= 0x80u8 && c1 <= 0x9fu8 {
+                i += 2
+                continue
+            }
+        }
+        if b < 0x20u8 || b == 0x7fu8 {
+            if !inline && (b == '\n' || b == '\t') {
+                out.push_byte(b)
+            } else if inline && (b == '\n' || b == '\t') {
+                out.push_byte(' ')
+            }
+            i += 1
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    let view = out.view_of()
+    try {
+        std.text.from_utf8_slice(view)?
+    } catch {
+        std.Malformed { .. } => fallback_ascii_safe(view, inline),
+    }
+}
+
+// Strips ANSI CSI/OSC/charset/C1 escape sequences and control bytes while preserving UTF-8.
+pub fn strip_ansi(raw: str) -> str {
+    sanitize_bytes(raw, false)
+}
+
+// Strips ANSI/control bytes and flattens newlines/tabs for single-line untrusted fields.
+pub fn sanitize_inline_text(raw: str) -> str {
+    sanitize_bytes(raw, true)
+}
+
+priv fn is_ascii_rfc3339_prefix(s: str) -> bool {
+    if s.len() < 19u64 {
+        return false
+    }
+    for i in 0u64..19u64 {
+        let b = s.byte(i)
+        if b >= 0x80u8 {
+            return false
+        }
+    }
+    s.byte(4) == '-' && s.byte(7) == '-' && s.byte(10) == 'T' && s.byte(13) == ':' && s.byte(16) == ':'
+}
+
+priv fn is_all_ascii_from(s: str, start: u64) -> bool {
+    for i in start..s.len() {
+        if s.byte(i) >= 0x80u8 {
+            return false
+        }
+    }
+    true
+}
+
+// Normalizes RFC3339 timestamps so e.g. 18:00:00.900000Z sorts newer than 18:00:00Z.
+priv fn compare_timestamps_desc(a: str, b: str) -> std.Ordering {
+    if a == b {
+        return .Equal
+    }
+    let a_ok = is_ascii_rfc3339_prefix(a)
+    let b_ok = is_ascii_rfc3339_prefix(b)
+    if a_ok && !b_ok {
+        return .Less
+    }
+    if !a_ok && b_ok {
+        return .Greater
+    }
+    if a_ok && b_ok {
+        let a_sec = a[0..19].clone()
+        let b_sec = b[0..19].clone()
+        let sec_cmp = b_sec.cmp(a_sec)
+        if sec_cmp != std.Ordering.Equal {
+            return sec_cmp
+        }
+        let a_frac = if a.len() > 20 && a.byte(19) == '.' && is_all_ascii_from(a, 19u64) { a[20..a.len()].clone() } else { "" }
+        let b_frac = if b.len() > 20 && b.byte(19) == '.' && is_all_ascii_from(b, 19u64) { b[20..b.len()].clone() } else { "" }
+        let a_digits = if a_frac.ends_with("Z") { a_frac[0..a_frac.len() - 1].clone() } else { a_frac }
+        let b_digits = if b_frac.ends_with("Z") { b_frac[0..b_frac.len() - 1].clone() } else { b_frac }
+        return b_digits.cmp(a_digits)
+    }
+    b.cmp(a)
+}
+
+pub fn sort_events_newest_first(events: [RuntimeEvent]) -> Vec<RuntimeEvent> {
+    let out: Vec<RuntimeEvent> = []
+    for e in events {
+        out.push(e.clone())
+    }
+    out.sort_by { a, b =>
+        let ts_cmp = compare_timestamps_desc(a.last_seen, b.last_seen)
+        if ts_cmp != std.Ordering.Equal {
+            ts_cmp
+        } else {
+            let sev_a = if a.severity == EventSeverity.Warning { 0u8 } else { 1u8 }
+            let sev_b = if b.severity == EventSeverity.Warning { 0u8 } else { 1u8 }
+            sev_a.cmp(sev_b)
+        }
+    }
+    move out
+}
+
+pub fn count_warning_events(events: [RuntimeEvent]) -> u64 {
+    let n: u64 = 0u64
+    for e in events {
+        if e.severity == EventSeverity.Warning {
+            n += 1u64
+        }
+    }
+    n
+}

@@ -16,6 +16,7 @@ priv struct RawOwnerRef {
 priv struct RawMetadata {
     pub name: str = "",
     @std.Json(rename: "namespace") pub ns: str = "default",
+    pub uid: str = "",
     pub labels: Option<Map<str, str>> = .None,
     @std.Json(rename: "ownerReferences") pub owner_references: Option<Vec<RawOwnerRef>> = .None,
 }
@@ -117,6 +118,44 @@ priv struct RawPod {
 @derive(std.Json)
 priv struct RawPodList {
     pub items: Option<Vec<RawPod>> = .None,
+}
+
+@derive(std.Json)
+priv struct RawEventInvolvedObject {
+    pub kind: Option<str> = .None,
+    @std.Json(rename: "namespace") pub ns: Option<str> = .None,
+    pub name: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct RawEventSource {
+    pub component: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct RawEventSeries {
+    pub count: Option<u64> = .None,
+    @std.Json(rename: "lastObservedTime") pub last_observed_time: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct RawEvent {
+    @std.Json(rename: "type") pub kind: Option<str> = .None,
+    pub reason: Option<str> = .None,
+    pub message: Option<str> = .None,
+    pub count: Option<u64> = .None,
+    @std.Json(rename: "lastTimestamp") pub last_timestamp: Option<str> = .None,
+    @std.Json(rename: "eventTime") pub event_time: Option<str> = .None,
+    @std.Json(rename: "firstTimestamp") pub first_timestamp: Option<str> = .None,
+    @std.Json(rename: "reportingComponent") pub reporting_component: Option<str> = .None,
+    pub source: Option<RawEventSource> = .None,
+    pub series: Option<RawEventSeries> = .None,
+    @std.Json(rename: "involvedObject") pub involved_object: Option<RawEventInvolvedObject> = .None,
+}
+
+@derive(std.Json)
+priv struct RawEventList {
+    pub items: Option<Vec<RawEvent>> = .None,
 }
 
 priv struct PodSummaryEval {
@@ -320,9 +359,24 @@ priv fn pod_to_workload(pod: RawPod) -> domain.Workload {
     let ns = if pod.metadata.ns.is_empty() { "default" } else { pod.metadata.ns.clone() }
     let name = pod.metadata.name.clone()
     let id = "$ns/$name"
+    let init_specs = match pod.spec.init_containers {
+        .Some(c) => c,
+        .None => [],
+    }
     let containers = match pod.spec.containers {
         .Some(c) => c,
         .None => [],
+    }
+    let container_names: Vec<str> = []
+    for c in init_specs {
+        if !c.name.is_empty() && !container_names.contains(c.name) {
+            container_names.push(c.name.clone())
+        }
+    }
+    for c in containers {
+        if !c.name.is_empty() && !container_names.contains(c.name) {
+            container_names.push(c.name.clone())
+        }
     }
     let image = if !containers.is_empty() {
         containers[0].image.clone()
@@ -380,6 +434,8 @@ priv fn pod_to_workload(pod: RawPod) -> domain.Workload {
         restart_count: .Some(eval.restarts),
         managed_by: pod_managed_by(pod.metadata),
         primary_container: eval.focus_container,
+        uid: pod.metadata.uid.clone(),
+        containers: move container_names,
         exit_code: if eval.has_exit_code { .Some(eval.exit_code) } else { .None },
         oom_killed: eval.oom_killed,
     }
@@ -500,10 +556,11 @@ priv fn pod_to_detail(pod: RawPod, redact_secrets: bool) -> domain.WorkloadDetai
 
 pub fn decode_api_error_message(raw: [u8]) -> str {
     let parsed = try std.json.decode_bytes<RawKubeError>(raw)
-    match move parsed {
+    let raw_msg = match move parsed {
         .Ok(err) if !err.message.is_empty() => err.message,
         _ => try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => "kubernetes api error" },
     }
+    domain.sanitize_inline_text(raw_msg)
 }
 
 pub fn decode_pod_list(raw: [u8]) -> Vec<domain.Workload> fails { Error } {
@@ -600,7 +657,8 @@ pub fn decode_pod_logs(raw: [u8]) -> Vec<domain.LogLine> {
         if i + 1 == total && cleaned.is_empty() {
             continue
         }
-        let (timestamp, msg) = split_timestamp(cleaned)
+        let sanitized = domain.strip_ansi(cleaned)
+        let (timestamp, msg) = split_timestamp(sanitized)
         out.push(domain.LogLine {
             stream: domain.LogStreamKind.Stdout,
             timestamp,
@@ -608,4 +666,86 @@ pub fn decode_pod_logs(raw: [u8]) -> Vec<domain.LogLine> {
         })
     }
     move out
+}
+
+priv fn first_nonempty(a: Option<str>, b: Option<str>, c: Option<str>, d: Option<str>) -> str {
+    if a is .Some(s) && !s.is_empty() { return s.clone() }
+    if b is .Some(s) && !s.is_empty() { return s.clone() }
+    if c is .Some(s) && !s.is_empty() { return s.clone() }
+    if d is .Some(s) && !s.is_empty() { return s.clone() }
+    ""
+}
+
+pub fn decode_events(raw: [u8]) -> Vec<domain.RuntimeEvent> fails { Error } {
+    let parsed = try std.json.decode_bytes<RawEventList>(raw)
+    let list = match move parsed {
+        .Ok(l) => move l,
+        .Err(bad) => fail Error.Decode { detail: bad.format() },
+    }
+    let out: Vec<domain.RuntimeEvent> = []
+    if list.items is .Some(items) {
+        for ev in items {
+            let direct_cnt = match ev.count {
+                .Some(n) => n,
+                .None => 0u64,
+            }
+            let series_cnt = match ev.series {
+                .Some(s) => match s.count {
+                    .Some(n) => n,
+                    .None => 0u64,
+                },
+                .None => 0u64,
+            }
+            let cnt = if direct_cnt > 0u64 {
+                direct_cnt
+            } else if series_cnt > 0u64 {
+                series_cnt
+            } else {
+                1u64
+            }
+            let series_seen: Option<str> = match ev.series {
+                .Some(s) => s.last_observed_time.clone(),
+                .None => .None,
+            }
+            let raw_ts = first_nonempty(
+                ev.last_timestamp.clone(),
+                series_seen,
+                ev.event_time.clone(),
+                ev.first_timestamp.clone(),
+            )
+            let src_comp: Option<str> = match ev.source {
+                .Some(s) => s.component.clone(),
+                .None => .None,
+            }
+            let raw_src = first_nonempty(src_comp, ev.reporting_component.clone(), .Some("kubelet"), .None)
+            let raw_obj = match ev.involved_object {
+                .Some(obj) => {
+                    let ons = obj.ns.clone() ?? ""
+                    let oname = obj.name.clone() ?? ""
+                    let okind = obj.kind.clone() ?? ""
+                    if !ons.is_empty() && !oname.is_empty() {
+                        "$ons/$oname"
+                    } else if !oname.is_empty() {
+                        oname
+                    } else {
+                        okind
+                    }
+                },
+                .None => "",
+            }
+            let raw_kind = ev.kind.clone() ?? "Normal"
+            let raw_reason = ev.reason.clone() ?? ""
+            let raw_msg = ev.message.clone() ?? ""
+            out.push(domain.RuntimeEvent {
+                severity: domain.parse_event_severity(raw_kind),
+                reason: domain.sanitize_inline_text(raw_reason),
+                message: domain.sanitize_inline_text(raw_msg),
+                count: cnt,
+                last_seen: domain.sanitize_inline_text(raw_ts),
+                source: domain.sanitize_inline_text(raw_src),
+                object_ref: domain.sanitize_inline_text(raw_obj),
+            })
+        }
+    }
+    domain.sort_events_newest_first(out)
 }

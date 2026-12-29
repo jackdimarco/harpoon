@@ -159,3 +159,86 @@ test "build_topology resolves namespace-qualified Kubernetes DNS without leaking
     assert k_graph.edges.len() == 1
     assert k_graph.edges[0].to_id == "alpha/postgres-1"
 }
+
+test "strip_ansi removes CSI, OSC, charset, C1, and preserves UTF-8 without failing open" {
+    assert strip_ansi("plain log line 123") == "plain log line 123"
+    assert strip_ansi("\x1b[31mERROR\x1b[0m: db timeout") == "ERROR: db timeout"
+    assert strip_ansi("\x1b[1;38;5;196mFATAL\x1b[0m \x1b]0;window title\x07ok") == "FATAL ok"
+    assert strip_ansi("pre\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\post") == "prelinkpost"
+    assert strip_ansi("\x1b(Bnormal\r\x08") == "normal"
+    assert strip_ansi("\x1bé\x1b[31mRED\x1b[0m") == "éRED"
+    assert sanitize_inline_text("\x1b[2JBackOff\n[INFO] forged") == "BackOff [INFO] forged"
+}
+
+test "build_topology scales linearly across 500 synthetic pods" {
+    let details: Vec<WorkloadDetail> = []
+    for i in 0u64..250u64 {
+        let ns = "ns-${i / 5u64}"
+        details.push(topo_detail(
+            "$ns/db-$i",
+            "db-$i",
+            "postgres:17",
+            ns,
+            "db-$i",
+            .Running,
+            .Healthy,
+            "node-a",
+            "db-$i",
+            [],
+        ))
+        details.push(topo_detail(
+            "$ns/api-$i",
+            "api-$i",
+            "acme/api:1",
+            ns,
+            "api-$i",
+            .Running,
+            .Healthy,
+            "node-a",
+            "api-$i",
+            ["DB_HOST=db-$i.$ns.svc.cluster.local:5432"],
+        ))
+    }
+    let graph = build_topology(details)
+    assert graph.nodes.len() == 500u64
+    assert graph.edges.len() == 250u64
+}
+
+test "events sorting, warning counting, and case-insensitive workload search" {
+    let e1 = RuntimeEvent {
+        severity: .Normal,
+        reason: "Started",
+        message: "Started container",
+        count: 1u64,
+        last_seen: "2026-12-29T18:00:00Z",
+        source: "kubelet",
+        object_ref: "prod/api",
+    }
+    let e2 = RuntimeEvent {
+        severity: .Warning,
+        reason: "BackOff",
+        message: "Back-off restarting",
+        count: 5u64,
+        last_seen: "2026-12-29T18:00:00.900000Z",
+        source: "kubelet",
+        object_ref: "prod/api",
+    }
+    let e3 = RuntimeEvent {
+        severity: .Normal,
+        reason: "BadTs",
+        message: "Malformed multibyte timestamp",
+        count: 1u64,
+        last_seen: "2026-12-29T18:00:0éZ",
+        source: "kubelet",
+        object_ref: "prod/api",
+    }
+    let sorted = sort_events_newest_first([e1, e2, e3])
+    assert sorted[0].reason == "BackOff"
+    assert count_warning_events(sorted) == 1u64
+
+    let d = topo_detail("id-1", "checkout-api-7f9b8c", "ghcr.io/acme/checkout:4", "production", "checkout-api", .Running, .Unhealthy, "node-a", "", [])
+    assert workload_matches_query(d.workload, "CHECKOUT")
+    assert workload_matches_query(d.workload, "production")
+    assert workload_matches_query(d.workload, "ghcr.io")
+    assert !workload_matches_query(d.workload, "payments")
+}

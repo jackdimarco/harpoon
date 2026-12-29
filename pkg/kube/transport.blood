@@ -1,0 +1,431 @@
+namespace kube
+
+pub const DEFAULT_PROXY_URL: str = "http://127.0.0.1:8001"
+
+@derive(Eq, Show)
+pub enum Error {
+    Transport { detail: str },
+    Api { status: u16, message: str },
+    Decode { detail: str },
+    NotFound { id: str },
+}
+
+@derive(Eq)
+pub struct RawResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+pub service Transport {
+    fn request(method: http.Method, path: str) -> RawResponse fails { Error };
+}
+
+priv fn trim_trailing_slash(url: str) -> str {
+    if url.ends_with("/") && url.len() > 1 {
+        url[0..url.len() - 1].clone()
+    } else {
+        url.clone()
+    }
+}
+
+pub layer Transport.Http(base_url: str): Transport
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    fn request(method: http.Method, path: str) -> RawResponse fails { Error } {
+        let base = trim_trailing_slash(base_url)
+        let req = http.ClientRequest {
+            method,
+            url: "$base$path",
+        }
+        let cfg = http.StreamConfig {
+            allow_http: true,
+            allow_private_ips: true,
+            max_body_bytes: .Some(16_777_216u64),
+        }
+        provide { http.TlsNone, http.DnsLookup } {
+            let opened = try http.HttpStream.open(req, cfg)
+            let stream = match move opened {
+                .Ok(s) => move s,
+                .Err(err) => fail Error.Transport { detail: err.describe() },
+            }
+            let status = stream.status()
+            let read_res = try stream.read_all_bytes()
+            http.HttpStream.close(move stream)
+            match move read_res {
+                .Ok(body) => RawResponse { status, body: move body },
+                .Err(err) => fail Error.Transport { detail: err.describe() },
+            }
+        }
+    }
+}
+
+priv fn sim_pods_json() -> str {
+    r#"{
+  "apiVersion": "v1",
+  "kind": "PodList",
+  "items": [
+    {
+      "metadata": {
+        "name": "checkout-api-7f9b8c-xk2p9",
+        "namespace": "production",
+        "labels": {"app": "checkout-api", "tier": "backend"}
+      },
+      "spec": {
+        "nodeName": "node-us-east-1a",
+        "containers": [
+          {
+            "name": "checkout-api",
+            "image": "ghcr.io/acme/checkout-api:4.12.0",
+            "ports": [{"containerPort": 8080, "protocol": "TCP"}],
+            "command": ["/app/checkout", "--listen=:8080"],
+            "env": [
+              {"name": "ENV", "value": "production"},
+              {"name": "STRIPE_API_KEY", "value": "sk_live_prod_secret"},
+              {"name": "DB_PASSWORD", "value": "super-secret-pg-pass"}
+            ],
+            "volumeMounts": [
+              {"name": "config", "mountPath": "/etc/checkout", "readOnly": true}
+            ]
+          }
+        ]
+      },
+      "status": {
+        "phase": "Running",
+        "podIP": "10.244.1.18",
+        "startTime": "2026-12-29T16:10:00Z",
+        "containerStatuses": [
+          {
+            "name": "checkout-api",
+            "ready": false,
+            "restartCount": 14,
+            "state": {"waiting": {"reason": "CrashLoopBackOff", "message": "back-off 5m0s restarting failed container"}},
+            "lastState": {"terminated": {"exitCode": 1, "reason": "Error"}}
+          }
+        ]
+      }
+    },
+    {
+      "metadata": {
+        "name": "web-frontend-6c4d9f-m8q2t",
+        "namespace": "production",
+        "labels": {"app": "web-frontend"}
+      },
+      "spec": {
+        "nodeName": "node-us-east-1b",
+        "containers": [
+          {
+            "name": "web",
+            "image": "ghcr.io/acme/web:4.12.0",
+            "ports": [{"containerPort": 3000, "protocol": "TCP"}]
+          }
+        ]
+      },
+      "status": {
+        "phase": "Running",
+        "podIP": "10.244.2.11",
+        "startTime": "2026-12-29T12:00:00Z",
+        "containerStatuses": [
+          {"name": "web", "ready": true, "restartCount": 0, "state": {"running": {"startedAt": "2026-12-29T12:00:04Z"}}}
+        ]
+      }
+    },
+    {
+      "metadata": {
+        "name": "postgres-0",
+        "namespace": "production",
+        "labels": {"app": "postgres"}
+      },
+      "spec": {
+        "nodeName": "node-us-east-1a",
+        "containers": [
+          {
+            "name": "postgres",
+            "image": "postgres:17-alpine",
+            "ports": [{"containerPort": 5432, "protocol": "TCP"}]
+          }
+        ]
+      },
+      "status": {
+        "phase": "Running",
+        "podIP": "10.244.1.5",
+        "startTime": "2026-12-27T08:00:00Z",
+        "containerStatuses": [
+          {"name": "postgres", "ready": true, "restartCount": 0, "state": {"running": {"startedAt": "2026-12-27T08:00:05Z"}}}
+        ]
+      }
+    },
+    {
+      "metadata": {
+        "name": "billing-worker-5d2a1b-9v7lp",
+        "namespace": "payments",
+        "labels": {"app": "billing-worker"}
+      },
+      "spec": {
+        "nodeName": "node-us-east-1c",
+        "containers": [
+          {
+            "name": "worker",
+            "image": "ghcr.io/acme/billing-worker:2.9.4",
+            "ports": [{"containerPort": 9090, "protocol": "TCP"}],
+            "command": ["/app/worker", "--batch=500"],
+            "env": [
+              {"name": "QUEUE_URL", "value": "redis://redis.payments.svc:6379"},
+              {"name": "LEDGER_TOKEN", "value": "tok_live_987654"}
+            ],
+            "volumeMounts": [
+              {"name": "tmp-spill", "mountPath": "/var/tmp/spill", "readOnly": false}
+            ]
+          }
+        ]
+      },
+      "status": {
+        "phase": "Failed",
+        "podIP": "10.244.3.22",
+        "startTime": "2026-12-29T17:40:00Z",
+        "containerStatuses": [
+          {
+            "name": "worker",
+            "ready": false,
+            "restartCount": 6,
+            "state": {"terminated": {"exitCode": 137, "reason": "OOMKilled"}},
+            "lastState": {"terminated": {"exitCode": 137, "reason": "OOMKilled"}}
+          }
+        ]
+      }
+    },
+    {
+      "metadata": {
+        "name": "fraud-scorer-8b3e1a-p4k8n",
+        "namespace": "payments",
+        "labels": {"app": "fraud-scorer"}
+      },
+      "spec": {
+        "nodeName": "node-us-east-1c",
+        "containers": [
+          {
+            "name": "scorer",
+            "image": "ghcr.io/acme/fraud-scorer:9.9.9-missing",
+            "ports": [{"containerPort": 8000, "protocol": "TCP"}]
+          }
+        ]
+      },
+      "status": {
+        "phase": "Pending",
+        "podIP": "",
+        "startTime": "2026-12-29T18:10:00Z",
+        "containerStatuses": [
+          {
+            "name": "scorer",
+            "ready": false,
+            "restartCount": 0,
+            "state": {"waiting": {"reason": "ImagePullBackOff", "message": "Back-off pulling image ghcr.io/acme/fraud-scorer:9.9.9-missing"}}
+          }
+        ]
+      }
+    }
+  ]
+}"#
+}
+
+priv fn sim_single_pod_json(path: str) -> Option<str> {
+    if path.contains("checkout-api-7f9b8c-xk2p9") {
+        return .Some(r#"{
+  "metadata": {"name": "checkout-api-7f9b8c-xk2p9", "namespace": "production", "labels": {"app": "checkout-api"}},
+  "spec": {
+    "nodeName": "node-us-east-1a",
+    "containers": [{
+      "name": "checkout-api",
+      "image": "ghcr.io/acme/checkout-api:4.12.0",
+      "ports": [{"containerPort": 8080, "protocol": "TCP"}],
+      "command": ["/app/checkout", "--listen=:8080"],
+      "env": [
+        {"name": "ENV", "value": "production"},
+        {"name": "STRIPE_API_KEY", "value": "sk_live_prod_secret"},
+        {"name": "DB_PASSWORD", "value": "super-secret-pg-pass"}
+      ],
+      "volumeMounts": [{"name": "config", "mountPath": "/etc/checkout", "readOnly": true}]
+    }]
+  },
+  "status": {
+    "phase": "Running",
+    "podIP": "10.244.1.18",
+    "startTime": "2026-12-29T16:10:00Z",
+    "containerStatuses": [{
+      "name": "checkout-api",
+      "ready": false,
+      "restartCount": 14,
+      "state": {"waiting": {"reason": "CrashLoopBackOff", "message": "back-off 5m0s restarting failed container"}},
+      "lastState": {"terminated": {"exitCode": 1, "reason": "Error"}}
+    }]
+  }
+}"#)
+    }
+    if path.contains("billing-worker-5d2a1b-9v7lp") {
+        return .Some(r#"{
+  "metadata": {"name": "billing-worker-5d2a1b-9v7lp", "namespace": "payments", "labels": {"app": "billing-worker"}},
+  "spec": {
+    "nodeName": "node-us-east-1c",
+    "containers": [{
+      "name": "worker",
+      "image": "ghcr.io/acme/billing-worker:2.9.4",
+      "ports": [{"containerPort": 9090, "protocol": "TCP"}],
+      "command": ["/app/worker", "--batch=500"],
+      "env": [
+        {"name": "QUEUE_URL", "value": "redis://redis.payments.svc:6379"},
+        {"name": "LEDGER_TOKEN", "value": "tok_live_987654"}
+      ],
+      "volumeMounts": [{"name": "tmp-spill", "mountPath": "/var/tmp/spill", "readOnly": false}]
+    }]
+  },
+  "status": {
+    "phase": "Failed",
+    "podIP": "10.244.3.22",
+    "startTime": "2026-12-29T17:40:00Z",
+    "containerStatuses": [{
+      "name": "worker",
+      "ready": false,
+      "restartCount": 6,
+      "state": {"terminated": {"exitCode": 137, "reason": "OOMKilled"}},
+      "lastState": {"terminated": {"exitCode": 137, "reason": "OOMKilled"}}
+    }]
+  }
+}"#)
+    }
+    if path.contains("fraud-scorer-8b3e1a-p4k8n") {
+        return .Some(r#"{
+  "metadata": {"name": "fraud-scorer-8b3e1a-p4k8n", "namespace": "payments", "labels": {"app": "fraud-scorer"}},
+  "spec": {
+    "nodeName": "node-us-east-1c",
+    "containers": [{
+      "name": "scorer",
+      "image": "ghcr.io/acme/fraud-scorer:9.9.9-missing",
+      "ports": [{"containerPort": 8000, "protocol": "TCP"}]
+    }]
+  },
+  "status": {
+    "phase": "Pending",
+    "podIP": "",
+    "startTime": "2026-12-29T18:10:00Z",
+    "containerStatuses": [{
+      "name": "scorer",
+      "ready": false,
+      "restartCount": 0,
+      "state": {"waiting": {"reason": "ImagePullBackOff", "message": "Back-off pulling image ghcr.io/acme/fraud-scorer:9.9.9-missing"}}
+    }]
+  }
+}"#)
+    }
+    if path.contains("web-frontend-6c4d9f-m8q2t") {
+        return .Some(r#"{
+  "metadata": {"name": "web-frontend-6c4d9f-m8q2t", "namespace": "production", "labels": {"app": "web-frontend"}},
+  "spec": {
+    "nodeName": "node-us-east-1b",
+    "containers": [{"name": "web", "image": "ghcr.io/acme/web:4.12.0", "ports": [{"containerPort": 3000, "protocol": "TCP"}]}]
+  },
+  "status": {
+    "phase": "Running",
+    "podIP": "10.244.2.11",
+    "startTime": "2026-12-29T12:00:00Z",
+    "containerStatuses": [{"name": "web", "ready": true, "restartCount": 0}]
+  }
+}"#)
+    }
+    if path.contains("postgres-0") {
+        return .Some(r#"{
+  "metadata": {"name": "postgres-0", "namespace": "production", "labels": {"app": "postgres"}},
+  "spec": {
+    "nodeName": "node-us-east-1a",
+    "containers": [{"name": "postgres", "image": "postgres:17-alpine", "ports": [{"containerPort": 5432, "protocol": "TCP"}]}]
+  },
+  "status": {
+    "phase": "Running",
+    "podIP": "10.244.1.5",
+    "startTime": "2026-12-27T08:00:00Z",
+    "containerStatuses": [{"name": "postgres", "ready": true, "restartCount": 0}]
+  }
+}"#)
+    }
+    .None
+}
+
+priv fn sim_pod_logs(path: str) -> str {
+    if path.contains("billing-worker-5d2a1b-9v7lp") {
+        return """
+2026-12-29T17:40:02.011Z INFO starting billing batch size=500 memory_limit=512Mi
+2026-12-29T17:40:14.880Z WARN heap usage reached 489Mi (95% of cgroup limit)
+2026-12-29T17:40:15.102Z ERROR fatal error: runtime: out of memory (killed with exit code 137)
+"""
+    }
+    if path.contains("fraud-scorer-8b3e1a-p4k8n") {
+        return "2026-12-29T18:10:02.000Z ERROR container waiting: ImagePullBackOff (manifest for ghcr.io/acme/fraud-scorer:9.9.9-missing not found)\n"
+    }
+    if path.contains("web-frontend-6c4d9f-m8q2t") {
+        return """
+2026-12-29T18:01:00.120Z INFO web-frontend ready on :3000 (pod 10.244.2.11)
+2026-12-29T18:05:19.004Z INFO GET / 200 1.8ms
+"""
+    }
+    if path.contains("postgres-0") {
+        return """
+2026-12-29T17:58:00.000Z LOG: database system is ready to accept connections
+2026-12-29T18:03:00.000Z LOG: checkpoint complete: wrote 19 buffers (0.1%)
+"""
+    }
+    """
+2026-12-29T18:11:01.004Z INFO checkout-api booting on :8080 (node-us-east-1a)
+2026-12-29T18:11:01.412Z INFO connecting to postgres.production.svc.cluster.local:5432
+2026-12-29T18:11:06.415Z ERROR migration lock timeout: relation schema_migrations held by crashed pod
+2026-12-29T18:11:06.418Z ERROR fatal startup error (exit 1) -> CrashLoopBackOff
+"""
+}
+
+pub layer Transport.Sim: Transport {
+    fn request(method: http.Method, path: str) -> RawResponse fails { Error } {
+        if method == http.Method.Get && path == "/api/v1/pods" {
+            return RawResponse {
+                status: 200u16,
+                body: std.bytes.of_str(sim_pods_json()),
+            }
+        }
+        if method == http.Method.Get && path.contains("/log") {
+            if path.contains("missing") {
+                return RawResponse {
+                    status: 404u16,
+                    body: std.bytes.of_str(r#"{"message":"pods \"missing\" not found"}"#),
+                }
+            }
+            return RawResponse {
+                status: 200u16,
+                body: std.bytes.of_str(sim_pod_logs(path)),
+            }
+        }
+        if method == http.Method.Get && path.contains("/pods/") {
+            if sim_single_pod_json(path) is .Some(body) {
+                return RawResponse {
+                    status: 200u16,
+                    body: std.bytes.of_str(body),
+                }
+            }
+            return RawResponse {
+                status: 404u16,
+                body: std.bytes.of_str(r#"{"message":"pod not found"}"#),
+            }
+        }
+        if method == http.Method.Delete && path.contains("/pods/") {
+            if path.contains("missing") {
+                return RawResponse {
+                    status: 404u16,
+                    body: std.bytes.of_str(r#"{"message":"pod not found"}"#),
+                }
+            }
+            return RawResponse {
+                status: 200u16,
+                body: std.bytes.of_str(r#"{"status":"Success"}"#),
+            }
+        }
+        RawResponse {
+            status: 404u16,
+            body: std.bytes.of_str(r#"{"message":"unknown simulated k8s route"}"#),
+        }
+    }
+}

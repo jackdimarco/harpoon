@@ -1,0 +1,267 @@
+namespace docker
+
+pub const DEFAULT_SOCKET_PATH: str = "/var/run/docker.sock"
+
+@derive(Eq, Show)
+pub enum Error {
+    Transport { detail: str },
+    Api { status: u16, message: str },
+    Decode { detail: str },
+    NotFound { id: str },
+}
+
+@derive(Eq)
+pub struct RawResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+pub service Transport {
+    fn request(method: http.Method, path: str) -> RawResponse fails { Error };
+}
+
+pub layer Transport.UnixSocket(socket_path: str): Transport
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    fn request(method: http.Method, path: str) -> RawResponse fails { Error } {
+        let fd = try std.sys.Unix.connect(socket_path)
+        let conn = match move fd {
+            .Ok(handle) => move handle,
+            .Err(err) => fail Error.Transport { detail: "connect $socket_path: $err" },
+        }
+        let req = http.ClientRequest {
+            method,
+            url: "http://localhost$path",
+        }
+        let cfg = http.StreamConfig {
+            allow_http: true,
+            allow_private_ips: true,
+            max_body_bytes: .Some(16_777_216u64),
+        }
+        provide { http.TlsNone } {
+            let opened = try http.HttpStream.open_fd(move conn, req, cfg)
+            let stream = match move opened {
+                .Ok(s) => move s,
+                .Err(err) => fail Error.Transport { detail: err.describe() },
+            }
+            let status = stream.status()
+            let read_res = try stream.read_all_bytes()
+            http.HttpStream.close(move stream)
+            match move read_res {
+                .Ok(body) => RawResponse { status, body: move body },
+                .Err(err) => fail Error.Transport { detail: err.describe() },
+            }
+        }
+    }
+}
+
+priv fn build_frame(stream_type: u8, payload: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(payload)
+    let out = std.bytes.Bytes.with_capacity(8 + raw.len())
+    out.push_byte(stream_type)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u32_be(raw.len().to_u32())
+    out.push_bytes(raw)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn sim_containers_json() -> str {
+    r#"[
+  {
+    "Id": "a1b2c3d4e5f678901234567890abcdef1234567890abcdef1234567890abcdef",
+    "Names": ["/shop-web-1"],
+    "Image": "ghcr.io/demo/shop-web:2.4.1",
+    "Created": 1735400000,
+    "State": "running",
+    "Status": "Up 3 hours (healthy)",
+    "Labels": {
+      "com.docker.compose.project": "shop",
+      "com.docker.compose.service": "web"
+    },
+    "Ports": [
+      {"IP": "0.0.0.0", "PrivatePort": 3000, "PublicPort": 3000, "Type": "tcp"}
+    ],
+    "NetworkSettings": {
+      "Networks": {
+        "shop_default": {"IPAddress": "172.22.0.4", "Aliases": ["web"]}
+      }
+    }
+  },
+  {
+    "Id": "b2c3d4e5f678901234567890abcdef1234567890abcdef1234567890abcdef12",
+    "Names": ["/shop-api-1"],
+    "Image": "ghcr.io/demo/shop-api:2.4.1",
+    "Created": 1735400010,
+    "State": "running",
+    "Status": "Up 3 hours (unhealthy)",
+    "Labels": {
+      "com.docker.compose.project": "shop",
+      "com.docker.compose.service": "api"
+    },
+    "Ports": [
+      {"IP": "0.0.0.0", "PrivatePort": 8080, "PublicPort": 8080, "Type": "tcp"}
+    ],
+    "NetworkSettings": {
+      "Networks": {
+        "shop_default": {"IPAddress": "172.22.0.5", "Aliases": ["api"]}
+      }
+    }
+  },
+  {
+    "Id": "c3d4e5f678901234567890abcdef1234567890abcdef1234567890abcdef1234",
+    "Names": ["/shop-postgres-1"],
+    "Image": "postgres:17-alpine",
+    "Created": 1735399900,
+    "State": "running",
+    "Status": "Up 3 hours (healthy)",
+    "Labels": {
+      "com.docker.compose.project": "shop",
+      "com.docker.compose.service": "postgres"
+    },
+    "Ports": [
+      {"IP": "127.0.0.1", "PrivatePort": 5432, "PublicPort": 5432, "Type": "tcp"}
+    ],
+    "NetworkSettings": {
+      "Networks": {
+        "shop_default": {"IPAddress": "172.22.0.2", "Aliases": ["postgres"]}
+      }
+    }
+  },
+  {
+    "Id": "d4e5f678901234567890abcdef1234567890abcdef1234567890abcdef123456",
+    "Names": ["/shop-worker-1"],
+    "Image": "ghcr.io/demo/shop-worker:2.4.1",
+    "Created": 1735400100,
+    "State": "restarting",
+    "Status": "Restarting (1) 4 seconds ago",
+    "Labels": {
+      "com.docker.compose.project": "shop",
+      "com.docker.compose.service": "worker"
+    },
+    "Ports": [],
+    "NetworkSettings": {
+      "Networks": {
+        "shop_default": {"IPAddress": "172.22.0.6", "Aliases": ["worker"]}
+      }
+    }
+  },
+  {
+    "Id": "e5f678901234567890abcdef1234567890abcdef1234567890abcdef12345678",
+    "Names": ["/local-redis"],
+    "Image": "valkey/valkey:8-alpine",
+    "Created": 1735390000,
+    "State": "running",
+    "Status": "Up 6 hours",
+    "Labels": {},
+    "Ports": [
+      {"IP": "127.0.0.1", "PrivatePort": 6379, "PublicPort": 6379, "Type": "tcp"}
+    ],
+    "NetworkSettings": {
+      "Networks": {
+        "bridge": {"IPAddress": "172.17.0.2", "Aliases": []}
+      }
+    }
+  }
+]"#
+}
+
+priv fn sim_inspect_api_json() -> str {
+    r#"{
+  "Id": "b2c3d4e5f678901234567890abcdef1234567890abcdef1234567890abcdef12",
+  "Name": "/shop-api-1",
+  "Created": "2026-12-28T16:00:00Z",
+  "RestartCount": 3,
+  "State": {
+    "Status": "running",
+    "ExitCode": 0,
+    "OOMKilled": false,
+    "Error": "",
+    "StartedAt": "2026-12-28T16:00:02Z",
+    "FinishedAt": "0001-01-01T00:00:00Z",
+    "Health": {"Status": "unhealthy"}
+  },
+  "Config": {
+    "Image": "ghcr.io/demo/shop-api:2.4.1",
+    "Cmd": ["/app/server", "--port", "8080"],
+    "Env": [
+      "PORT=8080",
+      "DATABASE_URL=postgres://shop@postgres:5432/shop",
+      "DATABASE_PASSWORD=prod-secret-value",
+      "STRIPE_API_KEY=sk_live_demo_999"
+    ],
+    "Labels": {
+      "com.docker.compose.project": "shop",
+      "com.docker.compose.service": "api"
+    }
+  },
+  "Mounts": [
+    {"Type": "bind", "Source": "/home/jack/shop/config", "Destination": "/app/config", "RW": false}
+  ],
+  "NetworkSettings": {
+    "Networks": {
+      "shop_default": {"IPAddress": "172.22.0.5", "Aliases": ["api"]}
+    }
+  }
+}"#
+}
+
+priv fn sim_logs_bytes() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(build_frame(1u8, "2026-12-29T18:00:01.100Z INFO server listening on :8080\n"))
+    out.push_bytes(build_frame(1u8, "2026-12-29T18:00:04.220Z INFO GET /healthz 200 1.2ms\n"))
+    out.push_bytes(build_frame(2u8, "2026-12-29T18:00:12.405Z ERROR db pool exhausted: max_conns=10 waited=5000ms\n"))
+    out.push_bytes(build_frame(2u8, "2026-12-29T18:00:15.002Z ERROR GET /healthz 503 database ping failed\n"))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub layer Transport.Sim: Transport {
+    fn request(method: http.Method, path: str) -> RawResponse fails { Error } {
+        if method == http.Method.Get && path.starts_with("/containers/json") {
+            return RawResponse {
+                status: 200u16,
+                body: std.bytes.of_str(sim_containers_json()),
+            }
+        }
+        if method == http.Method.Get && path.contains("/logs") {
+            if path.contains("missing") {
+                return RawResponse {
+                    status: 404u16,
+                    body: std.bytes.of_str(r#"{"message":"No such container: missing"}"#),
+                }
+            }
+            return RawResponse {
+                status: 200u16,
+                body: sim_logs_bytes(),
+            }
+        }
+        if method == http.Method.Get && path.starts_with("/containers/") && path.ends_with("/json") {
+            if path.contains("missing") {
+                return RawResponse {
+                    status: 404u16,
+                    body: std.bytes.of_str(r#"{"message":"No such container: missing"}"#),
+                }
+            }
+            return RawResponse {
+                status: 200u16,
+                body: std.bytes.of_str(sim_inspect_api_json()),
+            }
+        }
+        if method == http.Method.Post
+            && (path.ends_with("/start") || path.ends_with("/stop") || path.ends_with("/restart"))
+        {
+            if path.contains("missing") {
+                return RawResponse {
+                    status: 404u16,
+                    body: std.bytes.of_str(r#"{"message":"No such container: missing"}"#),
+                }
+            }
+            return RawResponse { status: 204u16, body: [] }
+        }
+        RawResponse {
+            status: 404u16,
+            body: std.bytes.of_str(r#"{"message":"unknown simulated route"}"#),
+        }
+    }
+}

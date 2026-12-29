@@ -1,0 +1,113 @@
+namespace docker
+
+priv fn split_timestamp(line: str) -> (Option<str>, str) {
+    if line.len() > 21 && line.byte(4) == '-' && line.byte(7) == '-' && line.byte(10) == 'T' {
+        let space = try line.find(" ")
+        match space {
+            .Ok(pos) if pos >= 20 && pos <= 35 => {
+                let ts = line[0..pos].clone()
+                let rest = if pos + 1 < line.len() {
+                    line[pos + 1..line.len()].clone()
+                } else {
+                    ""
+                }
+                return (.Some(ts), rest)
+            },
+            _ => (),
+        }
+    }
+    (.None, line.clone())
+}
+
+priv fn push_text_lines(mut out: Vec<domain.LogLine>, stream: domain.LogStreamKind, text: str) {
+    let lines = text.split("\n")
+    let total = lines.len()
+    for i in 0..total {
+        let raw = lines[i].clone()
+        let cleaned = if raw.ends_with("\r") {
+            raw[0..raw.len() - 1].clone()
+        } else {
+            raw
+        }
+        if i + 1 == total && cleaned.is_empty() {
+            continue
+        }
+        let (timestamp, msg) = split_timestamp(cleaned)
+        out.push(domain.LogLine {
+            stream,
+            timestamp,
+            text: msg,
+        })
+    }
+}
+
+priv fn looks_multiplexed(raw: [u8]) -> bool {
+    if raw.len() < 8 {
+        return false
+    }
+    let st = raw[0]
+    (st == 1u8 || st == 2u8 || st == 0u8) && raw[1] == 0u8 && raw[2] == 0u8 && raw[3] == 0u8
+}
+
+priv fn decode_utf8_lossy(raw: [u8]) -> str {
+    let parsed = try std.text.from_utf8_slice(raw)
+    match move parsed {
+        .Ok(text) => text,
+        .Err(_) => {
+            let out = std.bytes.Bytes.with_capacity(raw.len())
+            for b in raw {
+                if (b >= 32u8 && b <= 126u8) || b == '\n' || b == '\r' || b == '\t' {
+                    out.push_byte(b)
+                } else {
+                    out.push_byte('?')
+                }
+            }
+            try { out.to_str()? } catch { std.Malformed { .. } => "<non-utf8 log payload>" }
+        },
+    }
+}
+
+// Docker non-TTY log streams frame every chunk with an 8-byte header:
+// [stream_type (1=stdout, 2=stderr), 0, 0, 0, payload_len_u32_be].
+pub fn decode_log_frames(raw: [u8]) -> Vec<domain.LogLine> {
+    let out: Vec<domain.LogLine> = []
+    if raw.is_empty() {
+        return move out
+    }
+
+    if !looks_multiplexed(raw) {
+        push_text_lines(mut out, .Stdout, decode_utf8_lossy(raw))
+        return move out
+    }
+
+    let pos: u64 = 0
+    while pos + 8 <= raw.len() {
+        let stream_byte = raw[pos]
+        if (stream_byte != 0u8 && stream_byte != 1u8 && stream_byte != 2u8)
+            || raw[pos + 1] != 0u8
+            || raw[pos + 2] != 0u8
+            || raw[pos + 3] != 0u8
+        {
+            break
+        }
+        let b4 = raw[pos + 4].to_u64()
+        let b5 = raw[pos + 5].to_u64()
+        let b6 = raw[pos + 6].to_u64()
+        let b7 = raw[pos + 7].to_u64()
+        let frame_len = (b4 << 24) | (b5 << 16) | (b6 << 8) | b7
+        let start = pos + 8
+        if start + frame_len > raw.len() {
+            break
+        }
+        let payload = raw[start..start + frame_len]
+        let stream = if stream_byte == 2u8 {
+            domain.LogStreamKind.Stderr
+        } else {
+            domain.LogStreamKind.Stdout
+        }
+        push_text_lines(mut out, stream, decode_utf8_lossy(payload))
+        pos = start + frame_len
+    }
+
+    move out
+}

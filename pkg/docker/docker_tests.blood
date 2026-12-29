@@ -1,0 +1,90 @@
+namespace docker
+
+priv fn make_frame(stream_type: u8, payload: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(payload)
+    let buf = std.bytes.Bytes.with_capacity(8 + raw.len())
+    buf.push_byte(stream_type)
+    buf.push_byte(0u8)
+    buf.push_byte(0u8)
+    buf.push_byte(0u8)
+    buf.push_u32_be(raw.len().to_u32())
+    buf.push_bytes(raw)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+test "decode_log_frames parses multiplexed stdout and stderr with timestamps" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(make_frame(1u8, "2026-12-29T18:00:01.100Z hello world\n"))
+    buf.push_bytes(make_frame(2u8, "2026-12-29T18:00:02.200Z boom error\n"))
+    let lines = decode_log_frames(std.bytes.Bytes.into_vec(move buf))
+    assert lines.len() == 2
+    assert lines[0].stream == domain.LogStreamKind.Stdout
+    assert lines[0].timestamp == .Some("2026-12-29T18:00:01.100Z")
+    assert lines[0].text == "hello world"
+    assert lines[1].stream == domain.LogStreamKind.Stderr
+    assert lines[1].timestamp == .Some("2026-12-29T18:00:02.200Z")
+    assert lines[1].text == "boom error"
+}
+
+test "decode_log_frames falls back to plain utf8 lines for tty containers" {
+    let lines = decode_log_frames(std.bytes.of_str("line one\r\nline two\n"))
+    assert lines.len() == 2
+    assert lines[0].stream == domain.LogStreamKind.Stdout
+    assert lines[0].timestamp == .None
+    assert lines[0].text == "line one"
+    assert lines[1].text == "line two"
+}
+
+test "decode_log_frames stops cleanly on truncated frame header or payload" {
+    let truncated = std.bytes.Bytes.new()
+    truncated.push_byte(1u8)
+    truncated.push_byte(0u8)
+    truncated.push_byte(0u8)
+    truncated.push_byte(0u8)
+    truncated.push_u32_be(50u32)
+    truncated.push_str("short")
+    let lines = decode_log_frames(std.bytes.Bytes.into_vec(move truncated))
+    assert lines.is_empty()
+}
+
+test "sim transport groups compose stacks and diagnoses failing workloads" {
+    provide { Transport.Sim } {
+        let stacks = list_stacks(true)?
+        assert stacks.len() == 2
+        assert stacks[0].name == "shop"
+        assert stacks[0].workloads.len() == 4
+        assert stacks[0].running_count == 3
+        assert stacks[0].unhealthy_count == 2
+        assert stacks[1].name == "standalone"
+        assert stacks[1].is_standalone
+
+        let issues = diagnose(true)?
+        assert issues.len() == 2
+        assert issues[0].workload_name == "shop-api-1"
+        assert issues[1].workload_name == "shop-worker-1"
+    }
+}
+
+test "sim transport inspect redacts secrets by default and parses logs" {
+    provide { Transport.Sim } {
+        let detail = inspect_workload("b2c3d4e5f678", true)?
+        assert detail.workload.name == "shop-api-1"
+        assert detail.workload.health == domain.HealthStatus.Unhealthy
+        assert detail.restart_count == 3
+        assert detail.env.contains("PORT=8080")
+        assert detail.env.contains("DATABASE_PASSWORD=<redacted>")
+        assert detail.env.contains("STRIPE_API_KEY=<redacted>")
+
+        let logs = tail_logs("b2c3d4e5f678", 50)?
+        assert logs.len() == 4
+        assert logs[2].stream == domain.LogStreamKind.Stderr
+        assert logs[2].text.contains("db pool exhausted")
+    }
+}
+
+test "sim transport surfaces NotFound on unknown container" {
+    provide { Transport.Sim } {
+        let res = try inspect_workload("missing", true)
+        assert res is .Err(Error.NotFound { .. })
+    }
+}

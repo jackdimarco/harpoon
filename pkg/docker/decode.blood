@@ -1,0 +1,233 @@
+namespace docker
+
+@derive(std.Json)
+priv struct RawPort {
+    @std.Json(rename: "IP") pub ip: str = "",
+    @std.Json(rename: "PrivatePort") pub private_port: u16 = 0u16,
+    @std.Json(rename: "PublicPort") pub public_port: u16 = 0u16,
+    @std.Json(rename: "Type") pub kind: str = "tcp",
+}
+
+@derive(std.Json)
+priv struct RawNetworkInfo {
+    @std.Json(rename: "IPAddress") pub ip_address: str = "",
+    @std.Json(rename: "Aliases") pub aliases: Option<Vec<str>> = .None,
+}
+
+@derive(std.Json)
+priv struct RawNetworkSettings {
+    @std.Json(rename: "Networks") pub networks: Map<str, RawNetworkInfo> = Map.new(),
+}
+
+@derive(std.Json)
+priv struct RawContainerSummary {
+    @std.Json(rename: "Id") pub id: str = "",
+    @std.Json(rename: "Names") pub names: Vec<str> = [],
+    @std.Json(rename: "Image") pub image: str = "",
+    @std.Json(rename: "Created") pub created: i64 = 0i64,
+    @std.Json(rename: "State") pub state: str = "",
+    @std.Json(rename: "Status") pub status: str = "",
+    @std.Json(rename: "Labels") pub labels: Map<str, str> = Map.new(),
+    @std.Json(rename: "Ports") pub ports: Vec<RawPort> = [],
+    @std.Json(rename: "NetworkSettings") pub network_settings: RawNetworkSettings = RawNetworkSettings {},
+}
+
+@derive(std.Json)
+priv struct RawHealth {
+    @std.Json(rename: "Status") pub status: str = "",
+}
+
+@derive(std.Json)
+priv struct RawInspectState {
+    @std.Json(rename: "Status") pub status: str = "",
+    @std.Json(rename: "ExitCode") pub exit_code: i64 = 0i64,
+    @std.Json(rename: "OOMKilled") pub oom_killed: bool = false,
+    @std.Json(rename: "Error") pub error: str = "",
+    @std.Json(rename: "StartedAt") pub started_at: str = "",
+    @std.Json(rename: "FinishedAt") pub finished_at: str = "",
+    @std.Json(rename: "Health") pub health: Option<RawHealth> = .None,
+}
+
+@derive(std.Json)
+priv struct RawInspectConfig {
+    @std.Json(rename: "Image") pub image: str = "",
+    @std.Json(rename: "Cmd") pub cmd: Option<Vec<str>> = .None,
+    @std.Json(rename: "Env") pub env: Option<Vec<str>> = .None,
+    @std.Json(rename: "Labels") pub labels: Map<str, str> = Map.new(),
+}
+
+@derive(std.Json)
+priv struct RawMount {
+    @std.Json(rename: "Type") pub kind: str = "",
+    @std.Json(rename: "Source") pub source: str = "",
+    @std.Json(rename: "Destination") pub destination: str = "",
+    @std.Json(rename: "RW") pub rw: bool = true,
+}
+
+@derive(std.Json)
+priv struct RawContainerInspect {
+    @std.Json(rename: "Id") pub id: str = "",
+    @std.Json(rename: "Name") pub name: str = "",
+    @std.Json(rename: "RestartCount") pub restart_count: u64 = 0u64,
+    @std.Json(rename: "State") pub state: RawInspectState = RawInspectState {},
+    @std.Json(rename: "Config") pub config: RawInspectConfig = RawInspectConfig {},
+    @std.Json(rename: "Mounts") pub mounts: Vec<RawMount> = [],
+    @std.Json(rename: "NetworkSettings") pub network_settings: RawNetworkSettings = RawNetworkSettings {},
+}
+
+@derive(std.Json)
+priv struct RawApiError {
+    pub message: str = "",
+}
+
+priv fn health_from_status_text(status_text: str) -> domain.HealthStatus {
+    if status_text.contains("(unhealthy)") {
+        .Unhealthy
+    } else if status_text.contains("(healthy)") {
+        .Healthy
+    } else if status_text.contains("(health: starting)") {
+        .Starting
+    } else {
+        .None
+    }
+}
+
+priv fn convert_networks(settings: RawNetworkSettings) -> Vec<domain.NetworkEndpoint> {
+    let names: Vec<str> = []
+    for k in settings.networks.keys_view() {
+        names.push(k.clone())
+    }
+    names.sort()
+    let out: Vec<domain.NetworkEndpoint> = []
+    for net_name in names {
+        if settings.networks.lookup(net_name) is .Some(info) {
+            let aliases = match info.aliases {
+                .Some(a) => a.clone(),
+                .None => [],
+            }
+            out.push(domain.NetworkEndpoint {
+                network_name: net_name.clone(),
+                ip_address: info.ip_address.clone(),
+                aliases,
+            })
+        }
+    }
+    move out
+}
+
+pub fn decode_api_error_message(raw: [u8]) -> str {
+    let parsed = try std.json.decode_bytes<RawApiError>(raw)
+    match move parsed {
+        .Ok(err) if !err.message.is_empty() => err.message,
+        _ => try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => "docker api error" },
+    }
+}
+
+pub fn decode_containers(raw: [u8]) -> Vec<domain.Workload> fails { Error } {
+    let parsed = try std.json.decode_bytes<Vec<RawContainerSummary>>(raw)
+    let summaries = match move parsed {
+        .Ok(items) => move items,
+        .Err(bad) => fail Error.Decode { detail: bad.format() },
+    }
+
+    let out: Vec<domain.Workload> = []
+    for c in summaries {
+        let name = if !c.names.is_empty() {
+            domain.normalize_name(c.names[0])
+        } else {
+            domain.shorten_id(c.id)
+        }
+        let stack = c.labels.lookup("com.docker.compose.project")
+        let service_name = c.labels.lookup("com.docker.compose.service")
+        let ports: Vec<domain.PortMapping> = []
+        for p in c.ports {
+            ports.push(domain.PortMapping {
+                host_ip: p.ip.clone(),
+                host_port: p.public_port,
+                container_port: p.private_port,
+                protocol: p.kind.clone(),
+            })
+        }
+        out.push(domain.Workload {
+            id: c.id.clone(),
+            short_id: domain.shorten_id(c.id),
+            name,
+            image: c.image.clone(),
+            stack,
+            service_name,
+            state: domain.parse_state(c.state),
+            health: health_from_status_text(c.status),
+            status_text: c.status.clone(),
+            created_unix: c.created,
+            ports,
+            networks: convert_networks(c.network_settings),
+        })
+    }
+    move out
+}
+
+pub fn decode_container_detail(raw: [u8], redact_secrets: bool) -> domain.WorkloadDetail fails { Error } {
+    let parsed = try std.json.decode_bytes<RawContainerInspect>(raw)
+    let c = match move parsed {
+        .Ok(item) => move item,
+        .Err(bad) => fail Error.Decode { detail: bad.format() },
+    }
+
+    let health = match c.state.health {
+        .Some(h) => domain.parse_health(h.status),
+        .None => domain.HealthStatus.None,
+    }
+    let stack = c.config.labels.lookup("com.docker.compose.project")
+    let service_name = c.config.labels.lookup("com.docker.compose.service")
+    let workload = domain.Workload {
+        id: c.id.clone(),
+        short_id: domain.shorten_id(c.id),
+        name: domain.normalize_name(c.name),
+        image: c.config.image.clone(),
+        stack,
+        service_name,
+        state: domain.parse_state(c.state.status),
+        health,
+        status_text: c.state.status.clone(),
+        created_unix: 0i64,
+        ports: [],
+        networks: convert_networks(c.network_settings),
+    }
+
+    let command = match c.config.cmd {
+        .Some(cmd) => cmd.clone(),
+        .None => [],
+    }
+    let env: Vec<str> = []
+    if c.config.env is .Some(raw_env) {
+        for e in raw_env {
+            if redact_secrets {
+                env.push(domain.redact_env_entry(e))
+            } else {
+                env.push(e.clone())
+            }
+        }
+    }
+    let mounts: Vec<domain.MountPoint> = []
+    for m in c.mounts {
+        mounts.push(domain.MountPoint {
+            kind: m.kind.clone(),
+            source: m.source.clone(),
+            destination: m.destination.clone(),
+            read_only: !m.rw,
+        })
+    }
+
+    domain.WorkloadDetail {
+        workload,
+        command,
+        env,
+        mounts,
+        restart_count: c.restart_count,
+        exit_code: c.state.exit_code,
+        oom_killed: c.state.oom_killed,
+        error_message: c.state.error.clone(),
+        started_at: c.state.started_at.clone(),
+        finished_at: c.state.finished_at.clone(),
+    }
+}

@@ -1,0 +1,146 @@
+namespace harpoon
+
+@derive(Copy, std.Json)
+priv struct ListArgs {
+    pub all: bool = true,
+}
+
+@derive(std.Json)
+priv struct InspectArgs {
+    pub id: str,
+}
+
+@derive(std.Json)
+priv struct TailLogsArgs {
+    pub id: str,
+    pub tail: u64 = 100u64,
+    pub only_errors: bool = false,
+}
+
+priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let list_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"all":{"type":"boolean","description":"Include stopped containers (default true)."}}}"#,
+    )?
+    let inspect_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"id":{"type":"string","description":"Container ID or name."}},"required":["id"]}"#,
+    )?
+    let logs_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"id":{"type":"string","description":"Container ID or name."},"tail":{"type":"integer","description":"Number of trailing log lines (default 100)."},"only_errors":{"type":"boolean","description":"Return only stderr or ERROR lines."}},"required":["id"]}"#,
+    )?
+    let read_only = mcp.Tool.Annotations {
+        read_only_hint: .Some(true),
+        destructive_hint: .Some(false),
+        idempotent_hint: .Some(true),
+    }
+    mcp.Catalog.new(
+        tools: [
+            mcp.Tool.new("list_stacks", "List Docker Compose stacks and standalone containers (read-only).", list_schema.clone()).with_annotations(read_only.clone()),
+            mcp.Tool.new("list_workloads", "List containers with state, health, ports, and networks (read-only).", list_schema.clone()).with_annotations(read_only.clone()),
+            mcp.Tool.new("inspect_workload", "Inspect container config, mounts, networks, and redacted env vars (read-only).", move inspect_schema).with_annotations(read_only.clone()),
+            mcp.Tool.new("tail_logs", "Fetch recent parsed stdout/stderr log lines for a container (read-only).", move logs_schema).with_annotations(read_only.clone()),
+            mcp.Tool.new("diagnose_unhealthy", "Find crashing, restarting, dead, or unhealthy containers (read-only).", move list_schema).with_annotations(move read_only),
+        ],
+    )?
+}
+
+priv fn filter_log_lines(lines: [domain.LogLine], only_errors: bool) -> Vec<domain.LogLine> {
+    let out: Vec<domain.LogLine> = []
+    for line in lines {
+        if only_errors && line.stream != domain.LogStreamKind.Stderr && !line.text.contains("ERROR") {
+            continue
+        }
+        out.push(line.clone())
+    }
+    move out
+}
+
+pub fn dispatch_mcp_tool(name: str, args_json: str) -> mcp.Tool.Result
+    needs { docker.Transport }
+{
+    let raw_args = if args_json.is_empty() { "{}" } else { args_json }
+    match name {
+        "list_stacks" => {
+            let args = match try std.json.decode<ListArgs>(raw_args) {
+                .Ok(a) => a,
+                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+            }
+            match try docker.list_stacks(args.all) {
+                .Ok(stacks) => mcp.Tool.Result.text(std.json.encode(stacks)),
+                .Err(err) => mcp.Tool.Result.error("$err"),
+            }
+        },
+        "list_workloads" => {
+            let args = match try std.json.decode<ListArgs>(raw_args) {
+                .Ok(a) => a,
+                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+            }
+            match try docker.list_workloads(args.all) {
+                .Ok(workloads) => mcp.Tool.Result.text(std.json.encode(workloads)),
+                .Err(err) => mcp.Tool.Result.error("$err"),
+            }
+        },
+        "inspect_workload" => {
+            let args = match try std.json.decode<InspectArgs>(raw_args) {
+                .Ok(a) => a,
+                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+            }
+            match try docker.inspect_workload(args.id, true) {
+                .Ok(detail) => mcp.Tool.Result.text(std.json.encode(detail)),
+                .Err(err) => mcp.Tool.Result.error("$err"),
+            }
+        },
+        "tail_logs" => {
+            let args = match try std.json.decode<TailLogsArgs>(raw_args) {
+                .Ok(a) => a,
+                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+            }
+            match try docker.tail_logs(args.id, args.tail) {
+                .Ok(lines) => {
+                    let filtered = filter_log_lines(lines, args.only_errors)
+                    mcp.Tool.Result.text(std.json.encode(filtered))
+                },
+                .Err(err) => mcp.Tool.Result.error("$err"),
+            }
+        },
+        "diagnose_unhealthy" => {
+            let args = match try std.json.decode<ListArgs>(raw_args) {
+                .Ok(a) => a,
+                .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+            }
+            match try docker.diagnose(args.all) {
+                .Ok(issues) => mcp.Tool.Result.text(std.json.encode(issues)),
+                .Err(err) => mcp.Tool.Result.error("$err"),
+            }
+        },
+        _ => mcp.Tool.Result.error("unknown tool: $name"),
+    }
+}
+
+pub fn run_mcp_stdio() -> u8
+    needs { docker.Transport, std.sys.Stdio }
+{
+    try {
+        let catalog = build_catalog()?
+        let session = mcp.Session.new(mcp.Session.Config.new("harpoon", "0.1.0"), move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool(call) => {
+                    let result = dispatch_mcp_tool(call.name, call.arguments_raw)
+                    let _ = session.reply_tool(call.id, move result)
+                },
+                _ => (),
+            }
+        }
+        0u8
+    } catch {
+        mcp.Error { message, .. } => {
+            std.sys.Stdio.eprintln("harpoon mcp: $message")
+            1u8
+        },
+        mcp.stdio.Error { message, .. } => {
+            std.sys.Stdio.eprintln("harpoon mcp: $message")
+            1u8
+        },
+    }
+}

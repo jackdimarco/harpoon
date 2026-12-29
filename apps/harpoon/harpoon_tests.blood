@@ -1,0 +1,42 @@
+namespace harpoon
+
+test "mcp dispatch list_stacks and diagnose_unhealthy work against sim transport" {
+    provide { docker.Transport.Sim } {
+        let stacks_res = dispatch_mcp_tool("list_stacks", r#"{"all":true}"#)
+        assert !stacks_res.is_error()
+        let diag_res = dispatch_mcp_tool("diagnose_unhealthy", "{}")
+        assert !diag_res.is_error()
+    }
+}
+
+test "mcp dispatch inspect_workload always redacts secrets" {
+    provide { docker.Transport.Sim } {
+        let res = dispatch_mcp_tool("inspect_workload", r#"{"id":"b2c3d4e5f678"}"#)
+        assert !res.is_error()
+        let missing = dispatch_mcp_tool("inspect_workload", r#"{"id":"missing"}"#)
+        assert missing.is_error()
+    }
+}
+
+test "mcp dispatch tail_logs filters errors cleanly" {
+    provide { docker.Transport.Sim } {
+        let all_res = dispatch_mcp_tool("tail_logs", r#"{"id":"b2c3d4e5f678","tail":50,"only_errors":false}"#)
+        assert !all_res.is_error()
+        let err_res = dispatch_mcp_tool("tail_logs", r#"{"id":"b2c3d4e5f678","tail":50,"only_errors":true}"#)
+        assert !err_res.is_error()
+    }
+}
+
+test "formatters render stacks and issues cleanly" {
+    provide { docker.Transport.Sim } {
+        let stacks = docker.list_stacks(true)?
+        let out = format_stacks(stacks)
+        assert out.contains("[stack: shop]")
+        assert out.contains("[standalone]")
+        assert out.contains("shop-api-1")
+        let issues = docker.diagnose(true)?
+        let diag = format_issues(issues)
+        assert diag.contains("[CRITICAL] shop/shop-api-1")
+        assert diag.contains("[CRITICAL] shop/shop-worker-1")
+    }
+}

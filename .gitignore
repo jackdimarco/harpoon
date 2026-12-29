@@ -8,7 +8,7 @@ target/
 *.so
 *.dylib
 *.exe
-harpoon
+/harpoon
 
 # OS & editor files
 .DS_Store

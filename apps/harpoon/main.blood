@@ -1,0 +1,220 @@
+namespace harpoon
+
+priv const USAGE: str = """
+harpoon 0.1.0 - fast native workstation for Docker, Compose, and Kubernetes
+
+Usage:
+  harpoon [--demo] [--socket PATH] [--json] <command> [args...]
+
+Commands:
+  ps [-a|--all]                        List Compose stacks and standalone containers
+  inspect <id> [--show-secrets]        Inspect container config, mounts, networks, and env
+  logs <id> [--tail N] [--errors]      Show parsed container stdout/stderr logs
+  diagnose                             Flag unhealthy, restarting, or failed containers
+  start <id>                           Start a stopped container
+  stop <id>                            Stop a running container
+  restart <id>                         Restart a container
+  mcp                                  Start read-only stdio MCP server for coding agents
+  help                                 Show this help message
+"""
+
+priv struct CliConfig {
+    pub demo: bool = false,
+    pub json: bool = false,
+    pub socket_path: str = docker.DEFAULT_SOCKET_PATH,
+    pub command: str = "help",
+    pub rest: Vec<str> = [],
+}
+
+priv fn parse_cli(args: [str]) -> CliConfig {
+    let demo = false
+    let json = false
+    let socket_path = docker.DEFAULT_SOCKET_PATH
+    let command = ""
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if command.is_empty() && arg == "--demo" {
+            demo = true
+            i += 1
+        } else if command.is_empty() && arg == "--json" {
+            json = true
+            i += 1
+        } else if command.is_empty() && arg == "--socket" && i + 1 < args.len() {
+            socket_path = args[i + 1].clone()
+            i += 2
+        } else if command.is_empty() {
+            command = arg.clone()
+            i += 1
+        } else {
+            rest.push(arg.clone())
+            i += 1
+        }
+    }
+    if command.is_empty() {
+        command = "help"
+    }
+    CliConfig {
+        demo,
+        json,
+        socket_path,
+        command,
+        rest,
+    }
+}
+
+priv fn run_command(cfg: CliConfig) -> u8
+    needs { docker.Transport, std.sys.Stdio }
+{
+    if cfg.command == "mcp" {
+        return run_mcp_stdio()
+    }
+    if cfg.command == "help" || cfg.command == "--help" || cfg.command == "-h" {
+        return try {
+            std.sys.Stdio.write_out(USAGE)?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => 1u8,
+        }
+    }
+
+    try {
+        match cfg.command {
+            "ps" => {
+                let all = cfg.rest.contains("--all") || cfg.rest.contains("-a")
+                let stacks = docker.list_stacks(all)?
+                let body = if cfg.json {
+                    "${std.json.encode(stacks)}\n"
+                } else {
+                    format_stacks(stacks)
+                }
+                std.sys.Stdio.write_out(body)?
+                0u8
+            },
+            "diagnose" => {
+                let issues = docker.diagnose(true)?
+                let body = if cfg.json {
+                    "${std.json.encode(issues)}\n"
+                } else {
+                    format_issues(issues)
+                }
+                std.sys.Stdio.write_out(body)?
+                0u8
+            },
+            "inspect" => {
+                if cfg.rest.is_empty() {
+                    std.sys.Stdio.eprintln("harpoon inspect: missing container id")
+                    return 2u8
+                }
+                let id = cfg.rest[0]
+                let redact = !cfg.rest.contains("--show-secrets")
+                let detail = docker.inspect_workload(id, redact)?
+                let body = if cfg.json {
+                    "${std.json.encode(detail)}\n"
+                } else {
+                    format_detail(detail)
+                }
+                std.sys.Stdio.write_out(body)?
+                0u8
+            },
+            "logs" => {
+                if cfg.rest.is_empty() {
+                    std.sys.Stdio.eprintln("harpoon logs: missing container id")
+                    return 2u8
+                }
+                let id = cfg.rest[0]
+                let tail: u64 = 100u64
+                let only_errors = false
+                let j: u64 = 1
+                while j < cfg.rest.len() {
+                    if cfg.rest[j] == "--errors" {
+                        only_errors = true
+                        j += 1
+                    } else if cfg.rest[j] == "--tail" && j + 1 < cfg.rest.len() {
+                        tail = std.num.parse_u64(cfg.rest[j + 1]) ?? 100u64
+                        j += 2
+                    } else {
+                        j += 1
+                    }
+                }
+                let lines = docker.tail_logs(id, tail)?
+                let body = if cfg.json {
+                    "${std.json.encode(lines)}\n"
+                } else {
+                    format_logs(lines, only_errors)
+                }
+                std.sys.Stdio.write_out(body)?
+                0u8
+            },
+            "start" => {
+                if cfg.rest.is_empty() {
+                    std.sys.Stdio.eprintln("harpoon start: missing container id")
+                    return 2u8
+                }
+                docker.start_workload(cfg.rest[0])?
+                std.sys.Stdio.write_out("started ${cfg.rest[0]}\n")?
+                0u8
+            },
+            "stop" => {
+                if cfg.rest.is_empty() {
+                    std.sys.Stdio.eprintln("harpoon stop: missing container id")
+                    return 2u8
+                }
+                docker.stop_workload(cfg.rest[0])?
+                std.sys.Stdio.write_out("stopped ${cfg.rest[0]}\n")?
+                0u8
+            },
+            "restart" => {
+                if cfg.rest.is_empty() {
+                    std.sys.Stdio.eprintln("harpoon restart: missing container id")
+                    return 2u8
+                }
+                docker.restart_workload(cfg.rest[0])?
+                std.sys.Stdio.write_out("restarted ${cfg.rest[0]}\n")?
+                0u8
+            },
+            other => {
+                std.sys.Stdio.eprintln("harpoon: unknown command '$other'\n\n$USAGE")
+                2u8
+            },
+        }
+    } catch {
+        docker.Error.Transport { detail } => {
+            std.sys.Stdio.eprintln("harpoon transport error: $detail")
+            1u8
+        },
+        docker.Error.Api { status, message } => {
+            std.sys.Stdio.eprintln("harpoon docker api ($status): $message")
+            1u8
+        },
+        docker.Error.Decode { detail } => {
+            std.sys.Stdio.eprintln("harpoon decode error: $detail")
+            1u8
+        },
+        docker.Error.NotFound { id } => {
+            std.sys.Stdio.eprintln("harpoon: container not found: $id")
+            1u8
+        },
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("harpoon io ($path): $kind")
+            1u8
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let cfg = parse_cli(std.os.args())
+        if cfg.demo {
+            provide { docker.Transport.Sim } {
+                run_command(cfg)
+            }
+        } else {
+            let sock = cfg.socket_path.clone()
+            provide { docker.Transport.UnixSocket(sock) } {
+                run_command(cfg)
+            }
+        }
+    }
+}

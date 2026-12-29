@@ -7,12 +7,14 @@ Usage:
   harpoon [--demo] [--k8s] [--socket PATH] [--k8s-url URL] [--json] <command> [args...]
 
 Commands:
-  ui [--topology]                       Open the native GPU workstation (default)
+  ui [--topology] [--events]            Open the native GPU workstation (default)
   ps [-a|--all]                         List Compose stacks or Kubernetes namespaces
   topology [-a|--all]                   Show scoped service dependency topology graph
   inspect <id> [--show-secrets]         Inspect container or pod config, mounts, networks, and env
   logs <id> [--container C] [--tail N] [--errors]
                                         Show parsed container or pod logs
+  events [id] [--namespace NS] [--warnings]
+                                        Show Kubernetes cluster, namespace, or pod events
   diagnose                              Flag unhealthy, crashing, OOMKilled, or failing workloads
   start <id>                            Start a stopped Docker container
   stop <id>                             Stop a running Docker container
@@ -99,7 +101,12 @@ priv fn run_command(cfg: CliConfig) -> u8
         } else {
             workbench.MainView.List
         }
-        return workbench.launch(cfg.demo, initial_provider, initial_view, cfg.socket_path, cfg.kube_url)
+        let initial_tab = if cfg.rest.contains("--events") {
+            workbench.BottomTab.Events
+        } else {
+            workbench.BottomTab.Logs
+        }
+        return workbench.launch(cfg.demo, initial_provider, initial_view, initial_tab, cfg.socket_path, cfg.kube_url)
     }
     if cfg.command == "mcp" {
         return run_mcp_stdio(if cfg.k8s { "kubernetes" } else { "docker" }, cfg.allow_all_providers)
@@ -201,6 +208,60 @@ priv fn run_command(cfg: CliConfig) -> u8
                     "${std.json.encode(lines)}\n"
                 } else {
                     format_logs(lines, false)
+                }
+                std.sys.Stdio.write_out(body)?
+                0u8
+            },
+            "events" => {
+                if !cfg.k8s {
+                    std.sys.Stdio.eprintln("harpoon events: Kubernetes events require --k8s")
+                    return 2u8
+                }
+                let target_id = ""
+                let ns = ""
+                let has_ns = false
+                let warnings_only = false
+                let j: u64 = 0
+                while j < cfg.rest.len() {
+                    let tok = cfg.rest[j]
+                    if tok == "--warnings" || tok == "-w" {
+                        warnings_only = true
+                        j += 1
+                    } else if tok == "--namespace" || tok == "-n" {
+                        if j + 1 >= cfg.rest.len() || cfg.rest[j + 1].is_empty() {
+                            std.sys.Stdio.eprintln("harpoon events: --namespace requires a non-empty value")
+                            return 2u8
+                        }
+                        ns = cfg.rest[j + 1].clone()
+                        has_ns = true
+                        j += 2
+                    } else if !tok.starts_with("-") && target_id.is_empty() {
+                        if tok.is_empty() {
+                            std.sys.Stdio.eprintln("harpoon events: pod id cannot be empty")
+                            return 2u8
+                        }
+                        target_id = tok.clone()
+                        j += 1
+                    } else {
+                        std.sys.Stdio.eprintln("harpoon events: unknown argument '$tok'")
+                        return 2u8
+                    }
+                }
+                let (pod_opt, scoped_ns) = kube.resolve_event_scope(target_id, if has_ns { ns } else { "" })?
+                let raw_events = match pod_opt {
+                    .Some(pod_ref) => kube.list_pod_events(pod_ref)?,
+                    .None => kube.list_events(scoped_ns)?,
+                }
+                let filtered: Vec<domain.RuntimeEvent> = []
+                for ev in raw_events {
+                    if !warnings_only || ev.severity == domain.EventSeverity.Warning {
+                        filtered.push(ev.clone())
+                    }
+                }
+                let body = if cfg.json {
+                    "${std.json.encode(filtered)}\n"
+                } else {
+                    format_events(filtered)
                 }
                 std.sys.Stdio.write_out(body)?
                 0u8

@@ -21,6 +21,22 @@ priv struct TailLogsArgs {
     pub provider: str = "",
 }
 
+@derive(std.Json)
+priv struct ListEventsArgs {
+    pub id: Option<str> = .None,
+    @std.Json(rename: "namespace") pub ns: Option<str> = .None,
+    pub only_warnings: bool = false,
+    pub limit: u64 = 200u64,
+    pub provider: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EventsPage {
+    pub events: Vec<domain.RuntimeEvent>,
+    pub total_matched: u64,
+    pub truncated: bool,
+}
+
 @derive(Eq, Show, std.Json)
 pub struct SafeWorkloadInspect {
     pub workload: domain.Workload,
@@ -63,6 +79,9 @@ priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
     let logs_schema = mcp.Schema.parse(
         r#"{"type":"object","properties":{"id":{"type":"string","description":"Validated container ID/name or Kubernetes namespace/pod."},"container":{"type":"string","description":"Optional Kubernetes container name for multi-container pods."},"tail":{"type":"integer","description":"Trailing log lines (1-500, default 100)."},"only_errors":{"type":"boolean","description":"Return only stderr or ERROR/FATAL lines."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider."}},"required":["id"]}"#,
     )?
+    let events_schema = mcp.Schema.parse(
+        r#"{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","description":"Optional Kubernetes namespace/pod to scope events to a single pod."},"namespace":{"type":"string","description":"Optional Kubernetes namespace when listing namespace-wide events."},"only_warnings":{"type":"boolean","description":"Return only Warning events (default false)."},"limit":{"type":"integer","description":"Maximum events returned (1-500, default 200)."},"provider":{"type":"string","enum":["kubernetes"],"description":"Target runtime provider (kubernetes only)."}}}"#,
+    )?
     let read_only = mcp.Tool.Annotations {
         read_only_hint: .Some(true),
         destructive_hint: .Some(false),
@@ -74,6 +93,7 @@ priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
             mcp.Tool.new("list_workloads", "List Docker containers or Kubernetes pods with state, readiness, restarts, and ports (read-only).", list_schema.clone()).with_annotations(read_only.clone()),
             mcp.Tool.new("inspect_workload", "Inspect container or pod config, mounts, executable entrypoint, and env variable names only (read-only).", move inspect_schema).with_annotations(read_only.clone()),
             mcp.Tool.new("tail_logs", "Fetch recent parsed log lines (max 500, untrusted runtime text) for a container or pod (read-only).", move logs_schema).with_annotations(read_only.clone()),
+            mcp.Tool.new("list_events", "List Kubernetes cluster, namespace, or pod Warning/Normal events (untrusted runtime text, read-only).", move events_schema).with_annotations(read_only.clone()),
             mcp.Tool.new("diagnose_unhealthy", "Find crashing, restarting, OOMKilled, ImagePullBackOff, or unhealthy workloads (read-only).", list_schema.clone()).with_annotations(read_only.clone()),
             mcp.Tool.new("get_topology", "Build the scoped service dependency topology graph across workloads (read-only).", move list_schema).with_annotations(move read_only),
         ],
@@ -94,6 +114,28 @@ pub fn filter_log_lines(lines: [domain.LogLine], only_errors: bool) -> Vec<domai
         out.push(line.clone())
     }
     move out
+}
+
+priv fn check_unknown_object_keys(raw_json: str, allowed: [str]) -> Option<str> {
+    let parsed = try std.json.decode<Map<str, std.json.Value>>(raw_json)
+    match move parsed {
+        .Ok(entries) => {
+            for k in entries.keys_view() {
+                let is_ok = for a in allowed {
+                    if a == k {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !is_ok {
+                    return .Some(k.clone())
+                }
+            }
+            .None
+        },
+        .Err(_) => .None,
+    }
 }
 
 priv fn resolve_provider(requested: str, bound_provider: str, allow_all: bool) -> Option<bool> {
@@ -206,6 +248,69 @@ pub fn dispatch_mcp_tool_text(
                     .Ok(lines) => (false, std.json.encode(filter_log_lines(lines, args.only_errors))),
                     .Err(err) => (true, "$err"),
                 }
+            }
+        },
+        "list_events" => {
+            if check_unknown_object_keys(raw_args, ["id", "namespace", "only_warnings", "limit", "provider"]) is .Some(bad_key) {
+                return (true, "unknown argument '$bad_key' for list_events")
+            }
+            let args = match try std.json.decode<ListEventsArgs>(raw_args) {
+                .Ok(a) => a,
+                .Err(bad) => return (true, bad.format()),
+            }
+            let is_k8s = match resolve_provider(args.provider, bound_provider, allow_all_providers) {
+                .Some(b) => b,
+                .None => return (true, "provider '${args.provider}' rejected (bound to '$bound_provider')"),
+            }
+            if !is_k8s {
+                return (true, "list_events is only supported on the kubernetes provider")
+            }
+            let raw_id = match args.id {
+                .Some(v) if v.is_empty() => return (true, "list_events: id cannot be empty"),
+                .Some(v) => v,
+                .None => "",
+            }
+            let raw_ns = match args.ns {
+                .Some(v) if v.is_empty() => return (true, "list_events: namespace cannot be empty"),
+                .Some(v) => v,
+                .None => "",
+            }
+            let scope = match try kube.resolve_event_scope(raw_id, raw_ns) {
+                .Ok(sc) => sc,
+                .Err(err) => return (true, "$err"),
+            }
+            let (pod_opt, scoped_ns) = scope
+            let fetched = match pod_opt {
+                .Some(pod_ref) => try kube.list_pod_events(pod_ref),
+                .None => try kube.list_events(scoped_ns),
+            }
+            let cap = if args.limit == 0u64 {
+                200u64
+            } else if args.limit > 500u64 {
+                500u64
+            } else {
+                args.limit
+            }
+            match move fetched {
+                .Ok(raw_events) => {
+                    let out: Vec<domain.RuntimeEvent> = []
+                    let total_matched: u64 = 0u64
+                    for ev in raw_events {
+                        if !args.only_warnings || ev.severity == domain.EventSeverity.Warning {
+                            total_matched += 1u64
+                            if out.len() < cap {
+                                out.push(ev.clone())
+                            }
+                        }
+                    }
+                    let page = EventsPage {
+                        truncated: total_matched > out.len(),
+                        total_matched,
+                        events: move out,
+                    }
+                    (false, std.json.encode(page))
+                },
+                .Err(err) => (true, "$err"),
             }
         },
         "diagnose_unhealthy" => {

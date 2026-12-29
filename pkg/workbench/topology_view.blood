@@ -24,18 +24,12 @@ priv fn card_width() -> f32 {
     TOPO_LANE_W - TOPO_LANE_PAD_X * 2.0
 }
 
-priv fn node_matches_filters(s: State, n: domain.TopoNode) -> bool {
-    let stack_ok = match s.selected_stack {
-        .All => true,
-        .Named { name } => n.stack == name,
+priv fn visible_id_set(visible: [domain.Workload]) -> Map<str, bool> {
+    let ids: Map<str, bool> = std.Map.new()
+    for w in visible {
+        ids.insert(w.id.clone(), true)
     }
-    if !stack_ok {
-        return false
-    }
-    if s.filter_mode == FilterMode.Unhealthy && !n.is_unhealthy {
-        return false
-    }
-    true
+    move ids
 }
 
 priv fn layout_for_id(layouts: [NodeLayout], nodes: [domain.TopoNode], id: str) -> Option<NodeLayout> {
@@ -386,6 +380,7 @@ priv fn draw_topo_column(
 }
 
 pub fn draw_topology(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let visible_ids = visible_id_set(visible_workloads(s))
     let edge_ixs: Vec<u64> = []
     let svc_ixs: Vec<u64> = []
     let data_ixs: Vec<u64> = []
@@ -394,7 +389,7 @@ pub fn draw_topology(s: State, p: Palette, mut v: ui.View<Msg>) {
     let base_y = TOPO_PAD_Y + TOPO_LANE_PAD_TOP + TOPO_HEADER_H
     for i in 0..s.topology.nodes.len() {
         let n = s.topology.nodes[i]
-        if !node_matches_filters(s, n) {
+        if visible_ids.lookup(n.workload_id) is .None {
             continue
         }
         match n.tier {

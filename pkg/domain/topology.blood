@@ -239,57 +239,101 @@ priv fn split_kube_dns_host(host: str) -> Option<(str, str)> {
     }
 }
 
-priv fn shares_docker_network(a: Workload, b: Workload) -> bool {
-    for na in a.networks {
-        if na.is_node_placement || na.network_name.is_empty() || na.network_name == "bridge" {
-            continue
-        }
-        for nb in b.networks {
-            if !nb.is_node_placement && na.network_name == nb.network_name {
-                return true
-            }
-        }
+priv fn push_bucket_idx(
+    mut key_map: Map<str, u64>,
+    mut buckets: Vec<Vec<u64>>,
+    key: str,
+    idx: u64,
+) {
+    if key.is_empty() {
+        return
     }
-    false
+    match key_map.lookup(key) {
+        .Some(bucket_ix) => {
+            buckets[bucket_ix].push(idx)
+        },
+        .None => {
+            let bucket_ix = buckets.len()
+            let bucket: Vec<u64> = [idx]
+            buckets.push(move bucket)
+            key_map.insert(key.clone(), bucket_ix)
+        },
+    }
 }
 
-priv fn same_stack(a: Workload, b: Workload) -> bool {
-    match (a.stack, b.stack) {
-        (.Some(sa), .Some(sb)) => !sa.is_empty() && sa == sb,
-        _ => false,
+priv fn collect_workload_tokens(w: Workload) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let seen: Map<str, bool> = std.Map.new()
+    let name_tok = ascii_lower(w.name)
+    if !name_tok.is_empty() {
+        seen.insert(name_tok.clone(), true)
+        tokens.push(name_tok)
     }
-}
-
-priv fn workload_matches_host_token(w: Workload, host: str) -> bool {
-    if ascii_lower(w.name) == host {
-        return true
-    }
-    if w.service_name is .Some(svc) && ascii_lower(svc) == host {
-        return true
+    if w.service_name is .Some(svc) {
+        let svc_tok = ascii_lower(svc)
+        if !svc_tok.is_empty() && seen.lookup(svc_tok) is .None {
+            seen.insert(svc_tok.clone(), true)
+            tokens.push(svc_tok)
+        }
     }
     for net in w.networks {
         for alias in net.aliases {
-            if ascii_lower(alias) == host {
-                return true
+            let a_tok = ascii_lower(alias)
+            if !a_tok.is_empty() && seen.lookup(a_tok) is .None {
+                seen.insert(a_tok.clone(), true)
+                tokens.push(a_tok)
             }
         }
     }
-    false
+    move tokens
 }
 
-priv fn edge_exists(edges: [TopoEdge], from_id: str, to_id: str) -> bool {
-    for e in edges {
-        if e.from_id == from_id && e.to_id == to_id {
-            return true
+pub fn topo_lane_order(g: TopologyGraph) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in g.nodes {
+        if n.tier == TopoTier.Edge {
+            out.push(n.workload_id.clone())
         }
     }
-    false
+    for n in g.nodes {
+        if n.tier == TopoTier.Service {
+            out.push(n.workload_id.clone())
+        }
+    }
+    for n in g.nodes {
+        if n.tier == TopoTier.Data {
+            out.push(n.workload_id.clone())
+        }
+    }
+    move out
 }
 
 pub fn build_topology(details: [WorkloadDetail]) -> TopologyGraph {
     let nodes: Vec<TopoNode> = []
-    for d in details {
+    let stack_map: Map<str, u64> = std.Map.new()
+    let stack_buckets: Vec<Vec<u64>> = []
+    let net_map: Map<str, u64> = std.Map.new()
+    let net_buckets: Vec<Vec<u64>> = []
+
+    for idx in 0..details.len() {
+        let d = details[idx]
         let w = d.workload
+        let tokens = collect_workload_tokens(w)
+        if w.stack is .Some(st) && !st.is_empty() {
+            let st_low = ascii_lower(st)
+            for tok in tokens {
+                push_bucket_idx(mut stack_map, mut stack_buckets, "$st_low|$tok", idx)
+            }
+        }
+        for net in w.networks {
+            if net.is_node_placement || net.network_name.is_empty() || net.network_name == "bridge" {
+                continue
+            }
+            let net_low = ascii_lower(net.network_name)
+            for tok in tokens {
+                push_bucket_idx(mut net_map, mut net_buckets, "$net_low|$tok", idx)
+            }
+        }
         let stack_name = match w.stack {
             .Some(s) if !s.is_empty() => s.clone(),
             _ => "standalone",
@@ -321,6 +365,7 @@ pub fn build_topology(details: [WorkloadDetail]) -> TopologyGraph {
     nodes.sort_by { a, b => a.name.cmp(b.name) }
 
     let edges: Vec<TopoEdge> = []
+    let seen_edges: Map<str, bool> = std.Map.new()
 
     for src in details {
         let src_w = src.workload
@@ -328,33 +373,78 @@ pub fn build_topology(details: [WorkloadDetail]) -> TopologyGraph {
             let (key, raw_val) = split_env_entry(env_entry)
             if extract_host_from_env(key, raw_val) is .Some(host) {
                 let kube_target = split_kube_dns_host(host)
-                for dst in details {
-                    let dst_w = dst.workload
-                    if src_w.id == dst_w.id || edge_exists(edges, src_w.id, dst_w.id) {
-                        continue
-                    }
-                    let matched = match kube_target {
-                        .Some((svc_name, target_ns)) => {
-                            let ns_ok = match dst_w.stack {
-                                .Some(ns) => ascii_lower(ns) == target_ns,
-                                .None => false,
+                match kube_target {
+                    .Some((svc_name, target_ns)) => {
+                        let skey = "$target_ns|$svc_name"
+                        if stack_map.lookup(skey) is .Some(bix) {
+                            for dst_idx in stack_buckets[bix] {
+                                let dst_w = details[dst_idx].workload
+                                if src_w.id == dst_w.id {
+                                    continue
+                                }
+                                let edge_key = "${src_w.id}->${dst_w.id}"
+                                if seen_edges.lookup(edge_key) is .None {
+                                    seen_edges.insert(edge_key, true)
+                                    edges.push(TopoEdge {
+                                        from_id: src_w.id.clone(),
+                                        to_id: dst_w.id.clone(),
+                                        kind: .Dependency,
+                                        label: key.clone(),
+                                        unhealthy: is_workload_unhealthy(dst_w),
+                                    })
+                                }
                             }
-                            ns_ok && workload_matches_host_token(dst_w, svc_name)
-                        },
-                        .None => {
-                            let scoped = shares_docker_network(src_w, dst_w) || same_stack(src_w, dst_w)
-                            scoped && workload_matches_host_token(dst_w, host)
-                        },
-                    }
-                    if matched {
-                        edges.push(TopoEdge {
-                            from_id: src_w.id.clone(),
-                            to_id: dst_w.id.clone(),
-                            kind: .Dependency,
-                            label: key.clone(),
-                            unhealthy: is_workload_unhealthy(dst_w),
-                        })
-                    }
+                        }
+                    },
+                    .None => {
+                        if src_w.stack is .Some(st) && !st.is_empty() {
+                            let skey = "${ascii_lower(st)}|$host"
+                            if stack_map.lookup(skey) is .Some(bix) {
+                                for dst_idx in stack_buckets[bix] {
+                                    let dst_w = details[dst_idx].workload
+                                    if src_w.id == dst_w.id {
+                                        continue
+                                    }
+                                    let edge_key = "${src_w.id}->${dst_w.id}"
+                                    if seen_edges.lookup(edge_key) is .None {
+                                        seen_edges.insert(edge_key, true)
+                                        edges.push(TopoEdge {
+                                            from_id: src_w.id.clone(),
+                                            to_id: dst_w.id.clone(),
+                                            kind: .Dependency,
+                                            label: key.clone(),
+                                            unhealthy: is_workload_unhealthy(dst_w),
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                        for net in src_w.networks {
+                            if net.is_node_placement || net.network_name.is_empty() || net.network_name == "bridge" {
+                                continue
+                            }
+                            let nkey = "${ascii_lower(net.network_name)}|$host"
+                            if net_map.lookup(nkey) is .Some(bix) {
+                                for dst_idx in net_buckets[bix] {
+                                    let dst_w = details[dst_idx].workload
+                                    if src_w.id == dst_w.id {
+                                        continue
+                                    }
+                                    let edge_key = "${src_w.id}->${dst_w.id}"
+                                    if seen_edges.lookup(edge_key) is .None {
+                                        seen_edges.insert(edge_key, true)
+                                        edges.push(TopoEdge {
+                                            from_id: src_w.id.clone(),
+                                            to_id: dst_w.id.clone(),
+                                            kind: .Dependency,
+                                            label: key.clone(),
+                                            unhealthy: is_workload_unhealthy(dst_w),
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                    },
                 }
             }
         }

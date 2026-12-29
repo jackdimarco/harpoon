@@ -114,3 +114,92 @@ test "toggling Topology map lazily loads Docker graph and clicking a node update
         assert !s.logs.is_empty()
     }
 }
+
+test "live search focus does not steal typed shortcut letters and Escape clears search" {
+    provide { docker.Transport.Sim, kube.Transport.Sim } {
+        let s = State.load(true, .Docker, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
+        let scene = ui.Scene.open<Msg>(128, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+        scene.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: '/' }, mods: ui.Mods {} }, draw, update)
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+        let chars: Vec<u32> = ['p', 'o', 's', 't', 'g', 'r', 'e', 's']
+        for ch in chars {
+            scene.input_with(mut s, .Key { key: ui.KeyIn.Char { ch }, mods: ui.Mods {} }, draw, update)
+        }
+        assert s.search_query == "postgres"
+        assert s.provider == ProviderKind.Docker
+        assert s.main_view == MainView.List
+        assert visible_workloads(s).len() == 1u64
+
+        scene.input_with(mut s, .Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, draw, update)
+        assert s.search_query.is_empty()
+        assert visible_workloads(s).len() == 5u64
+    }
+}
+
+test "Kubernetes Events tab, multi-container switcher, log order, and generation-guarded auto-refresh" {
+    provide { docker.Transport.Sim, kube.Transport.Sim } {
+        let s = State.load(true, .Kubernetes, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
+        let scene = ui.Scene.open<Msg>(128, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+        assert !s.logs_newest_first
+        let oldest_first_top = filtered_logs(s)[0].text.clone()
+        scene.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: 'n' }, mods: ui.Mods {} }, draw, update)
+        assert s.logs_newest_first
+        assert filtered_logs(s)[0].text != oldest_first_top
+
+        scene.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: '3' }, mods: ui.Mods {} }, draw, update)
+        assert s.bottom_tab == BottomTab.Events
+        assert !s.events.is_empty()
+        assert domain.count_warning_events(s.events) >= 1u64
+
+        scene.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: '1' }, mods: ui.Mods {} }, draw, update)
+        scene.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: 'j' }, mods: ui.Mods {} }, draw, update)
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let sel = selected_workload(s)
+        assert sel is .Some(_)
+        if sel is .Some(w) {
+            assert w.name == "checkout-api-7f9b8c-xk2p9"
+            assert w.containers.len() == 2u64
+        }
+        let init_btn = ui.key("root").child("main").child("bottom").child("tabbar").child("seg_containers").child("ctr_0")
+        scene.input_with(mut s, .Activate { id: init_btn }, draw, update)
+        assert s.selected_container == "db-migrate"
+        assert !s.logs.is_empty()
+        assert s.logs[0].text.contains("schema migrations")
+
+        let cmds1 = update(mut s, .ToggleAutoRefresh, ui.Cmds.new<Msg>())
+        assert s.auto_refresh
+        let gen1 = s.auto_refresh_gen
+        assert cmds1.len() == 1u64
+        let _ = update(mut s, .ToggleAutoRefresh, ui.Cmds.new<Msg>())
+        let _ = update(mut s, .ToggleAutoRefresh, ui.Cmds.new<Msg>())
+        let stale_cmds = update(mut s, .AutoRefreshTick(gen1), ui.Cmds.new<Msg>())
+        assert stale_cmds.is_empty()
+
+        let _ = update(mut s, .RestartSelected, ui.Cmds.new<Msg>())
+        assert s.confirm_recreate
+        assert s.confirm_recreate_uid == "11111111-1111-4111-8111-111111111111"
+        let live_gen = s.auto_refresh_gen
+        let tick_while_armed = update(mut s, .AutoRefreshTick(live_gen), ui.Cmds.new<Msg>())
+        assert s.confirm_recreate
+        assert tick_while_armed.len() == 1u64
+
+        scene.input_with(mut s, .Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, draw, update)
+        assert !s.confirm_recreate
+        assert s.confirm_recreate_uid.is_empty()
+
+        scene.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: 'k' }, mods: ui.Mods {} }, draw, update)
+        assert s.selected_container != "db-migrate"
+
+        let _ = update(mut s, .SetMainView(.Topology), ui.Cmds.new<Msg>())
+        let _ = update(mut s, .SetSearch("ghcr.io"), ui.Cmds.new<Msg>())
+        assert visible_workloads(s).len() == 4u64
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+}

@@ -153,3 +153,19 @@ pub fn format_topology(graph: domain.TopologyGraph) -> str {
     }
     try { out.to_str()? } catch { std.Malformed { .. } => "<format error>\n" }
 }
+
+pub fn format_events(events: [domain.RuntimeEvent]) -> str {
+    if events.is_empty() {
+        return "No events found.\n"
+    }
+    let out = std.bytes.Bytes.new()
+    for ev in events {
+        let sev = match ev.severity {
+            .Warning => "WARN",
+            .Normal => "INFO",
+        }
+        let ts = if ev.last_seen.is_empty() { "-" } else { ev.last_seen.clone() }
+        out.push_str("[$sev] $ts  ${ev.object_ref}  ${ev.reason} (x${ev.count}): ${ev.message}\n")
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "<format error>\n" }
+}

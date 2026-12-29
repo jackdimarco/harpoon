@@ -103,3 +103,14 @@ test "validate_container_ref rejects path injection and decode handles null json
     assert items[0].exit_code == .Some(143i64)
     assert !domain.is_workload_unhealthy(items[0])
 }
+
+test "docker log and error decoders strip ANSI escapes from timestamp prefixes and messages" {
+    let raw = std.bytes.of_str("2026-12-29T18:00:00\x1b[31mZ\x1b[0m \x1b[33mwarn\x1b[0m\n")
+    let lines = decode_log_frames(raw)
+    assert lines.len() == 1u64
+    assert lines[0].timestamp == .Some("2026-12-29T18:00:00Z")
+    assert lines[0].text == "warn"
+
+    let err_msg = decode_api_error_message(std.bytes.of_str(r#"{"message":"\u001b[31mboom\u001b[0m\nline2"}"#))
+    assert err_msg == "boom line2"
+}

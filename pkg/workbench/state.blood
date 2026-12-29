@@ -16,6 +16,7 @@ pub enum MainView {
 pub enum BottomTab {
     Logs,
     Inspect,
+    Events,
 }
 
 @derive(Copy, Eq, Show)
@@ -30,7 +31,7 @@ pub enum StackFilter {
     Named { name: str },
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum Msg {
     SwitchProvider(ProviderKind),
     ToggleProvider,
@@ -40,17 +41,28 @@ pub enum Msg {
     SelectStack(u64),
     SelectWorkload(u64),
     SelectTopoNode(u64),
+    SelectContainer(u64),
     NextWorkload,
     PrevWorkload,
     SetFilter(FilterMode),
+    SetSearch(str),
+    FocusSearch,
+    ClearSearch,
     SetBottomTab(BottomTab),
     ToggleErrorsOnly,
+    ToggleLogOrder,
+    ToggleAutoRefresh,
+    AutoRefreshTick(u64),
     StartSelected,
     StopSelected,
     RestartSelected,
     CancelConfirm,
     Refresh,
     Quit,
+}
+
+pub fn search_field_id() -> ui.Id {
+    ui.key("root").child("main").child("topbar").child("search_input")
 }
 
 pub struct State {
@@ -66,13 +78,23 @@ pub struct State {
     pub topo_loaded: bool,
     pub selected_stack: StackFilter,
     pub filter_mode: FilterMode,
+    pub search_query: str,
     pub selected_id: str,
+    pub selected_uid: str,
+    pub selected_container: str,
     pub selected_detail: Option<domain.WorkloadDetail>,
     pub logs: Vec<domain.LogLine>,
     pub logs_error: str,
+    pub logs_newest_first: bool,
+    pub events: Vec<domain.RuntimeEvent>,
+    pub events_error: str,
     pub bottom_tab: BottomTab,
     pub errors_only: bool,
+    pub auto_refresh: bool,
+    pub auto_refresh_gen: u64,
     pub confirm_recreate: bool,
+    pub confirm_recreate_id: str,
+    pub confirm_recreate_uid: str,
     pub status_banner: str,
     pub issue_count: u64,
 }
@@ -111,14 +133,15 @@ pub fn scoped_unhealthy_count(s: State) -> u64 {
 
 pub fn visible_workloads(s: State) -> Vec<domain.Workload> {
     let base = scoped_workloads(s)
-    if s.filter_mode == FilterMode.All {
-        return move base
-    }
     let filtered: Vec<domain.Workload> = []
     for w in base {
-        if domain.is_workload_unhealthy(w) {
-            filtered.push(w.clone())
+        if s.filter_mode == FilterMode.Unhealthy && !domain.is_workload_unhealthy(w) {
+            continue
         }
+        if !domain.workload_matches_query(w, s.search_query) {
+            continue
+        }
+        filtered.push(w.clone())
     }
     move filtered
 }
@@ -131,14 +154,14 @@ pub fn is_error_log_line(line: domain.LogLine) -> bool {
 }
 
 pub fn filtered_logs(s: State) -> Vec<domain.LogLine> {
-    if !s.errors_only {
-        return s.logs.clone()
-    }
     let out: Vec<domain.LogLine> = []
     for line in s.logs {
-        if is_error_log_line(line) {
+        if !s.errors_only || is_error_log_line(line) {
             out.push(line.clone())
         }
+    }
+    if s.logs_newest_first {
+        out.reverse()
     }
     move out
 }
@@ -155,16 +178,29 @@ pub fn selected_workload(s: State) -> Option<domain.Workload> {
     .None
 }
 
-pub fn load_selected_details(mut s: State) needs { docker.Transport, kube.Transport } {
+priv fn disarm_recreate(mut s: State) {
     s.confirm_recreate = false
+    s.confirm_recreate_id = ""
+    s.confirm_recreate_uid = ""
+}
+
+pub fn load_selected_details(mut s: State) needs { docker.Transport, kube.Transport } {
+    disarm_recreate(mut s)
     if s.selected_id.is_empty() {
+        s.selected_uid = ""
+        s.selected_container = ""
         s.selected_detail = .None
         s.logs = []
         s.logs_error = ""
+        s.events = []
+        s.events_error = ""
         return
     }
     match s.provider {
         .Docker => {
+            s.selected_container = ""
+            s.events = []
+            s.events_error = ""
             match try docker.inspect_workload(s.selected_id, true) {
                 .Ok(d) => s.selected_detail = .Some(move d),
                 .Err(_) => s.selected_detail = .None,
@@ -181,10 +217,20 @@ pub fn load_selected_details(mut s: State) needs { docker.Transport, kube.Transp
             }
         },
         .Kubernetes => {
-            let container = match selected_workload(s) {
-                .Some(w) => w.primary_container.clone(),
-                .None => "",
+            let (container, pod_uid) = match selected_workload(s) {
+                .Some(w) => {
+                    let uid_changed = !s.selected_uid.is_empty() && !w.uid.is_empty() && s.selected_uid != w.uid
+                    let c = if !uid_changed && !s.selected_container.is_empty() && w.containers.contains(s.selected_container) {
+                        s.selected_container.clone()
+                    } else {
+                        w.primary_container.clone()
+                    }
+                    (c, w.uid.clone())
+                },
+                .None => ("", ""),
             }
+            s.selected_uid = pod_uid.clone()
+            s.selected_container = container.clone()
             match try kube.inspect_workload(s.selected_id, true) {
                 .Ok(d) => s.selected_detail = .Some(move d),
                 .Err(_) => s.selected_detail = .None,
@@ -197,6 +243,16 @@ pub fn load_selected_details(mut s: State) needs { docker.Transport, kube.Transp
                 .Err(err) => {
                     s.logs = []
                     s.logs_error = "Failed to load pod logs: $err"
+                },
+            }
+            match try kube.list_pod_events_with_uid(s.selected_id, pod_uid) {
+                .Ok(evs) => {
+                    s.events = move evs
+                    s.events_error = ""
+                },
+                .Err(err) => {
+                    s.events = []
+                    s.events_error = "Failed to load pod events: $err"
                 },
             }
         },
@@ -257,6 +313,7 @@ priv fn apply_loaded_workloads(
         false
     }
     if !still_present {
+        s.selected_container = ""
         if !visible.is_empty() {
             let chosen = visible[0].id.clone()
             for w in visible {
@@ -296,11 +353,15 @@ priv fn clear_on_disconnect(mut s: State, msg: str) {
     s.topology = domain.TopologyGraph { nodes: [], edges: [] }
     s.topo_loaded = false
     s.selected_id = ""
+    s.selected_uid = ""
+    s.selected_container = ""
     s.selected_detail = .None
     s.logs = []
     s.logs_error = ""
+    s.events = []
+    s.events_error = ""
     s.issue_count = 0u64
-    s.confirm_recreate = false
+    disarm_recreate(mut s)
     s.status_banner = msg.clone()
 }
 
@@ -347,13 +408,23 @@ pub fn State.load(
         topo_loaded: false,
         selected_stack: .All,
         filter_mode: .All,
+        search_query: "",
         selected_id: "",
+        selected_uid: "",
+        selected_container: "",
         selected_detail: .None,
         logs: [],
         logs_error: "",
+        logs_newest_first: false,
+        events: [],
+        events_error: "",
         bottom_tab: .Logs,
         errors_only: false,
+        auto_refresh: false,
+        auto_refresh_gen: 0u64,
         confirm_recreate: false,
+        confirm_recreate_id: "",
+        confirm_recreate_uid: "",
         status_banner: "Connecting...",
         issue_count: 0u64,
     }
@@ -365,6 +436,7 @@ priv fn ensure_visible_selection(mut s: State) needs { docker.Transport, kube.Tr
     let visible = visible_workloads(s)
     if visible.is_empty() {
         s.selected_id = ""
+        s.selected_container = ""
         load_selected_details(mut s)
         return
     }
@@ -374,6 +446,7 @@ priv fn ensure_visible_selection(mut s: State) needs { docker.Transport, kube.Tr
         }
     }
     s.selected_id = visible[0].id.clone()
+    s.selected_container = ""
     load_selected_details(mut s)
 }
 
@@ -382,19 +455,37 @@ priv fn step_selection(mut s: State, delta: i64) needs { docker.Transport, kube.
     if visible.is_empty() {
         return
     }
+    let ordered_ids: Vec<str> = []
+    if s.main_view == MainView.Topology && !s.topology.nodes.is_empty() {
+        let lane_ids = domain.topo_lane_order(s.topology)
+        for id in lane_ids {
+            for w in visible {
+                if w.id == id {
+                    ordered_ids.push(id.clone())
+                    break
+                }
+            }
+        }
+    }
+    if ordered_ids.is_empty() {
+        for w in visible {
+            ordered_ids.push(w.id.clone())
+        }
+    }
     let idx: u64 = 0
-    for i in 0..visible.len() {
-        if visible[i].id == s.selected_id {
+    for i in 0..ordered_ids.len() {
+        if ordered_ids[i] == s.selected_id {
             idx = i
         }
     }
     let next_idx = if delta > 0 {
-        if idx + 1 < visible.len() { idx + 1 } else { idx }
+        if idx + 1 < ordered_ids.len() { idx + 1 } else { idx }
     } else {
         if idx > 0 { idx - 1 } else { 0u64 }
     }
-    if visible[next_idx].id != s.selected_id {
-        s.selected_id = visible[next_idx].id.clone()
+    if ordered_ids[next_idx] != s.selected_id {
+        s.selected_id = ordered_ids[next_idx].clone()
+        s.selected_container = ""
         load_selected_details(mut s)
     }
 }
@@ -406,9 +497,15 @@ priv fn switch_provider_to(mut s: State, next: ProviderKind) needs { docker.Tran
     s.provider = next
     s.selected_stack = .All
     s.filter_mode = .All
+    s.search_query = ""
     s.selected_id = ""
+    s.selected_uid = ""
+    s.selected_container = ""
     s.errors_only = false
-    s.confirm_recreate = false
+    if next == ProviderKind.Docker && s.bottom_tab == BottomTab.Events {
+        s.bottom_tab = BottomTab.Logs
+    }
+    disarm_recreate(mut s)
     s.topo_loaded = false
     refresh_all(mut s)
 }
@@ -454,13 +551,26 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
             let visible = visible_workloads(s)
             if ix < visible.len() {
                 s.selected_id = visible[ix].id.clone()
+                s.selected_container = ""
                 load_selected_details(mut s)
             }
         },
         .SelectTopoNode(ix) => {
             if ix < s.topology.nodes.len() {
                 s.selected_id = s.topology.nodes[ix].workload_id.clone()
+                s.selected_container = ""
                 load_selected_details(mut s)
+            }
+        },
+        .SelectContainer(ix) => {
+            if s.provider == ProviderKind.Kubernetes {
+                if selected_workload(s) is .Some(w) && ix < w.containers.len() {
+                    let chosen = w.containers[ix].clone()
+                    if chosen != s.selected_container {
+                        s.selected_container = chosen
+                        load_selected_details(mut s)
+                    }
+                }
             }
         },
         .NextWorkload => step_selection(mut s, 1i64),
@@ -469,14 +579,57 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
             s.filter_mode = mode
             ensure_visible_selection(mut s)
         },
+        .SetSearch(query) => {
+            s.search_query = move query
+            ensure_visible_selection(mut s)
+        },
+        .FocusSearch => {
+            cmds.focus(search_field_id())
+        },
+        .ClearSearch => {
+            s.search_query = ""
+            cmds.focus(ui.Id.none())
+            ensure_visible_selection(mut s)
+        },
         .SetBottomTab(tab) => {
-            s.bottom_tab = tab
+            if tab == BottomTab.Events && s.provider == ProviderKind.Docker {
+                s.bottom_tab = BottomTab.Logs
+            } else {
+                s.bottom_tab = tab
+            }
         },
         .ToggleErrorsOnly => {
             s.errors_only = !s.errors_only
         },
+        .ToggleLogOrder => {
+            s.logs_newest_first = !s.logs_newest_first
+        },
+        .ToggleAutoRefresh => {
+            s.auto_refresh = !s.auto_refresh
+            s.auto_refresh_gen += 1u64
+            let gen = s.auto_refresh_gen
+            if s.auto_refresh {
+                s.status_banner = "Auto-refresh enabled (every 5s)"
+                cmds.after(std.time.seconds(5i64), .AutoRefreshTick(gen))
+            } else {
+                s.status_banner = "Auto-refresh paused"
+            }
+        },
+        .AutoRefreshTick(gen) => {
+            if s.auto_refresh && gen == s.auto_refresh_gen {
+                if !s.confirm_recreate {
+                    refresh_all(mut s)
+                }
+                cmds.after(std.time.seconds(5i64), .AutoRefreshTick(gen))
+            }
+        },
         .CancelConfirm => {
-            s.confirm_recreate = false
+            disarm_recreate(mut s)
+            cmds.focus(ui.Id.none())
+            if !s.search_query.is_empty() {
+                s.search_query = ""
+                ensure_visible_selection(mut s)
+            }
         },
         .StartSelected => {
             if s.provider == ProviderKind.Docker {
@@ -519,12 +672,17 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                     .Kubernetes => {
                         if w.managed_by is .None {
                             s.status_banner = "Refused: ${w.name} has no controller ownerReferences"
-                        } else if !s.confirm_recreate {
+                        } else if w.uid.is_empty() {
+                            s.status_banner = "Refused: ${w.name} is missing metadata.uid for safe deletion"
+                        } else if !s.confirm_recreate || s.confirm_recreate_id != w.id || s.confirm_recreate_uid != w.uid {
                             s.confirm_recreate = true
-                            s.status_banner = "Click 'Confirm Delete' to delete managed pod ${w.name} (Esc to cancel)"
+                            s.confirm_recreate_id = w.id.clone()
+                            s.confirm_recreate_uid = w.uid.clone()
+                            s.status_banner = "Click 'Confirm Delete?' to delete managed pod ${w.name} (Esc to cancel)"
                         } else {
-                            s.confirm_recreate = false
-                            match try kube.restart_workload(w.id) {
+                            let expected_uid = s.confirm_recreate_uid.clone()
+                            disarm_recreate(mut s)
+                            match try kube.restart_workload_with_uid(w.id, expected_uid) {
                                 .Ok(_) => {
                                     refresh_all(mut s)
                                     s.status_banner = "Deleted managed pod ${w.name} for controller recreation"
@@ -537,7 +695,7 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
             }
         },
         .Refresh => {
-            s.confirm_recreate = false
+            disarm_recreate(mut s)
             refresh_all(mut s)
         },
         .Quit => {

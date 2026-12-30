@@ -723,13 +723,13 @@ priv fn draw_bottom_pane(s: State, p: Palette, mut v: ui.View<Msg>) {
         focus_for: log_search_field_id(),
     })
     let log_search_spec = ui.FieldSpec {
-        w: ui.Sizing.Fixed { pt: 144.0 },
+        w: ui.Sizing.Fixed { pt: 118.0 },
         h: ui.Sizing.Fixed { pt: 26.0 },
         style: log_search_st,
     }
 
     v.col("bottom", ui.Box { h: .Fixed { pt: 300.0 }, style: pane_st }) { mut v =>
-        v.row("tabbar", ui.Box { h: .Hug, gap: 8.0, align: .Center, style: tabbar_st }) { mut v =>
+        v.row("tabbar", ui.Box { h: .Hug, gap: 6.0, align: .Center, style: tabbar_st }) { mut v =>
             v.row("seg_tabs", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: seg_st }) { mut v =>
                 draw_seg_item(p, mut v, "tab_logs", "Logs (${shown_logs.len()})", s.bottom_tab == BottomTab.Logs, .SetBottomTab(.Logs))
                 draw_seg_item(p, mut v, "tab_inspect", "Inspect", s.bottom_tab == BottomTab.Inspect, .SetBottomTab(.Inspect))
@@ -752,7 +752,7 @@ priv fn draw_bottom_pane(s: State, p: Palette, mut v: ui.View<Msg>) {
                     false,
                     .ToggleLogFollow,
                 )
-                v.field("log_search_input", "Grep logs... (g)", s.log_query, log_search_spec, { move next => .SetLogQuery(move next) })
+                v.field("log_search_input", "Grep... (g)", s.log_query, log_search_spec, { move next => .SetLogQuery(move next) })
                 if !s.log_query.is_empty() {
                     draw_btn(p, mut v, "btn_clear_log_q", "Clear", .Ghost, false, .ClearLogSearch)
                 }
@@ -795,7 +795,7 @@ priv fn draw_bottom_pane(s: State, p: Palette, mut v: ui.View<Msg>) {
                 } else {
                     "${w.name} (${w.short_id})"
                 }
-                v.text("active_name", tag, sel_mono)
+                v.text("active_name", truncate_middle_label(tag, 32u64), sel_mono)
             }
         }
 

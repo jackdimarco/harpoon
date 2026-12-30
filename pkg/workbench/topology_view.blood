@@ -233,39 +233,57 @@ priv fn paint_topology_wires(
     }
 }
 
+priv const MAX_SUMMARY_REFS: u64 = 4u64
+
+priv fn format_capped_refs(prefix: str, shown: Vec<str>, total: u64) -> str {
+    let base = std.text.join(shown, ", ")
+    if total > shown.len() {
+        let extra = total - shown.len()
+        "$prefix: $base (+$extra more)"
+    } else {
+        "$prefix: $base"
+    }
+}
+
 priv fn selected_connections_summary(s: State, edges: [domain.TopoEdge]) -> str {
     if s.selected_id.is_empty() {
         return "Click any node to spotlight upstream and downstream config references"
     }
+    let name_by_id: Map<str, str> = std.Map.new()
+    for n in s.topology.nodes {
+        name_by_id.insert(n.workload_id.clone(), n.name.clone())
+    }
     let ins: Vec<str> = []
     let outs: Vec<str> = []
+    let in_total: u64 = 0u64
+    let out_total: u64 = 0u64
     for e in edges {
         if e.to_id == s.selected_id {
-            for n in s.topology.nodes {
-                if n.workload_id == e.from_id {
-                    ins.push("${n.name} (${e.label})")
-                    break
+            if name_by_id.lookup(e.from_id) is .Some(nm) {
+                in_total += 1u64
+                if ins.len() < MAX_SUMMARY_REFS {
+                    ins.push("$nm (${e.label})")
                 }
             }
         }
         if e.from_id == s.selected_id {
-            for n in s.topology.nodes {
-                if n.workload_id == e.to_id {
-                    outs.push("${n.name} (${e.label})")
-                    break
+            if name_by_id.lookup(e.to_id) is .Some(nm) {
+                out_total += 1u64
+                if outs.len() < MAX_SUMMARY_REFS {
+                    outs.push("$nm (${e.label})")
                 }
             }
         }
     }
-    if ins.is_empty() && outs.is_empty() {
+    if in_total == 0u64 && out_total == 0u64 {
         return "Isolated node (no explicit env references found)"
     }
     let parts: Vec<str> = []
-    if !ins.is_empty() {
-        parts.push("IN: ${std.text.join(ins, ", ")}")
+    if in_total > 0u64 {
+        parts.push(format_capped_refs("IN", ins, in_total))
     }
-    if !outs.is_empty() {
-        parts.push("OUT: ${std.text.join(outs, ", ")}")
+    if out_total > 0u64 {
+        parts.push(format_capped_refs("OUT", outs, out_total))
     }
     std.text.join(parts, "   |   ")
 }

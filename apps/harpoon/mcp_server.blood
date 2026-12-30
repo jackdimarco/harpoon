@@ -38,6 +38,19 @@ priv struct ListEventsArgs {
 }
 
 @derive(std.Json)
+priv struct StackLogsArgs {
+    pub stack: Option<str> = .None,
+    pub deployment: Option<str> = .None,
+    @std.Json(rename: "namespace") pub ns: Option<str> = .None,
+    pub container: str = "",
+    pub tail: u64 = 100u64,
+    pub only_errors: bool = false,
+    pub previous: bool = false,
+    pub query: str = "",
+    pub provider: str = "",
+}
+
+@derive(std.Json)
 priv struct StatsArgs {
     pub id: Option<str> = .None,
     @std.Json(rename: "namespace") pub ns: Option<str> = .None,
@@ -180,6 +193,9 @@ priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
     let logs_schema = mcp.Schema.parse(
         r#"{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","description":"Validated container ID/name or Kubernetes namespace/pod."},"container":{"type":"string","description":"Optional Kubernetes container name for multi-container pods."},"tail":{"type":"integer","minimum":1,"maximum":500,"description":"Trailing log lines (1-500, default 100)."},"only_errors":{"type":"boolean","description":"Return only stderr or error/panic/fatal/OOM lines."},"previous":{"type":"boolean","description":"Fetch previous terminated container logs on Kubernetes (default false)."},"since_seconds":{"type":"integer","minimum":1,"description":"Only return logs newer than N seconds on Kubernetes."},"query":{"type":"string","description":"Optional case-insensitive substring filter applied to log lines."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider."}},"required":["id"]}"#,
     )?
+    let stack_logs_schema = mcp.Schema.parse(
+        r#"{"type":"object","additionalProperties":false,"properties":{"stack":{"type":"string","description":"Docker Compose project name (docker only)."},"deployment":{"type":"string","description":"Kubernetes Deployment reference deploy/<ns>/<name> or <ns>/<name> (kubernetes only)."},"namespace":{"type":"string","description":"Optional Kubernetes namespace scope (kubernetes only)."},"container":{"type":"string","description":"Optional Kubernetes container name across Deployment pods."},"tail":{"type":"integer","minimum":1,"maximum":500,"description":"Maximum merged trailing log lines (1-500, default 100)."},"only_errors":{"type":"boolean","description":"Return only stderr or error/panic/fatal/OOM lines."},"previous":{"type":"boolean","description":"Fetch previous terminated container logs on Kubernetes (default false)."},"query":{"type":"string","description":"Optional case-insensitive substring filter applied to log lines or source names."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider."}}}"#,
+    )?
     let events_schema = mcp.Schema.parse(
         r#"{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","description":"Optional Kubernetes namespace/pod to scope events to a single pod."},"namespace":{"type":"string","description":"Optional Kubernetes namespace when listing namespace-wide events."},"only_warnings":{"type":"boolean","description":"Return only Warning events (default false)."},"limit":{"type":"integer","description":"Maximum events returned (1-500, default 200)."},"provider":{"type":"string","enum":["kubernetes"],"description":"Target runtime provider (kubernetes only)."}}}"#,
     )?
@@ -209,6 +225,7 @@ priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
             mcp.Tool.new("list_workloads", "List Docker containers or Kubernetes pods with state, readiness, restarts, and ports (read-only).", list_schema.clone()).with_annotations(read_only.clone()),
             mcp.Tool.new("inspect_workload", "Inspect container or pod config, mounts, executable entrypoint, and env variable names only (read-only).", move inspect_schema).with_annotations(read_only.clone()),
             mcp.Tool.new("tail_logs", "Fetch recent parsed log lines (max 500, untrusted runtime text) for a container or pod (read-only).", move logs_schema).with_annotations(read_only.clone()),
+            mcp.Tool.new("tail_stack_logs", "Fetch timestamp-merged, source-prefixed log lines (max 20 sources, 500 lines, 32 KiB cap, untrusted runtime text) across a Docker Compose stack or Kubernetes Deployment (read-only).", move stack_logs_schema).with_annotations(read_only.clone()),
             mcp.Tool.new("list_events", "List Kubernetes cluster, namespace, or pod Warning/Normal events (untrusted runtime text, read-only).", move events_schema).with_annotations(read_only.clone()),
             mcp.Tool.new("list_services", "List Kubernetes Services with ground-truth label-selector pod matching and zero-endpoint broken Service detection (read-only).", kube_res_schema.clone()).with_annotations(read_only.clone()),
             mcp.Tool.new("list_deployments", "List Kubernetes Deployments with desired/ready/unavailable replica counts and rollout health (read-only).", move kube_res_schema).with_annotations(read_only.clone()),
@@ -574,6 +591,64 @@ pub fn dispatch_mcp_tool_text(
                 match try docker.tail_logs(args.id, capped) {
                     .Ok(lines) => (false, std.json.encode(filter_log_lines_query(lines, args.only_errors, args.query))),
                     .Err(err) => (true, docker_err_summary(err)),
+                }
+            }
+        },
+        "tail_stack_logs" => {
+            if check_unknown_object_keys(raw_args, ["stack", "deployment", "namespace", "container", "tail", "only_errors", "previous", "query", "provider"]) is .Some(bad_key) {
+                return (true, "unknown argument '$bad_key' for tail_stack_logs")
+            }
+            if check_null_fields(raw_args, ["stack", "deployment", "namespace", "container", "tail", "only_errors", "previous", "query", "provider"]) is .Some(null_key) {
+                return (true, "tail_stack_logs: '$null_key' cannot be null")
+            }
+            let args = match try std.json.decode<StackLogsArgs>(raw_args) {
+                .Ok(a) => a,
+                .Err(bad) => return (true, bad.format()),
+            }
+            let is_k8s = match resolve_provider(args.provider, bound_provider, allow_all_providers) {
+                .Some(b) => b,
+                .None => return (true, "provider '${args.provider}' rejected (bound to '$bound_provider')"),
+            }
+            if args.tail == 0u64 || args.tail > 500u64 {
+                return (true, "tail_stack_logs: tail must be between 1 and 500")
+            }
+            if is_k8s {
+                if args.stack is .Some(_) {
+                    return (true, "tail_stack_logs: 'stack' is only supported on docker (use 'deployment' on kubernetes)")
+                }
+                let dep_ref = match args.deployment {
+                    .Some(v) if !v.trim().is_empty() => v,
+                    _ => return (true, "tail_stack_logs: 'deployment' is required on kubernetes"),
+                }
+                let ns_scope = match args.ns {
+                    .Some(v) if v.trim().is_empty() => return (true, "tail_stack_logs: 'namespace' cannot be empty"),
+                    .Some(v) => v,
+                    .None => "",
+                }
+                match fetch_merged_stack_logs(true, dep_ref, ns_scope, args.container, args.tail, args.only_errors, args.previous, args.query, true) {
+                    .Ok(res) => (false, std.json.encode(res)),
+                    .Err(msg) => (true, msg),
+                }
+            } else {
+                if args.deployment is .Some(_) {
+                    return (true, "tail_stack_logs: 'deployment' is only supported on kubernetes (use 'stack' on docker)")
+                }
+                if args.ns is .Some(_) {
+                    return (true, "tail_stack_logs: 'namespace' is only supported on kubernetes")
+                }
+                if args.previous {
+                    return (true, "tail_stack_logs: 'previous' is only supported on kubernetes")
+                }
+                if !args.container.is_empty() {
+                    return (true, "tail_stack_logs: 'container' is only supported on kubernetes")
+                }
+                let stack_ref = match args.stack {
+                    .Some(v) if !v.trim().is_empty() => v,
+                    _ => return (true, "tail_stack_logs: 'stack' is required on docker"),
+                }
+                match fetch_merged_stack_logs(false, stack_ref, "", "", args.tail, args.only_errors, false, args.query, true) {
+                    .Ok(res) => (false, std.json.encode(res)),
+                    .Err(msg) => (true, msg),
                 }
             }
         },

@@ -8,10 +8,21 @@ pub enum MutationKind {
     DeletePod,
 }
 
+@derive(Copy, Eq, Show)
+pub enum VerifyTargetKind {
+    DockerContainer,
+    KubePod,
+    KubeService,
+    KubeDeployment,
+}
+
 pub struct RefreshSnapshot {
     pub connected: bool,
     pub error_msg: str,
     pub workloads: Vec<domain.Workload>,
+    pub kube_services: Vec<domain.ServiceSummary>,
+    pub kube_deployments: Vec<domain.DeploymentSummary>,
+    pub kube_resources_error: str,
     pub topology: Option<domain.TopologyGraph>,
     pub contexts_loaded: bool,
     pub contexts: Vec<kube.Context>,
@@ -24,6 +35,7 @@ pub struct RefreshSnapshot {
     pub selected_container: str,
     pub selected_detail: Option<domain.WorkloadDetail>,
     pub logs: Vec<domain.LogLine>,
+    pub logs_previous: bool,
     pub logs_error: str,
     pub events: Vec<domain.RuntimeEvent>,
     pub events_error: str,
@@ -44,6 +56,7 @@ pub enum WorkerReq {
         preferred_id: str,
         preferred_uid: str,
         preferred_container: str,
+        previous_logs: bool,
     },
     LoadDetails {
         session_gen: u64,
@@ -54,6 +67,7 @@ pub enum WorkerReq {
         selected_container: str,
         want_stats: bool,
         is_running: bool,
+        previous_logs: bool,
     },
     LoadTopology {
         session_gen: u64,
@@ -74,6 +88,14 @@ pub enum WorkerReq {
         provider: ProviderKind,
         workload_id: str,
         container: str,
+        previous: bool,
+    },
+    VerifyTarget {
+        session_gen: u64,
+        verify_gen: u64,
+        target_kind: VerifyTargetKind,
+        target_id: str,
+        kube_namespace: str,
     },
     MutateWorkload {
         session_gen: u64,
@@ -139,8 +161,16 @@ pub enum WorkerResp {
         session_gen: u64,
         selection_gen: u64,
         workload_id: str,
+        previous: bool,
         logs: Vec<domain.LogLine>,
         logs_error: str,
+    },
+    Verified {
+        session_gen: u64,
+        verify_gen: u64,
+        target_id: str,
+        settled: bool,
+        summary: str,
     },
     MutationFailed {
         session_gen: u64,
@@ -261,6 +291,7 @@ priv fn fetch_details_sync(
     selected_container: str,
     want_stats: bool,
     is_running: bool,
+    previous_logs: bool,
 ) -> (
     Option<domain.WorkloadDetail>,
     Vec<domain.LogLine>,
@@ -298,9 +329,13 @@ priv fn fetch_details_sync(
                 .Ok(d) => .Some(move d),
                 .Err(_) => .None,
             }
-            let (logs, logs_err): (Vec<domain.LogLine>, str) = match try kube.tail_logs_container(workload_id, selected_container, 500u64) {
+            let (logs, logs_err): (Vec<domain.LogLine>, str) = match try kube.tail_logs_options(workload_id, selected_container, 500u64, previous_logs, 0u64) {
                 .Ok(ls) => (move ls, ""),
-                .Err(err) => ([], "Failed to load pod logs: ${format_kube_err(err)}"),
+                .Err(err) => ([], if previous_logs {
+                    "No previous container logs: ${format_kube_err(err)}"
+                } else {
+                    "Failed to load pod logs: ${format_kube_err(err)}"
+                }),
             }
             let (events, events_err): (Vec<domain.RuntimeEvent>, str) = match try kube.list_pod_events_with_uid(workload_id, workload_uid) {
                 .Ok(evs) => (move evs, ""),
@@ -335,6 +370,132 @@ priv fn fetch_topology_sync(provider: ProviderKind, kube_namespace: str) -> Opti
     }
 }
 
+priv fn fetch_kube_resources_for_workloads(
+    ns: str,
+    workloads: [domain.Workload],
+) -> (Vec<domain.ServiceSummary>, Vec<domain.DeploymentSummary>, str)
+    needs { kube.Transport }
+{
+    let err_parts: Vec<str> = []
+    let deployments: Vec<domain.DeploymentSummary> = match try kube.list_deployments(ns) {
+        .Ok(ds) => move ds,
+        .Err(err) => {
+            err_parts.push("deployments: ${format_kube_err(err)}")
+            []
+        },
+    }
+    let slice_items: Vec<domain.EndpointSliceItem> = []
+    let has_slices = false
+    match try kube.list_endpoint_slices(ns) {
+        .Ok(items) => {
+            slice_items = items.clone()
+            has_slices = true
+        },
+        .Err(err) => match err {
+            .Api { status: 403u16, .. } => (),
+            .Api { status: 404u16, .. } => (),
+            .NotFound { .. } => (),
+            _ => err_parts.push("endpointslices: ${format_kube_err(err)}"),
+        },
+    }
+    let services: Vec<domain.ServiceSummary> = match try kube.list_services_raw(ns) {
+        .Ok(raw) => domain.resolve_services_with_endpointslices(raw, workloads, deployments, slice_items, has_slices),
+        .Err(err) => {
+            err_parts.push("services: ${format_kube_err(err)}")
+            []
+        },
+    }
+    let err_summary = std.text.join(err_parts, "; ")
+    (move services, move deployments, err_summary)
+}
+
+pub fn verify_target_once(
+    target_kind: VerifyTargetKind,
+    target_id: str,
+    kube_namespace: str,
+) -> (bool, str)
+    needs { docker.Transport, kube.Transport }
+{
+    match target_kind {
+        .DockerContainer => match try docker.inspect_workload(target_id, true) {
+            .Ok(detail) => {
+                let w = detail.workload
+                let issues = domain.diagnose_workloads([w.clone()])
+                if w.state == domain.WorkloadState.Running && issues.is_empty() {
+                    (true, "Container ${w.name} settled (running)")
+                } else if !issues.is_empty() {
+                    (false, "Container ${w.name} unsettled: ${issues[0].summary}")
+                } else {
+                    (false, "Container ${w.name} is ${w.status_text} (not running)")
+                }
+            },
+            .Err(err) => (false, "Verify failed: ${format_docker_err(err)}"),
+        },
+        .KubePod => match try kube.inspect_workload(target_id, true) {
+            .Ok(detail) => {
+                let w = detail.workload
+                let issues = domain.diagnose_workloads([w.clone()])
+                if domain.is_pod_endpoint_ready(w) && issues.is_empty() {
+                    (true, "Pod ${w.id} settled (${w.ready_containers}/${w.total_containers} ready)")
+                } else if !issues.is_empty() {
+                    (false, "Pod ${w.id} unsettled: ${issues[0].summary}")
+                } else {
+                    (false, "Pod ${w.id} not ready (${w.ready_containers}/${w.total_containers}, ${w.status_text})")
+                }
+            },
+            .Err(err) => (false, "Verify failed: ${format_kube_err(err)}"),
+        },
+        .KubeService => {
+            let (ns, _) = match try kube.parse_pod_ref(target_id) {
+                .Ok(p) => p,
+                .Err(err) => return (false, "Verify failed: ${format_kube_err(err)}"),
+            }
+            let scope_ns = if !kube_namespace.is_empty() { kube_namespace } else { ns }
+            match try kube.list_services(scope_ns) {
+                .Ok(svcs) => {
+                    for svc in svcs {
+                        if svc.id == target_id {
+                            if svc.endpoints_known && !svc.is_broken {
+                                return (true, "Service svc/${svc.id} settled (${svc.ready_pods}/${svc.matched_pods} ready endpoints)")
+                            }
+                            let msg = if !svc.endpoints_known {
+                                "endpoints unknown (${svc.endpoints_note})"
+                            } else {
+                                svc.issue_summary.clone()
+                            }
+                            return (false, "Service svc/${svc.id} unsettled: $msg")
+                        }
+                    }
+                    (false, "Service svc/$target_id not found")
+                },
+                .Err(err) => (false, "Verify failed: ${format_kube_err(err)}"),
+            }
+        },
+        .KubeDeployment => {
+            let (ns, _) = match try kube.parse_pod_ref(target_id) {
+                .Ok(p) => p,
+                .Err(err) => return (false, "Verify failed: ${format_kube_err(err)}"),
+            }
+            let scope_ns = if !kube_namespace.is_empty() { kube_namespace } else { ns }
+            match try kube.list_deployments(scope_ns) {
+                .Ok(deps) => {
+                    for dep in deps {
+                        if dep.id == target_id {
+                            if !dep.is_unhealthy && (dep.rollout_status == "Healthy" || dep.rollout_status == "ScaledToZero") {
+                                return (true, "Deployment deploy/${dep.id} settled (${dep.ready_replicas}/${dep.desired_replicas} ready, ${dep.rollout_status})")
+                            }
+                            let detail = if !dep.condition_message.is_empty() { " (${dep.condition_message})" } else { "" }
+                            return (false, "Deployment deploy/${dep.id} unsettled: ${dep.rollout_status} ${dep.ready_replicas}/${dep.desired_replicas} ready$detail")
+                        }
+                    }
+                    (false, "Deployment deploy/$target_id not found")
+                },
+                .Err(err) => (false, "Verify failed: ${format_kube_err(err)}"),
+            }
+        },
+    }
+}
+
 priv fn build_refresh_snapshot(
     provider: ProviderKind,
     kube_namespace: str,
@@ -344,6 +505,7 @@ priv fn build_refresh_snapshot(
     preferred_id: str,
     preferred_uid: str,
     preferred_container: str,
+    previous_logs: bool,
 ) -> RefreshSnapshot
     needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession }
 {
@@ -408,6 +570,9 @@ priv fn build_refresh_snapshot(
                 connected: false,
                 error_msg: err_msg,
                 workloads: [],
+                kube_services: [],
+                kube_deployments: [],
+                kube_resources_error: "",
                 topology: .None,
                 contexts_loaded,
                 contexts: move contexts,
@@ -420,6 +585,7 @@ priv fn build_refresh_snapshot(
                 selected_container: "",
                 selected_detail: .None,
                 logs: [],
+                logs_previous: false,
                 logs_error: "",
                 events: [],
                 events_error: "",
@@ -467,6 +633,7 @@ priv fn build_refresh_snapshot(
         chosen_running = w.state == domain.WorkloadState.Running
     }
 
+    let want_prev = provider == ProviderKind.Kubernetes && previous_logs && !preferred_id.is_empty() && chosen_id == preferred_id
     let (detail, logs, logs_error, events, events_error, stats, stats_loaded, stats_note) = fetch_details_sync(
         provider,
         chosen_id,
@@ -474,13 +641,22 @@ priv fn build_refresh_snapshot(
         chosen_container,
         need_stats,
         chosen_running,
+        want_prev,
     )
+    let (kube_services, kube_deployments, kube_resources_error): (Vec<domain.ServiceSummary>, Vec<domain.DeploymentSummary>, str) = if provider == ProviderKind.Kubernetes {
+        fetch_kube_resources_for_workloads(kube_namespace, workloads)
+    } else {
+        ([], [], "")
+    }
     let topology: Option<domain.TopologyGraph> = if need_topology { fetch_topology_sync(provider, kube_namespace) } else { .None }
 
     RefreshSnapshot {
         connected: true,
         error_msg: "",
         workloads: move workloads,
+        kube_services: move kube_services,
+        kube_deployments: move kube_deployments,
+        kube_resources_error,
         topology: move topology,
         contexts_loaded,
         contexts: move contexts,
@@ -493,6 +669,7 @@ priv fn build_refresh_snapshot(
         selected_container: chosen_container,
         selected_detail: move detail,
         logs: move logs,
+        logs_previous: want_prev,
         logs_error,
         events: move events,
         events_error,
@@ -530,6 +707,7 @@ pub fn run_io_worker(
                         preferred_id,
                         preferred_uid,
                         preferred_container,
+                        previous_logs,
                     } => {
                         let snap = build_refresh_snapshot(
                             provider,
@@ -540,6 +718,7 @@ pub fn run_io_worker(
                             preferred_id,
                             preferred_uid,
                             preferred_container,
+                            previous_logs,
                         )
                         send_resp_cancellable(resp_tx, stop_flag, .Refreshed {
                             session_gen,
@@ -559,6 +738,7 @@ pub fn run_io_worker(
                         selected_container,
                         want_stats,
                         is_running,
+                        previous_logs,
                     } => {
                         let (detail, logs, logs_error, events, events_error, stats, stats_loaded, stats_note) = fetch_details_sync(
                             provider,
@@ -567,6 +747,7 @@ pub fn run_io_worker(
                             selected_container,
                             want_stats,
                             is_running,
+                            previous_logs,
                         )
                         send_resp_cancellable(resp_tx, stop_flag, .DetailsLoaded {
                             session_gen,
@@ -602,23 +783,51 @@ pub fn run_io_worker(
                             note,
                         })
                     },
-                    .TailLogs { session_gen, selection_gen, provider, workload_id, container } => {
+                    .TailLogs { session_gen, selection_gen, provider, workload_id, container, previous } => {
                         let (logs, logs_error): (Vec<domain.LogLine>, str) = match provider {
                             .Docker => match try docker.tail_logs(workload_id, 500u64) {
                                 .Ok(ls) => (move ls, ""),
                                 .Err(err) => ([], "Failed to load Docker logs: ${format_docker_err(err)}"),
                             },
-                            .Kubernetes => match try kube.tail_logs_container(workload_id, container, 500u64) {
+                            .Kubernetes => match try kube.tail_logs_options(workload_id, container, 500u64, previous, 0u64) {
                                 .Ok(ls) => (move ls, ""),
-                                .Err(err) => ([], "Failed to load pod logs: ${format_kube_err(err)}"),
+                                .Err(err) => ([], if previous {
+                                    "No previous container logs: ${format_kube_err(err)}"
+                                } else {
+                                    "Failed to load pod logs: ${format_kube_err(err)}"
+                                }),
                             },
                         }
                         send_resp_cancellable(resp_tx, stop_flag, .LogsLoaded {
                             session_gen,
                             selection_gen,
                             workload_id: workload_id.clone(),
+                            previous,
                             logs: move logs,
                             logs_error,
+                        })
+                    },
+                    .VerifyTarget { session_gen, verify_gen, target_kind, target_id, kube_namespace } => {
+                        let settled = false
+                        let summary = ""
+                        for attempt in 0u64..3u64 {
+                            if worker_stop_requested(stop_flag) {
+                                break
+                            }
+                            let (ok, msg) = verify_target_once(target_kind, target_id, kube_namespace)
+                            settled = ok
+                            summary = msg
+                            if settled || attempt == 2u64 {
+                                break
+                            }
+                            std.sys.Clock.sleep(std.time.millis(500i64))
+                        }
+                        send_resp_cancellable(resp_tx, stop_flag, .Verified {
+                            session_gen,
+                            verify_gen,
+                            target_id: target_id.clone(),
+                            settled,
+                            summary,
                         })
                     },
                     .MutateWorkload {
@@ -666,6 +875,7 @@ pub fn run_io_worker(
                                     workload_id,
                                     expected_uid,
                                     preferred_container,
+                                    false,
                                 )
                                 send_resp_cancellable(resp_tx, stop_flag, .Refreshed {
                                     session_gen,
@@ -699,6 +909,7 @@ pub fn run_io_worker(
                                     "",
                                     "",
                                     "",
+                                    false,
                                 )
                                 let resolved_url = if snap.kube_url.is_empty() { new_url } else { snap.kube_url.clone() }
                                 let snap_with_ctx = RefreshSnapshot {

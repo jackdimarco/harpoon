@@ -13,8 +13,8 @@ Commands:
   topology [-a|--all] [-n|--namespace NS]
                                         Show scoped service dependency topology graph
   inspect <id> [--show-secrets]         Inspect container or pod config, mounts, networks, and env
-  logs <id> [--container C] [--tail N] [--errors] [-p|--previous] [-f|--follow]
-                                        Show or follow parsed container or pod logs (--json -f emits NDJSON)
+  logs <id|--stack S|deploy/NS/NAME> [--container C] [--tail N] [--errors] [-p|--previous] [-f|--follow]
+                                        Show or follow parsed container, pod, or merged stack/Deployment logs (--json -f emits NDJSON)
   events [id] [--namespace NS] [--warnings]
                                         Show Kubernetes cluster, namespace, or pod events
   services [--namespace NS]             List Kubernetes Services with label-selector endpoint health
@@ -403,49 +403,83 @@ priv fn run_command(cfg: CliConfig, stop_flag: std.sync.Shared<std.sync.Atomic<b
                 0u8
             },
             "logs" => {
-                if cfg.rest.is_empty() {
-                    std.sys.Stdio.eprintln("harpoon logs: missing workload id")
+                let (ns, rem) = match extract_ns_arg("logs", cfg.kube_namespace, cfg.rest) {
+                    .Ok(v) => v,
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln(msg)
+                        return 2u8
+                    },
+                }
+                if !ns.is_empty() && !cfg.k8s {
+                    std.sys.Stdio.eprintln("harpoon logs: --namespace requires --k8s")
                     return 2u8
                 }
-                let id = cfg.rest[0]
+                let id = ""
+                let stack_name = ""
                 let tail: u64 = 100u64
                 let only_errors = false
                 let follow = false
                 let previous = false
                 let container = ""
-                let j: u64 = 1
-                while j < cfg.rest.len() {
-                    let tok = cfg.rest[j]
+                let j: u64 = 0u64
+                while j < rem.len() {
+                    let tok = rem[j]
                     if tok == "--errors" {
                         only_errors = true
-                        j += 1
+                        j += 1u64
                     } else if tok == "--follow" || tok == "-f" {
                         follow = true
-                        j += 1
+                        j += 1u64
                     } else if tok == "--previous" || tok == "-p" {
                         previous = true
-                        j += 1
+                        j += 1u64
+                    } else if tok == "--stack" {
+                        if !stack_name.is_empty() {
+                            std.sys.Stdio.eprintln("harpoon logs: --stack specified more than once")
+                            return 2u8
+                        }
+                        if j + 1u64 >= rem.len() || rem[j + 1u64].is_empty() {
+                            std.sys.Stdio.eprintln("harpoon logs: --stack requires a non-empty value")
+                            return 2u8
+                        }
+                        stack_name = rem[j + 1u64].clone()
+                        j += 2u64
+                    } else if tok.starts_with("--stack=") {
+                        if !stack_name.is_empty() {
+                            std.sys.Stdio.eprintln("harpoon logs: --stack specified more than once")
+                            return 2u8
+                        }
+                        let val = if 8u64 < tok.len() { tok[8..tok.len()].clone() } else { "" }
+                        if val.is_empty() {
+                            std.sys.Stdio.eprintln("harpoon logs: --stack requires a non-empty value")
+                            return 2u8
+                        }
+                        stack_name = val
+                        j += 1u64
                     } else if tok == "--tail" {
-                        if j + 1 >= cfg.rest.len() {
+                        if j + 1u64 >= rem.len() {
                             std.sys.Stdio.eprintln("harpoon logs: --tail requires a positive integer")
                             return 2u8
                         }
-                        let parsed_tail: Option<u64> = try std.num.parse_u64(cfg.rest[j + 1])
+                        let parsed_tail: Option<u64> = try std.num.parse_u64(rem[j + 1u64])
                         match parsed_tail {
                             .Some(v) if v >= 1u64 && v <= 5000u64 => tail = v,
                             _ => {
-                                std.sys.Stdio.eprintln("harpoon logs: invalid --tail value '${cfg.rest[j + 1]}'")
+                                std.sys.Stdio.eprintln("harpoon logs: invalid --tail value '${rem[j + 1u64]}'")
                                 return 2u8
                             },
                         }
-                        j += 2
+                        j += 2u64
                     } else if tok == "--container" {
-                        if j + 1 >= cfg.rest.len() || cfg.rest[j + 1].is_empty() {
+                        if j + 1u64 >= rem.len() || rem[j + 1u64].is_empty() {
                             std.sys.Stdio.eprintln("harpoon logs: --container requires a non-empty value")
                             return 2u8
                         }
-                        container = cfg.rest[j + 1].clone()
-                        j += 2
+                        container = rem[j + 1u64].clone()
+                        j += 2u64
+                    } else if !tok.starts_with("-") && id.is_empty() {
+                        id = tok.clone()
+                        j += 1u64
                     } else {
                         std.sys.Stdio.eprintln("harpoon logs: unknown argument '$tok'")
                         return 2u8
@@ -458,6 +492,97 @@ priv fn run_command(cfg: CliConfig, stop_flag: std.sync.Shared<std.sync.Atomic<b
                 if previous && follow {
                     std.sys.Stdio.eprintln("harpoon logs: --previous cannot be combined with --follow")
                     return 2u8
+                }
+                if !stack_name.is_empty() {
+                    if cfg.k8s {
+                        std.sys.Stdio.eprintln("harpoon logs: --stack is only supported on Docker (use 'harpoon --k8s logs deploy/<ns>/<name>' for Kubernetes)")
+                        return 2u8
+                    }
+                    if !id.is_empty() {
+                        std.sys.Stdio.eprintln("harpoon logs: cannot combine --stack with a container id")
+                        return 2u8
+                    }
+                    if tail > 2000u64 {
+                        std.sys.Stdio.eprintln("harpoon logs: --tail for merged stack logs must be between 1 and 2000")
+                        return 2u8
+                    }
+                    if follow {
+                        return run_merged_logs_follow(false, stack_name, "", "", tail, only_errors, cfg.json, stop_flag)
+                    }
+                    match fetch_merged_stack_logs(false, stack_name, "", "", tail, only_errors, false, "", false) {
+                        .Ok(res) => {
+                            if !cfg.json {
+                                if res.sources_truncated {
+                                    std.sys.Stdio.eprintln("harpoon logs: showing first 20 sources; remaining sources omitted")
+                                }
+                                if !res.sources_failed.is_empty() {
+                                    std.sys.Stdio.eprintln("harpoon logs: failed to fetch logs from ${res.sources_failed.len()} source(s): ${std.text.join(res.sources_failed, "; ")}")
+                                }
+                            }
+                            let body = if cfg.json {
+                                "${std.json.encode(res)}\n"
+                            } else {
+                                format_tagged_logs(res.lines)
+                            }
+                            std.sys.Stdio.write_out(body)?
+                            return 0u8
+                        },
+                        .Err(msg) => {
+                            std.sys.Stdio.eprintln("harpoon logs: $msg")
+                            return 1u8
+                        },
+                    }
+                }
+                if id.is_empty() {
+                    std.sys.Stdio.eprintln("harpoon logs: missing workload id or --stack")
+                    return 2u8
+                }
+                if cfg.k8s && id.starts_with("deploy/") {
+                    if tail > 2000u64 {
+                        std.sys.Stdio.eprintln("harpoon logs: --tail for merged Deployment logs must be between 1 and 2000")
+                        return 2u8
+                    }
+                    if follow {
+                        return run_merged_logs_follow(true, id, ns, container, tail, only_errors, cfg.json, stop_flag)
+                    }
+                    match fetch_merged_stack_logs(true, id, ns, container, tail, only_errors, previous, "", false) {
+                        .Ok(res) => {
+                            if !cfg.json {
+                                if res.sources_truncated {
+                                    std.sys.Stdio.eprintln("harpoon logs: showing first 20 pods; remaining pods omitted")
+                                }
+                                if !res.sources_failed.is_empty() {
+                                    std.sys.Stdio.eprintln("harpoon logs: failed to fetch logs from ${res.sources_failed.len()} pod(s): ${std.text.join(res.sources_failed, "; ")}")
+                                }
+                            }
+                            let body = if cfg.json {
+                                "${std.json.encode(res)}\n"
+                            } else {
+                                format_tagged_logs(res.lines)
+                            }
+                            std.sys.Stdio.write_out(body)?
+                            return 0u8
+                        },
+                        .Err(msg) => {
+                            std.sys.Stdio.eprintln("harpoon logs: $msg")
+                            return 1u8
+                        },
+                    }
+                }
+                if cfg.k8s && !ns.is_empty() {
+                    if id.contains("/") {
+                        match try kube.parse_pod_ref(id) {
+                            .Ok((pod_ns, _)) => {
+                                if pod_ns != ns {
+                                    std.sys.Stdio.eprintln("harpoon logs: pod '$id' is outside requested namespace '$ns'")
+                                    return 2u8
+                                }
+                            },
+                            .Err(_) => (),
+                        }
+                    } else {
+                        id = "$ns/$id"
+                    }
                 }
                 if !follow {
                     let raw_lines = if cfg.k8s {

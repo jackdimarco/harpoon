@@ -32,6 +32,21 @@ pub enum StackFilter {
     Named { name: str },
 }
 
+@derive(Copy, Eq, Show)
+pub enum ResourceFocusKind {
+    Service,
+    Deployment,
+}
+
+@derive(Eq, Show)
+pub struct KubeAlertItem {
+    pub kind: ResourceFocusKind,
+    pub id: str,
+    pub ns: str,
+    pub name: str,
+    pub summary: str,
+}
+
 @derive(Eq, Show)
 pub enum Msg {
     SwitchProvider(ProviderKind),
@@ -44,6 +59,7 @@ pub enum Msg {
     SelectStack(u64),
     SelectWorkload(u64),
     SelectTopoNode(u64),
+    SelectKubeAlert(u64),
     SelectContainer(u64),
     NextWorkload,
     PrevWorkload,
@@ -57,9 +73,11 @@ pub enum Msg {
     ClearLogSearch,
     CopyIncidentBrief,
     CopyShellCmd,
+    VerifySelected,
     ToggleErrorsOnly,
     ToggleLogOrder,
     ToggleLogFollow,
+    ToggleLogPrevious,
     LogFollowTick(u64),
     ToggleAutoRefresh,
     AutoRefreshTick(u64),
@@ -96,6 +114,11 @@ pub struct State {
     pub context_picker_open: bool,
     pub stacks: Vec<domain.Stack>,
     pub all_workloads: Vec<domain.Workload>,
+    pub kube_services: Vec<domain.ServiceSummary>,
+    pub kube_deployments: Vec<domain.DeploymentSummary>,
+    pub kube_resources_error: str,
+    pub selected_resource: Option<ResourceFocusKind>,
+    pub selected_resource_id: str,
     pub topology: domain.TopologyGraph,
     pub topo_loaded: bool,
     pub selected_stack: StackFilter,
@@ -113,11 +136,16 @@ pub struct State {
     pub log_query: str,
     pub logs_newest_first: bool,
     pub logs_follow: bool,
+    pub logs_previous: bool,
     pub logs_follow_gen: u64,
     pub logs_follow_in_flight: bool,
     pub events: Vec<domain.RuntimeEvent>,
     pub events_error: str,
     pub findings: Vec<domain.RootCauseFinding>,
+    pub verify_in_flight: bool,
+    pub verify_gen: u64,
+    pub verify_settled: Option<bool>,
+    pub verify_summary: str,
     pub bottom_tab: BottomTab,
     pub errors_only: bool,
     pub auto_refresh: bool,
@@ -227,7 +255,127 @@ pub fn filtered_logs(s: State) -> Vec<domain.LogLine> {
     move out
 }
 
+pub fn kube_alerts(s: State) -> Vec<KubeAlertItem> {
+    let out: Vec<KubeAlertItem> = []
+    if s.provider != ProviderKind.Kubernetes {
+        return move out
+    }
+    let q = domain.ascii_lower_str(s.search_query.trim())
+    for svc in s.kube_services {
+        if !svc.is_broken {
+            continue
+        }
+        let in_scope = match s.selected_stack {
+            .All => true,
+            .Named { name } => svc.ns == name,
+        }
+        let matches_q = q.is_empty()
+            || domain.ascii_lower_str(svc.id).contains(q)
+            || domain.ascii_lower_str(svc.name).contains(q)
+            || domain.ascii_lower_str(svc.ns).contains(q)
+            || domain.ascii_lower_str(svc.issue_summary).contains(q)
+        if in_scope && matches_q {
+            out.push(KubeAlertItem {
+                kind: .Service,
+                id: svc.id.clone(),
+                ns: svc.ns.clone(),
+                name: svc.name.clone(),
+                summary: svc.issue_summary.clone(),
+            })
+        }
+    }
+    for dep in s.kube_deployments {
+        if !dep.is_unhealthy {
+            continue
+        }
+        let in_scope = match s.selected_stack {
+            .All => true,
+            .Named { name } => dep.ns == name,
+        }
+        let matches_q = q.is_empty()
+            || domain.ascii_lower_str(dep.id).contains(q)
+            || domain.ascii_lower_str(dep.name).contains(q)
+            || domain.ascii_lower_str(dep.ns).contains(q)
+            || domain.ascii_lower_str(dep.rollout_status).contains(q)
+            || domain.ascii_lower_str(dep.condition_message).contains(q)
+        if in_scope && matches_q {
+            out.push(KubeAlertItem {
+                kind: .Deployment,
+                id: dep.id.clone(),
+                ns: dep.ns.clone(),
+                name: dep.name.clone(),
+                summary: "${dep.rollout_status} (${dep.ready_replicas}/${dep.desired_replicas} ready)",
+            })
+        }
+    }
+    move out
+}
+
+pub fn selected_kube_service(s: State) -> Option<domain.ServiceSummary> {
+    if s.selected_resource != .Some(ResourceFocusKind.Service) || s.selected_resource_id.is_empty() {
+        return .None
+    }
+    for svc in s.kube_services {
+        if svc.id == s.selected_resource_id {
+            return .Some(svc.clone())
+        }
+    }
+    .None
+}
+
+pub fn selected_kube_deployment(s: State) -> Option<domain.DeploymentSummary> {
+    if s.selected_resource != .Some(ResourceFocusKind.Deployment) || s.selected_resource_id.is_empty() {
+        return .None
+    }
+    for dep in s.kube_deployments {
+        if dep.id == s.selected_resource_id {
+            return .Some(dep.clone())
+        }
+    }
+    .None
+}
+
+priv fn clear_verify(mut s: State) {
+    s.verify_gen += 1u64
+    s.verify_in_flight = false
+    s.verify_settled = .None
+    s.verify_summary = ""
+}
+
+priv fn clear_resource_focus(mut s: State) {
+    s.selected_resource = .None
+    s.selected_resource_id = ""
+}
+
 pub fn recompute_findings(mut s: State) {
+    if s.selected_resource is .Some(.Service) {
+        if selected_kube_service(s) is .Some(svc) {
+            let matching_pods: Vec<domain.Workload> = []
+            for w in s.all_workloads {
+                if domain.workload_matches_selector(w, svc.ns, svc.selector) {
+                    matching_pods.push(w.clone())
+                }
+            }
+            s.findings = domain.analyze_service_root_causes(svc, matching_pods)
+            return
+        }
+        s.findings = []
+        return
+    }
+    if s.selected_resource is .Some(.Deployment) {
+        if selected_kube_deployment(s) is .Some(dep) {
+            let matching_pods: Vec<domain.Workload> = []
+            for w in s.all_workloads {
+                if domain.workload_matches_selector(w, dep.ns, dep.selector) {
+                    matching_pods.push(w.clone())
+                }
+            }
+            s.findings = domain.analyze_deployment_root_causes(dep, matching_pods)
+            return
+        }
+        s.findings = []
+        return
+    }
     match s.selected_detail {
         .None => s.findings = [],
         .Some(d) => {
@@ -258,6 +406,61 @@ pub fn recompute_findings(mut s: State) {
 
 pub fn format_clipboard_brief(s: State) -> str {
     let out = std.bytes.Bytes.new()
+    if s.selected_resource is .Some(.Service) {
+        if selected_kube_service(s) is .Some(svc) {
+            out.push_str("## Harpoon Incident Brief: Service ${svc.name} (svc/${svc.id}) [kubernetes]\n")
+            out.push_str("- **Type:** `${svc.service_type}` | **ClusterIP:** `${svc.cluster_ip}`\n")
+            out.push_str("- **Endpoints:** ${svc.ready_pods}/${svc.matched_pods} ready (source: ${svc.endpoint_source})\n")
+            if !svc.issue_summary.is_empty() {
+                out.push_str("- **Issue:** ${svc.issue_summary}\n")
+            }
+            if !s.findings.is_empty() {
+                out.push_str("\n### Ranked Root-Cause Findings\n")
+                for f in s.findings {
+                    let tag = match f.confidence {
+                        .High => "HIGH",
+                        .Medium => "MED",
+                        .Low => "LOW",
+                    }
+                    out.push_str("- **[$tag:${f.code}]** ${f.title}\n")
+                    if !f.evidence.is_empty() {
+                        out.push_str("  - Evidence: `${f.evidence}`\n")
+                    }
+                    if !f.next_step.is_empty() {
+                        out.push_str("  - Next: ${f.next_step}\n")
+                    }
+                }
+            }
+            return try { out.to_str()? } catch { std.Malformed { .. } => "Harpoon brief format error\n" }
+        }
+    }
+    if s.selected_resource is .Some(.Deployment) {
+        if selected_kube_deployment(s) is .Some(dep) {
+            out.push_str("## Harpoon Incident Brief: Deployment ${dep.name} (deploy/${dep.id}) [kubernetes]\n")
+            out.push_str("- **Rollout:** ${dep.rollout_status} (${dep.ready_replicas}/${dep.desired_replicas} ready, ${dep.updated_replicas} updated, ${dep.unavailable_replicas} unavailable)\n")
+            if !dep.condition_message.is_empty() {
+                out.push_str("- **Condition:** ${dep.condition_message}\n")
+            }
+            if !s.findings.is_empty() {
+                out.push_str("\n### Ranked Root-Cause Findings\n")
+                for f in s.findings {
+                    let tag = match f.confidence {
+                        .High => "HIGH",
+                        .Medium => "MED",
+                        .Low => "LOW",
+                    }
+                    out.push_str("- **[$tag:${f.code}]** ${f.title}\n")
+                    if !f.evidence.is_empty() {
+                        out.push_str("  - Evidence: `${f.evidence}`\n")
+                    }
+                    if !f.next_step.is_empty() {
+                        out.push_str("  - Next: ${f.next_step}\n")
+                    }
+                }
+            }
+            return try { out.to_str()? } catch { std.Malformed { .. } => "Harpoon brief format error\n" }
+        }
+    }
     let prov = if s.provider == ProviderKind.Kubernetes { "kubernetes" } else { "docker" }
     match selected_workload(s) {
         .None => return "Harpoon: no workload selected.\n",
@@ -350,6 +553,30 @@ priv fn is_safe_container_name(s: str) -> bool {
 }
 
 pub fn format_shell_handoff_cmd(s: State) -> Option<str> {
+    let ctx_flag = if s.provider == ProviderKind.Kubernetes && !s.active_context.is_empty() {
+        match try kube.validate_context_name(s.active_context) {
+            .Ok(c) => " --context $c",
+            .Err(_) => "",
+        }
+    } else {
+        ""
+    }
+    if s.selected_resource is .Some(.Service) {
+        if selected_kube_service(s) is .Some(svc) {
+            match try kube.parse_pod_ref(svc.id) {
+                .Ok((ns, name)) => return .Some("kubectl$ctx_flag -n $ns describe svc/$name"),
+                .Err(_) => return .None,
+            }
+        }
+    }
+    if s.selected_resource is .Some(.Deployment) {
+        if selected_kube_deployment(s) is .Some(dep) {
+            match try kube.parse_pod_ref(dep.id) {
+                .Ok((ns, name)) => return .Some("kubectl$ctx_flag -n $ns rollout status deploy/$name"),
+                .Err(_) => return .None,
+            }
+        }
+    }
     let w = match selected_workload(s) {
         .Some(v) => v,
         .None => return .None,
@@ -365,14 +592,6 @@ pub fn format_shell_handoff_cmd(s: State) -> Option<str> {
             let (ns, pod) = match try kube.parse_pod_ref(w.id) {
                 .Ok(p) => p,
                 .Err(_) => return .None,
-            }
-            let ctx_flag = if !s.active_context.is_empty() {
-                match try kube.validate_context_name(s.active_context) {
-                    .Ok(c) => " --context $c",
-                    .Err(_) => "",
-                }
-            } else {
-                ""
             }
             let ctr = if !s.selected_container.is_empty() {
                 s.selected_container.clone()
@@ -528,14 +747,18 @@ pub fn load_selected_details(mut s: State) needs { docker.Transport, kube.Transp
                 .Ok(d) => s.selected_detail = .Some(move d),
                 .Err(_) => s.selected_detail = .None,
             }
-            match try kube.tail_logs_container(s.selected_id, container, 500u64) {
+            match try kube.tail_logs_options(s.selected_id, container, 500u64, s.logs_previous, 0u64) {
                 .Ok(lines) => {
                     s.logs = move lines
                     s.logs_error = ""
                 },
                 .Err(err) => {
                     s.logs = []
-                    s.logs_error = "Failed to load pod logs: ${format_kube_err(err)}"
+                    s.logs_error = if s.logs_previous {
+                        "No previous container logs: ${format_kube_err(err)}"
+                    } else {
+                        "Failed to load pod logs: ${format_kube_err(err)}"
+                    }
                 },
             }
             match try kube.list_pod_events_with_uid(s.selected_id, pod_uid) {
@@ -611,6 +834,8 @@ priv fn apply_loaded_workloads(
     }
     if !still_present {
         s.selected_container = ""
+        s.logs_previous = false
+        clear_verify(mut s)
         if !visible.is_empty() {
             let chosen = visible[0].id.clone()
             for w in visible {
@@ -652,6 +877,12 @@ priv fn clear_on_disconnect(mut s: State, msg: str) {
     s.connected = false
     s.stacks = []
     s.all_workloads = []
+    s.kube_services = []
+    s.kube_deployments = []
+    s.kube_resources_error = ""
+    clear_resource_focus(mut s)
+    clear_verify(mut s)
+    s.logs_previous = false
     s.topology = domain.TopologyGraph { nodes: [], edges: [] }
     s.topo_loaded = false
     s.selected_id = ""
@@ -695,6 +926,9 @@ pub fn refresh_all(mut s: State) needs { docker.Transport, kube.Transport, kube.
         .Docker => {
             match try docker.list_workloads(true) {
                 .Ok(workloads) => {
+                    s.kube_services = []
+                    s.kube_deployments = []
+                    s.kube_resources_error = ""
                     let no_topo: Option<domain.TopologyGraph> = .None
                     apply_loaded_workloads(mut s, move workloads, move no_topo)
                 },
@@ -713,6 +947,10 @@ pub fn refresh_all(mut s: State) needs { docker.Transport, kube.Transport, kube.
                     if !live_url.is_empty() {
                         s.kube_url = live_url
                     }
+                    let (svcs, deps, res_err) = fetch_kube_resources_for_workloads(s.kube_namespace, workloads)
+                    s.kube_services = move svcs
+                    s.kube_deployments = move deps
+                    s.kube_resources_error = res_err
                     let no_topo: Option<domain.TopologyGraph> = .None
                     apply_loaded_workloads(mut s, move workloads, move no_topo)
                 },
@@ -752,6 +990,11 @@ pub fn State.load_scoped(
         context_picker_open: false,
         stacks: [],
         all_workloads: [],
+        kube_services: [],
+        kube_deployments: [],
+        kube_resources_error: "",
+        selected_resource: .None,
+        selected_resource_id: "",
         topology: domain.TopologyGraph { nodes: [], edges: [] },
         topo_loaded: false,
         selected_stack: .All,
@@ -769,11 +1012,16 @@ pub fn State.load_scoped(
         log_query: "",
         logs_newest_first: false,
         logs_follow: false,
+        logs_previous: false,
         logs_follow_gen: 0u64,
         logs_follow_in_flight: false,
         events: [],
         events_error: "",
         findings: [],
+        verify_in_flight: false,
+        verify_gen: 0u64,
+        verify_settled: .None,
+        verify_summary: "",
         bottom_tab: .Logs,
         errors_only: false,
         auto_refresh: false,
@@ -836,6 +1084,9 @@ priv fn dispatch_load_details(mut s: State, mut cmds: ui.Cmds<Msg>)
 {
     s.selection_gen += 1u64
     s.logs_follow_in_flight = false
+    s.logs_previous = false
+    clear_resource_focus(mut s)
+    clear_verify(mut s)
     if !IoWorker.is_async() {
         load_selected_details(mut s)
         return
@@ -887,6 +1138,7 @@ priv fn dispatch_load_details(mut s: State, mut cmds: ui.Cmds<Msg>)
             selected_container: container,
             want_stats: s.bottom_tab == BottomTab.Inspect || s.bottom_tab == BottomTab.Explain,
             is_running,
+            previous_logs: false,
         },
         "Loading details...",
     ) {
@@ -986,12 +1238,19 @@ priv fn dispatch_tail_logs(mut s: State, mut cmds: ui.Cmds<Msg>)
                 },
                 .Err(err) => s.logs_error = "Failed to load Docker logs: ${format_docker_err(err)}",
             },
-            .Kubernetes => match try kube.tail_logs_container(s.selected_id, container, 500u64) {
+            .Kubernetes => match try kube.tail_logs_options(s.selected_id, container, 500u64, s.logs_previous, 0u64) {
                 .Ok(lines) => {
                     s.logs = move lines
                     s.logs_error = ""
                 },
-                .Err(err) => s.logs_error = "Failed to load pod logs: ${format_kube_err(err)}",
+                .Err(err) => {
+                    s.logs = []
+                    s.logs_error = if s.logs_previous {
+                        "No previous container logs: ${format_kube_err(err)}"
+                    } else {
+                        "Failed to load pod logs: ${format_kube_err(err)}"
+                    }
+                },
             },
         }
         return
@@ -1008,10 +1267,67 @@ priv fn dispatch_tail_logs(mut s: State, mut cmds: ui.Cmds<Msg>)
             provider: s.provider,
             workload_id: s.selected_id.clone(),
             container,
+            previous: s.provider == ProviderKind.Kubernetes && s.logs_previous,
         },
         "",
     ) {
         s.logs_follow_in_flight = true
+    }
+}
+
+priv fn dispatch_verify_selected(mut s: State, mut cmds: ui.Cmds<Msg>)
+    needs { docker.Transport, kube.Transport, IoWorker }
+{
+    if !s.connected || s.verify_in_flight {
+        return
+    }
+    let (kind, target_id, label): (VerifyTargetKind, str, str) = if s.selected_resource is .Some(.Service) {
+        if selected_kube_service(s) is .Some(svc) {
+            (VerifyTargetKind.KubeService, svc.id.clone(), "svc/${svc.id}")
+        } else {
+            return
+        }
+    } else if s.selected_resource is .Some(.Deployment) {
+        if selected_kube_deployment(s) is .Some(dep) {
+            (VerifyTargetKind.KubeDeployment, dep.id.clone(), "deploy/${dep.id}")
+        } else {
+            return
+        }
+    } else {
+        match selected_workload(s) {
+            .Some(w) => match s.provider {
+                .Docker => (VerifyTargetKind.DockerContainer, w.id.clone(), w.name.clone()),
+                .Kubernetes => (VerifyTargetKind.KubePod, w.id.clone(), w.id.clone()),
+            },
+            .None => return,
+        }
+    }
+    if !IoWorker.is_async() {
+        let (ok, summary) = verify_target_once(kind, target_id, s.kube_namespace)
+        s.verify_in_flight = false
+        s.verify_settled = .Some(ok)
+        s.verify_summary = summary.clone()
+        s.status_banner = if ok { "[SETTLED] $summary" } else { "[UNSETTLED] $summary" }
+        return
+    }
+    let next_verify_gen = s.verify_gen + 1u64
+    if submit_worker_req(
+        mut s,
+        mut cmds,
+        .VerifyTarget {
+            session_gen: s.session_gen,
+            verify_gen: next_verify_gen,
+            target_kind: kind,
+            target_id,
+            kube_namespace: s.kube_namespace.clone(),
+        },
+        "Verifying...",
+    ) {
+        s.verify_gen = next_verify_gen
+        s.verify_in_flight = true
+        s.verify_settled = .None
+        s.verify_summary = "Checking $label..."
+        s.status_banner = "Verifying $label..."
     }
 }
 
@@ -1039,6 +1355,7 @@ priv fn dispatch_refresh_all(mut s: State, mut cmds: ui.Cmds<Msg>, reload_contex
             preferred_id: s.selected_id.clone(),
             preferred_uid: s.selected_uid.clone(),
             preferred_container: s.selected_container.clone(),
+            previous_logs: s.provider == ProviderKind.Kubernetes && s.logs_previous,
         },
         busy,
     ) {
@@ -1087,6 +1404,9 @@ priv fn apply_refresh_snapshot(
     s.issue_count = bad
     s.stacks = domain.group_stacks(snap.workloads)
     s.all_workloads = move snap.workloads
+    s.kube_services = move snap.kube_services
+    s.kube_deployments = move snap.kube_deployments
+    s.kube_resources_error = snap.kube_resources_error
     match move snap.topology {
         .Some(g) => {
             s.topology = move g
@@ -1118,12 +1438,15 @@ priv fn apply_refresh_snapshot(
     let use_snap_details = snap_sel_gen == s.selection_gen
         && (snap.selected_id.is_empty() || snap_still_visible)
     if use_snap_details {
+        let expect_prev = s.provider == ProviderKind.Kubernetes && s.logs_previous
         s.selected_id = snap.selected_id
         s.selected_uid = snap.selected_uid
         s.selected_container = snap.selected_container
         s.selected_detail = move snap.selected_detail
-        s.logs = move snap.logs
-        s.logs_error = snap.logs_error
+        if snap.logs_previous == expect_prev {
+            s.logs = move snap.logs
+            s.logs_error = snap.logs_error
+        }
         s.events = move snap.events
         s.events_error = snap.events_error
         s.selected_stats = move snap.stats
@@ -1232,16 +1555,27 @@ priv fn handle_worker_resp(mut s: State, mut cmds: ui.Cmds<Msg>, move resp: Work
                 recompute_findings(mut s)
             }
         },
-        .LogsLoaded { session_gen, selection_gen, workload_id, logs, logs_error } => {
+        .LogsLoaded { session_gen, selection_gen, workload_id, previous, logs, logs_error } => {
             s.logs_follow_in_flight = false
-            if session_gen == s.session_gen && selection_gen == s.selection_gen && workload_id == s.selected_id {
+            let expect_prev = s.provider == ProviderKind.Kubernetes && s.logs_previous
+            if session_gen == s.session_gen && selection_gen == s.selection_gen && workload_id == s.selected_id && previous == expect_prev {
                 if logs_error.is_empty() {
                     s.logs = move logs
                     s.logs_error = ""
                     recompute_findings(mut s)
                 } else {
+                    s.logs = []
                     s.logs_error = logs_error
                 }
+            }
+        },
+        .Verified { session_gen, verify_gen, target_id, settled, summary } => {
+            let matches_target = target_id == s.selected_id || target_id == s.selected_resource_id
+            if session_gen == s.session_gen && verify_gen == s.verify_gen && matches_target {
+                s.verify_in_flight = false
+                s.verify_settled = .Some(settled)
+                s.verify_summary = summary.clone()
+                s.status_banner = if settled { "[SETTLED] $summary" } else { "[UNSETTLED] $summary" }
             }
         },
         .MutationFailed { session_gen, error_banner } => {
@@ -1353,6 +1687,7 @@ priv fn switch_provider_to(mut s: State, mut cmds: ui.Cmds<Msg>, next: ProviderK
                 preferred_id: "",
                 preferred_uid: "",
                 preferred_container: "",
+                previous_logs: false,
             },
             busy,
         ) {
@@ -1362,6 +1697,12 @@ priv fn switch_provider_to(mut s: State, mut cmds: ui.Cmds<Msg>, next: ProviderK
         s.selection_gen = next_sel
         s.refresh_in_flight = true
         s.logs_follow_in_flight = false
+        s.logs_previous = false
+        s.kube_services = []
+        s.kube_deployments = []
+        s.kube_resources_error = ""
+        clear_resource_focus(mut s)
+        clear_verify(mut s)
         s.details_loading = true
         s.details_retry_needed = false
         s.provider = next
@@ -1391,6 +1732,12 @@ priv fn switch_provider_to(mut s: State, mut cmds: ui.Cmds<Msg>, next: ProviderK
     s.session_gen += 1u64
     s.selection_gen += 1u64
     s.logs_follow_in_flight = false
+    s.logs_previous = false
+    s.kube_services = []
+    s.kube_deployments = []
+    s.kube_resources_error = ""
+    clear_resource_focus(mut s)
+    clear_verify(mut s)
     s.provider = next
     s.context_picker_open = false
     s.selected_stack = .All
@@ -1455,6 +1802,12 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                                 s.selected_id = ""
                                 s.selected_uid = ""
                                 s.selected_container = ""
+                                s.logs_previous = false
+                                s.kube_services = []
+                                s.kube_deployments = []
+                                s.kube_resources_error = ""
+                                clear_resource_focus(mut s)
+                                clear_verify(mut s)
                                 s.topo_loaded = false
                                 disarm_recreate(mut s)
                                 refresh_all(mut s)
@@ -1485,6 +1838,12 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                             s.session_gen = next_session
                             s.selection_gen = next_sel
                             s.logs_follow_in_flight = false
+                            s.logs_previous = false
+                            s.kube_services = []
+                            s.kube_deployments = []
+                            s.kube_resources_error = ""
+                            clear_resource_focus(mut s)
+                            clear_verify(mut s)
                             s.selected_stack = .All
                             s.filter_mode = .All
                             s.search_query = ""
@@ -1535,6 +1894,23 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                 s.selected_id = s.topology.nodes[ix].workload_id.clone()
                 s.selected_container = ""
                 dispatch_load_details(mut s, mut cmds)
+            }
+        },
+        .SelectKubeAlert(ix) => {
+            let alerts = kube_alerts(s)
+            if ix < alerts.len() {
+                let alert = alerts[ix]
+                s.selected_resource = .Some(alert.kind)
+                s.selected_resource_id = alert.id.clone()
+                clear_verify(mut s)
+                disarm_recreate(mut s)
+                s.bottom_tab = BottomTab.Explain
+                recompute_findings(mut s)
+                let prefix = match alert.kind {
+                    .Service => "svc",
+                    .Deployment => "deploy",
+                }
+                s.status_banner = "Inspecting $prefix/${alert.id}: ${alert.summary}"
             }
         },
         .SelectContainer(ix) => {
@@ -1594,15 +1970,24 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
             cmds.focus(ui.Id.none())
         },
         .CopyIncidentBrief => {
-            match selected_workload(s) {
-                .None => s.status_banner = "Select a workload to copy its incident brief",
-                .Some(w) => {
-                    let brief = format_clipboard_brief(s)
-                    match Clipboard.write_text(brief) {
-                        .Ok(tool) => s.status_banner = "Copied incident brief for ${w.name} to clipboard ($tool)",
-                        .Err(err) => s.status_banner = "Copy failed: $err",
-                    }
-                },
+            let target_lbl = if s.selected_resource is .Some(.Service) {
+                if selected_kube_service(s) is .Some(svc) { "svc/${svc.id}" } else { "" }
+            } else if s.selected_resource is .Some(.Deployment) {
+                if selected_kube_deployment(s) is .Some(dep) { "deploy/${dep.id}" } else { "" }
+            } else {
+                match selected_workload(s) {
+                    .Some(w) => w.name.clone(),
+                    .None => "",
+                }
+            }
+            if target_lbl.is_empty() {
+                s.status_banner = "Select a workload or alert to copy its incident brief"
+            } else {
+                let brief = format_clipboard_brief(s)
+                match Clipboard.write_text(brief) {
+                    .Ok(tool) => s.status_banner = "Copied incident brief for $target_lbl to clipboard ($tool)",
+                    .Err(err) => s.status_banner = "Copy failed: $err",
+                }
             }
         },
         .CopyShellCmd => {
@@ -1614,17 +1999,39 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                 },
             }
         },
+        .VerifySelected => {
+            s.bottom_tab = BottomTab.Explain
+            dispatch_verify_selected(mut s, mut cmds)
+        },
         .ToggleErrorsOnly => {
             s.errors_only = !s.errors_only
         },
         .ToggleLogOrder => {
             s.logs_newest_first = !s.logs_newest_first
         },
+        .ToggleLogPrevious => {
+            if s.provider == ProviderKind.Kubernetes && !s.selected_id.is_empty() {
+                s.logs_previous = !s.logs_previous
+                if s.logs_previous && s.logs_follow {
+                    s.logs_follow = false
+                    s.logs_follow_gen += 1u64
+                }
+                s.bottom_tab = BottomTab.Logs
+                s.status_banner = if s.logs_previous {
+                    "Showing previous crashed container logs"
+                } else {
+                    "Showing current container logs"
+                }
+                s.logs_follow_in_flight = false
+                dispatch_tail_logs(mut s, mut cmds)
+            }
+        },
         .ToggleLogFollow => {
             s.logs_follow = !s.logs_follow
             s.logs_follow_gen += 1u64
             let gen = s.logs_follow_gen
             if s.logs_follow {
+                s.logs_previous = false
                 let target_lbl = match selected_workload(s) {
                     .Some(w) => w.name.clone(),
                     .None => "workload",

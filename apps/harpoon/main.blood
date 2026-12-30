@@ -4,23 +4,24 @@ priv const USAGE: str = """
 harpoon 0.1.0 - fast native diagnostic workstation for Docker, Compose, and Kubernetes
 
 Usage:
-  harpoon [--demo] [--k8s] [--context NAME] [--socket PATH] [--k8s-url URL] [--json] <command> [args...]
+  harpoon [--demo] [--k8s] [--context NAME] [-n|--namespace NS] [--socket PATH] [--k8s-url URL] [--json] <command> [args...]
 
 Commands:
   ui [--topology] [--inspect|--events]  Open the native GPU workstation (default)
-  ps [-a|--all]                         List Compose stacks or Kubernetes namespaces
-  topology [-a|--all]                   Show scoped service dependency topology graph
+  ps [-a|--all] [-n|--namespace NS]     List Compose stacks or Kubernetes namespaces
+  topology [-a|--all] [-n|--namespace NS]
+                                        Show scoped service dependency topology graph
   inspect <id> [--show-secrets]         Inspect container or pod config, mounts, networks, and env
-  logs <id> [--container C] [--tail N] [--errors] [-f|--follow]
+  logs <id> [--container C] [--tail N] [--errors] [-p|--previous] [-f|--follow]
                                         Show or follow parsed container or pod logs (--json -f emits NDJSON)
   events [id] [--namespace NS] [--warnings]
                                         Show Kubernetes cluster, namespace, or pod events
   services [--namespace NS]             List Kubernetes Services with label-selector endpoint health
   deployments [--namespace NS]          List Kubernetes Deployments with rollout replica status
   contexts                              List configured Kubernetes contexts (read-only, no credentials)
-  stats <id> | --k8s stats [id]         Show live CPU and memory usage vs. limits
-  explain [id]                          Build a single-shot incident triage bundle (safe config, stats, topology, events, logs)
-  diagnose                              Flag unhealthy, crashing, OOMKilled, or failing workloads
+  stats <id> | --k8s stats [id] [-n NS] Show live CPU and memory usage vs. limits
+  explain [id] [-n|--namespace NS]      Build a single-shot incident triage bundle (safe config, stats, topology, events, logs)
+  diagnose [-n|--namespace NS]          Flag unhealthy, crashing, OOMKilled, pending, or failing workloads
   start <id>                            Start a stopped Docker container
   stop <id>                             Stop a running Docker container
   restart <id> [--confirm]              Restart a Docker container or delete a managed Kubernetes pod
@@ -34,9 +35,11 @@ priv struct CliConfig {
     pub json: bool = false,
     pub allow_all_providers: bool = false,
     pub socket_path: str = docker.DEFAULT_SOCKET_PATH,
+    pub socket_explicit: bool = false,
     pub kube_url: str = kube.DEFAULT_PROXY_URL,
     pub kube_url_explicit: bool = false,
     pub kube_context: str = "",
+    pub kube_namespace: str = "",
     pub cli_error: str = "",
     pub command: str = "help",
     pub rest: Vec<str> = [],
@@ -47,10 +50,12 @@ priv fn parse_cli(args: [str], env_kube_url: Option<str>) -> CliConfig {
     let k8s = false
     let json = false
     let allow_all_providers = false
-    let socket_path = docker.DEFAULT_SOCKET_PATH
+    let socket_path = ""
+    let socket_explicit = false
     let kube_url = kube.DEFAULT_PROXY_URL
     let kube_url_explicit = false
     let kube_context = ""
+    let kube_namespace = ""
     let has_context_flag = false
     let cli_error = ""
     let command = ""
@@ -73,6 +78,7 @@ priv fn parse_cli(args: [str], env_kube_url: Option<str>) -> CliConfig {
         } else if arg == "--socket" {
             if i + 1 < args.len() && !args[i + 1].is_empty() {
                 socket_path = args[i + 1].clone()
+                socket_explicit = true
                 i += 2
             } else {
                 cli_error = "harpoon: --socket requires a non-empty path"
@@ -94,6 +100,18 @@ priv fn parse_cli(args: [str], env_kube_url: Option<str>) -> CliConfig {
                 i += 2
             } else {
                 cli_error = "harpoon: --context requires a non-empty context name"
+                i += 1
+            }
+        } else if (arg == "--namespace" || arg == "-n") && command.is_empty() {
+            if i + 1 < args.len() && !args[i + 1].is_empty() {
+                if !kube_namespace.is_empty() {
+                    cli_error = "harpoon: --namespace specified more than once"
+                } else {
+                    kube_namespace = args[i + 1].clone()
+                }
+                i += 2
+            } else {
+                cli_error = "harpoon: --namespace requires a non-empty value"
                 i += 1
             }
         } else if command.is_empty() {
@@ -129,14 +147,39 @@ priv fn parse_cli(args: [str], env_kube_url: Option<str>) -> CliConfig {
         k8s,
         json,
         allow_all_providers,
-        socket_path,
+        socket_path: if socket_explicit { socket_path } else { docker.DEFAULT_SOCKET_PATH },
+        socket_explicit,
         kube_url,
         kube_url_explicit,
         kube_context,
+        kube_namespace,
         cli_error,
         command,
         rest,
     }
+}
+
+priv fn extract_ns_arg(cmd_name: str, base_ns: str, rest: [str]) -> Result<(str, Vec<str>), str> {
+    let ns = base_ns.clone()
+    let rem: Vec<str> = []
+    let j: u64 = 0
+    while j < rest.len() {
+        let tok = rest[j]
+        if tok == "--namespace" || tok == "-n" {
+            if !ns.is_empty() {
+                return .Err("harpoon $cmd_name: --namespace specified more than once")
+            }
+            if j + 1 >= rest.len() || rest[j + 1].is_empty() {
+                return .Err("harpoon $cmd_name: --namespace requires a non-empty value")
+            }
+            ns = rest[j + 1].clone()
+            j += 2
+        } else {
+            rem.push(tok.clone())
+            j += 1
+        }
+    }
+    .Ok((ns, move rem))
 }
 
 priv fn stop_flag_set(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
@@ -217,8 +260,19 @@ priv fn run_command(cfg: CliConfig, stop_flag: std.sync.Shared<std.sync.Atomic<b
     try {
         match cfg.command {
             "ps" => {
-                let all = cfg.rest.contains("--all") || cfg.rest.contains("-a")
-                let stacks = if cfg.k8s { kube.list_stacks()? } else { docker.list_stacks(all)? }
+                let (ns, rem) = match extract_ns_arg("ps", cfg.kube_namespace, cfg.rest) {
+                    .Ok(v) => v,
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln(msg)
+                        return 2u8
+                    },
+                }
+                if !ns.is_empty() && !cfg.k8s {
+                    std.sys.Stdio.eprintln("harpoon ps: --namespace requires --k8s")
+                    return 2u8
+                }
+                let all = rem.contains("--all") || rem.contains("-a")
+                let stacks = if cfg.k8s { kube.list_stacks_in_namespace(ns)? } else { docker.list_stacks(all)? }
                 let body = if cfg.json {
                     "${std.json.encode(stacks)}\n"
                 } else {
@@ -228,8 +282,19 @@ priv fn run_command(cfg: CliConfig, stop_flag: std.sync.Shared<std.sync.Atomic<b
                 0u8
             },
             "topology" => {
-                let all = cfg.rest.contains("--all") || cfg.rest.contains("-a")
-                let graph = if cfg.k8s { kube.build_topology()? } else { docker.build_topology(all)? }
+                let (ns, rem) = match extract_ns_arg("topology", cfg.kube_namespace, cfg.rest) {
+                    .Ok(v) => v,
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln(msg)
+                        return 2u8
+                    },
+                }
+                if !ns.is_empty() && !cfg.k8s {
+                    std.sys.Stdio.eprintln("harpoon topology: --namespace requires --k8s")
+                    return 2u8
+                }
+                let all = rem.contains("--all") || rem.contains("-a")
+                let graph = if cfg.k8s { kube.build_topology_in_namespace(ns)? } else { docker.build_topology(all)? }
                 let body = if cfg.json {
                     "${std.json.encode(graph)}\n"
                 } else {
@@ -239,7 +304,18 @@ priv fn run_command(cfg: CliConfig, stop_flag: std.sync.Shared<std.sync.Atomic<b
                 0u8
             },
             "diagnose" => {
-                let issues = if cfg.k8s { kube.diagnose()? } else { docker.diagnose(true)? }
+                let (ns, _) = match extract_ns_arg("diagnose", cfg.kube_namespace, cfg.rest) {
+                    .Ok(v) => v,
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln(msg)
+                        return 2u8
+                    },
+                }
+                if !ns.is_empty() && !cfg.k8s {
+                    std.sys.Stdio.eprintln("harpoon diagnose: --namespace requires --k8s")
+                    return 2u8
+                }
+                let issues = if cfg.k8s { kube.diagnose_in_namespace(ns)? } else { docker.diagnose(true)? }
                 let body = if cfg.json {
                     "${std.json.encode(issues)}\n"
                 } else {
@@ -277,6 +353,7 @@ priv fn run_command(cfg: CliConfig, stop_flag: std.sync.Shared<std.sync.Atomic<b
                 let tail: u64 = 100u64
                 let only_errors = false
                 let follow = false
+                let previous = false
                 let container = ""
                 let j: u64 = 1
                 while j < cfg.rest.len() {
@@ -286,6 +363,9 @@ priv fn run_command(cfg: CliConfig, stop_flag: std.sync.Shared<std.sync.Atomic<b
                         j += 1
                     } else if tok == "--follow" || tok == "-f" {
                         follow = true
+                        j += 1
+                    } else if tok == "--previous" || tok == "-p" {
+                        previous = true
                         j += 1
                     } else if tok == "--tail" {
                         if j + 1 >= cfg.rest.len() {
@@ -313,9 +393,17 @@ priv fn run_command(cfg: CliConfig, stop_flag: std.sync.Shared<std.sync.Atomic<b
                         return 2u8
                     }
                 }
+                if previous && !cfg.k8s {
+                    std.sys.Stdio.eprintln("harpoon logs: --previous is only supported on Kubernetes (--k8s)")
+                    return 2u8
+                }
+                if previous && follow {
+                    std.sys.Stdio.eprintln("harpoon logs: --previous cannot be combined with --follow")
+                    return 2u8
+                }
                 if !follow {
                     let raw_lines = if cfg.k8s {
-                        kube.tail_logs_container(id, container, tail)?
+                        kube.tail_logs_options(id, container, tail, previous, 0u64)?
                     } else {
                         docker.tail_logs(id, tail)?
                     }
@@ -404,37 +492,30 @@ priv fn run_command(cfg: CliConfig, stop_flag: std.sync.Shared<std.sync.Atomic<b
                     std.sys.Stdio.eprintln("harpoon events: Kubernetes events require --k8s")
                     return 2u8
                 }
+                let (ns, rem) = match extract_ns_arg("events", cfg.kube_namespace, cfg.rest) {
+                    .Ok(v) => v,
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln(msg)
+                        return 2u8
+                    },
+                }
                 let target_id = ""
-                let ns = ""
-                let has_ns = false
                 let warnings_only = false
-                let j: u64 = 0
-                while j < cfg.rest.len() {
-                    let tok = cfg.rest[j]
+                for tok in rem {
                     if tok == "--warnings" || tok == "-w" {
                         warnings_only = true
-                        j += 1
-                    } else if tok == "--namespace" || tok == "-n" {
-                        if j + 1 >= cfg.rest.len() || cfg.rest[j + 1].is_empty() {
-                            std.sys.Stdio.eprintln("harpoon events: --namespace requires a non-empty value")
-                            return 2u8
-                        }
-                        ns = cfg.rest[j + 1].clone()
-                        has_ns = true
-                        j += 2
                     } else if !tok.starts_with("-") && target_id.is_empty() {
                         if tok.is_empty() {
                             std.sys.Stdio.eprintln("harpoon events: pod id cannot be empty")
                             return 2u8
                         }
                         target_id = tok.clone()
-                        j += 1
                     } else {
                         std.sys.Stdio.eprintln("harpoon events: unknown argument '$tok'")
                         return 2u8
                     }
                 }
-                let (pod_opt, scoped_ns) = kube.resolve_event_scope(target_id, if has_ns { ns } else { "" })?
+                let (pod_opt, scoped_ns) = kube.resolve_event_scope(target_id, ns)?
                 let raw_events = match pod_opt {
                     .Some(pod_ref) => kube.list_pod_events(pod_ref)?,
                     .None => kube.list_events(scoped_ns)?,
@@ -458,7 +539,7 @@ priv fn run_command(cfg: CliConfig, stop_flag: std.sync.Shared<std.sync.Atomic<b
                     std.sys.Stdio.eprintln("harpoon services: Kubernetes services require --k8s")
                     return 2u8
                 }
-                let ns = ""
+                let ns = cfg.kube_namespace.clone()
                 let j: u64 = 0
                 while j < cfg.rest.len() {
                     let tok = cfg.rest[j]
@@ -492,7 +573,7 @@ priv fn run_command(cfg: CliConfig, stop_flag: std.sync.Shared<std.sync.Atomic<b
                     std.sys.Stdio.eprintln("harpoon deployments: Kubernetes deployments require --k8s")
                     return 2u8
                 }
-                let ns = ""
+                let ns = cfg.kube_namespace.clone()
                 let j: u64 = 0
                 while j < cfg.rest.len() {
                     let tok = cfg.rest[j]
@@ -534,17 +615,28 @@ priv fn run_command(cfg: CliConfig, stop_flag: std.sync.Shared<std.sync.Atomic<b
             },
             "stats" => {
                 if cfg.k8s {
-                    let items: Vec<domain.ResourceStats> = if !cfg.rest.is_empty() {
-                        if cfg.rest[0].is_empty() {
+                    let (ns, rem) = match extract_ns_arg("stats", cfg.kube_namespace, cfg.rest) {
+                        .Ok(v) => v,
+                        .Err(msg) => {
+                            std.sys.Stdio.eprintln(msg)
+                            return 2u8
+                        },
+                    }
+                    let items: Vec<domain.ResourceStats> = if !rem.is_empty() {
+                        if rem[0].is_empty() {
                             std.sys.Stdio.eprintln("harpoon stats: pod id cannot be empty")
                             return 2u8
                         }
-                        match kube.get_pod_stats(cfg.rest[0])? {
+                        if !ns.is_empty() {
+                            std.sys.Stdio.eprintln("harpoon stats: pass either a pod id (ns/pod) or --namespace, not both")
+                            return 2u8
+                        }
+                        match kube.get_pod_stats(rem[0])? {
                             .Some(st) => [st],
                             .None => [],
                         }
                     } else {
-                        kube.list_pod_stats()?
+                        kube.list_pod_stats_in_namespace(ns)?
                     }
                     let body = if cfg.json {
                         "${std.json.encode(items)}\n"
@@ -569,16 +661,27 @@ priv fn run_command(cfg: CliConfig, stop_flag: std.sync.Shared<std.sync.Atomic<b
                 }
             },
             "explain" => {
-                let id_opt: Option<str> = if cfg.rest.is_empty() {
+                let (ns, rem) = match extract_ns_arg("explain", cfg.kube_namespace, cfg.rest) {
+                    .Ok(v) => v,
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln(msg)
+                        return 2u8
+                    },
+                }
+                if !ns.is_empty() && !cfg.k8s {
+                    std.sys.Stdio.eprintln("harpoon explain: --namespace requires --k8s")
+                    return 2u8
+                }
+                let id_opt: Option<str> = if rem.is_empty() {
                     .None
                 } else {
-                    if cfg.rest[0].is_empty() {
+                    if rem[0].is_empty() {
                         std.sys.Stdio.eprintln("harpoon explain: workload id cannot be empty")
                         return 2u8
                     }
-                    .Some(cfg.rest[0].clone())
+                    .Some(rem[0].clone())
                 }
-                let (is_err, bundle_opt, err_msg) = build_incident_bundle(id_opt, cfg.k8s)
+                let (is_err, bundle_opt, err_msg) = build_incident_bundle_scoped(id_opt, ns, cfg.k8s)
                 if is_err {
                     std.sys.Stdio.eprintln("harpoon explain: $err_msg")
                     return 1u8
@@ -691,6 +794,23 @@ pub fn main() -> u8 {
         if !cfg.cli_error.is_empty() {
             std.sys.Stdio.eprintln(cfg.cli_error)
             return 2u8
+        }
+        if !cfg.demo {
+            let explicit_sock = if cfg.socket_explicit { cfg.socket_path.clone() } else { "" }
+            match docker.resolve_docker_socket(
+                explicit_sock,
+                std.sys.Env.var("DOCKER_HOST"),
+                std.sys.Env.var("HOME"),
+                std.sys.Env.var("XDG_RUNTIME_DIR"),
+            ) {
+                .Ok(resolved_sock) => cfg.socket_path = resolved_sock,
+                .Err(sock_err) => {
+                    if !cfg.k8s {
+                        std.sys.Stdio.eprintln("harpoon: $sock_err")
+                        return 2u8
+                    }
+                },
+            }
         }
         if cfg.demo {
             let initial_ctx = if !cfg.kube_context.is_empty() {

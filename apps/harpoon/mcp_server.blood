@@ -3,6 +3,10 @@ namespace harpoon
 @derive(std.Json)
 priv struct ListArgs {
     pub all: bool = true,
+    @std.Json(rename: "namespace") pub ns: Option<str> = .None,
+    pub stack: Option<str> = .None,
+    pub unhealthy_only: bool = false,
+    pub limit: u64 = 200u64,
     pub provider: str = "",
 }
 
@@ -18,6 +22,9 @@ priv struct TailLogsArgs {
     pub container: str = "",
     pub tail: u64 = 100u64,
     pub only_errors: bool = false,
+    pub previous: bool = false,
+    pub since_seconds: u64 = 0u64,
+    pub query: str = "",
     pub provider: str = "",
 }
 
@@ -33,12 +40,14 @@ priv struct ListEventsArgs {
 @derive(std.Json)
 priv struct StatsArgs {
     pub id: Option<str> = .None,
+    @std.Json(rename: "namespace") pub ns: Option<str> = .None,
     pub provider: str = "",
 }
 
 @derive(std.Json)
 priv struct ExplainArgs {
     pub id: Option<str> = .None,
+    @std.Json(rename: "namespace") pub ns: Option<str> = .None,
     pub provider: str = "",
 }
 
@@ -97,6 +106,8 @@ pub struct SafeWorkloadInspect {
     pub restart_count: u64,
     pub exit_code: i64,
     pub oom_killed: bool,
+    pub has_runtime_error: bool = false,
+    pub health_failing_streak: u64 = 0u64,
     pub started_at: str,
     pub finished_at: str,
 }
@@ -110,6 +121,8 @@ pub fn to_safe_inspect(move d: domain.WorkloadDetail) -> SafeWorkloadInspect {
         restart_count: d.restart_count,
         exit_code: d.exit_code,
         oom_killed: d.oom_killed,
+        has_runtime_error: !d.error_message.is_empty() || !d.health_output.is_empty(),
+        health_failing_streak: d.health_failing_streak,
         started_at: d.started_at,
         finished_at: d.finished_at,
     }
@@ -143,22 +156,25 @@ priv fn cap_health_issues(issues: [domain.HealthIssue], limit: u64) -> Vec<domai
 
 priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
     let list_schema = mcp.Schema.parse(
-        r#"{"type":"object","properties":{"all":{"type":"boolean","description":"Include stopped containers (default true)."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider (must match server binding unless --allow-all-providers is enabled)."}}}"#,
+        r#"{"type":"object","additionalProperties":false,"properties":{"all":{"type":"boolean","description":"Include stopped containers (default true)."},"namespace":{"type":"string","description":"Optional Kubernetes namespace filter (kubernetes only)."},"stack":{"type":"string","description":"Optional Docker Compose stack filter (docker only)."},"unhealthy_only":{"type":"boolean","description":"Return only unhealthy workloads (default false)."},"limit":{"type":"integer","minimum":1,"maximum":500,"description":"Maximum items returned (1-500, default 200)."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider (must match server binding unless --allow-all-providers is enabled)."}}}"#,
+    )?
+    let topo_schema = mcp.Schema.parse(
+        r#"{"type":"object","additionalProperties":false,"properties":{"all":{"type":"boolean","description":"Include stopped containers (default true)."},"namespace":{"type":"string","description":"Optional Kubernetes namespace filter (kubernetes only)."},"stack":{"type":"string","description":"Optional Docker Compose stack filter (docker only)."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider (must match server binding unless --allow-all-providers is enabled)."}}}"#,
     )?
     let inspect_schema = mcp.Schema.parse(
-        r#"{"type":"object","properties":{"id":{"type":"string","description":"Validated container ID/name or Kubernetes namespace/pod."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider."}},"required":["id"]}"#,
+        r#"{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","description":"Validated container ID/name or Kubernetes namespace/pod."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider."}},"required":["id"]}"#,
     )?
     let logs_schema = mcp.Schema.parse(
-        r#"{"type":"object","properties":{"id":{"type":"string","description":"Validated container ID/name or Kubernetes namespace/pod."},"container":{"type":"string","description":"Optional Kubernetes container name for multi-container pods."},"tail":{"type":"integer","description":"Trailing log lines (1-500, default 100)."},"only_errors":{"type":"boolean","description":"Return only stderr or ERROR/FATAL lines."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider."}},"required":["id"]}"#,
+        r#"{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","description":"Validated container ID/name or Kubernetes namespace/pod."},"container":{"type":"string","description":"Optional Kubernetes container name for multi-container pods."},"tail":{"type":"integer","minimum":1,"maximum":500,"description":"Trailing log lines (1-500, default 100)."},"only_errors":{"type":"boolean","description":"Return only stderr or error/panic/fatal/OOM lines."},"previous":{"type":"boolean","description":"Fetch previous terminated container logs on Kubernetes (default false)."},"since_seconds":{"type":"integer","minimum":1,"description":"Only return logs newer than N seconds on Kubernetes."},"query":{"type":"string","description":"Optional case-insensitive substring filter applied to log lines."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider."}},"required":["id"]}"#,
     )?
     let events_schema = mcp.Schema.parse(
         r#"{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","description":"Optional Kubernetes namespace/pod to scope events to a single pod."},"namespace":{"type":"string","description":"Optional Kubernetes namespace when listing namespace-wide events."},"only_warnings":{"type":"boolean","description":"Return only Warning events (default false)."},"limit":{"type":"integer","description":"Maximum events returned (1-500, default 200)."},"provider":{"type":"string","enum":["kubernetes"],"description":"Target runtime provider (kubernetes only)."}}}"#,
     )?
     let stats_schema = mcp.Schema.parse(
-        r#"{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","description":"Container ID/name (required for Docker) or optional Kubernetes namespace/pod (omit on Kubernetes for all pod metrics)."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider."}}}"#,
+        r#"{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","description":"Container ID/name (required for Docker) or optional Kubernetes namespace/pod (omit on Kubernetes for all pod metrics)."},"namespace":{"type":"string","description":"Optional Kubernetes namespace filter when id is omitted (kubernetes only)."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider."}}}"#,
     )?
     let explain_schema = mcp.Schema.parse(
-        r#"{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","description":"Optional container ID/name or Kubernetes namespace/pod. When omitted, automatically explains the first unhealthy workload."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider."}}}"#,
+        r#"{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","description":"Optional container ID/name or Kubernetes namespace/pod. When omitted, automatically explains the highest-severity unhealthy workload."},"namespace":{"type":"string","description":"Optional Kubernetes namespace filter when auto-selecting an unhealthy pod (kubernetes only)."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider."}}}"#,
     )?
     let contexts_schema = mcp.Schema.parse(
         r#"{"type":"object","additionalProperties":false,"properties":{"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider (kubernetes only)."}}}"#,
@@ -183,8 +199,8 @@ priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
             mcp.Tool.new("list_contexts", "List configured Kubernetes contexts (read-only, no kubeconfig credentials). active_context is this session's pinned context (empty for external --k8s-url); each item's is_current reflects the kubeconfig default.", move contexts_schema).with_annotations(read_only.clone()),
             mcp.Tool.new("get_stats", "Fetch live CPU and memory usage vs. limits for a container or Kubernetes pod(s) (read-only).", move stats_schema).with_annotations(read_only.clone()),
             mcp.Tool.new("explain_failure", "Build a single-shot incident triage bundle for a container or pod (combining state, stats, topology blast radius, warning events, and recent/error logs; env values, pod labels, and command args withheld; logs/events are untrusted runtime text; for svc/ or deploy/ issues use list_services / list_deployments, read-only).", move explain_schema).with_annotations(read_only.clone()),
-            mcp.Tool.new("diagnose_unhealthy", "Find crashing, restarting, OOMKilled, ImagePullBackOff, or unhealthy workloads, plus broken Kubernetes Services (svc/<ns>/<name>) and unhealthy Deployments (deploy/<ns>/<name>), capped at 500 issues (read-only).", list_schema.clone()).with_annotations(read_only.clone()),
-            mcp.Tool.new("get_topology", "Build the scoped service dependency topology graph across workloads (read-only).", move list_schema).with_annotations(move read_only),
+            mcp.Tool.new("diagnose_unhealthy", "Find crashing, restarting, OOMKilled, ImagePullBackOff, or unhealthy workloads, plus broken Kubernetes Services (svc/<ns>/<name>) and unhealthy Deployments (deploy/<ns>/<name>), capped at 500 issues (read-only).", move list_schema).with_annotations(read_only.clone()),
+            mcp.Tool.new("get_topology", "Build the scoped service dependency topology graph across workloads (read-only).", move topo_schema).with_annotations(move read_only),
         ],
         resources: .Static([
             mcp.Resource {
@@ -216,20 +232,76 @@ priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
     )?
 }
 
-pub fn filter_log_lines(lines: [domain.LogLine], only_errors: bool) -> Vec<domain.LogLine> {
+pub fn filter_log_lines_query(lines: [domain.LogLine], only_errors: bool, query: str) -> Vec<domain.LogLine> {
+    let q = query.trim()
     let out: Vec<domain.LogLine> = []
     for line in lines {
-        if only_errors
-            && line.stream != domain.LogStreamKind.Stderr
-            && !line.text.contains("ERROR")
-            && !line.text.contains("FATAL")
-            && !line.text.contains("fatal")
-        {
+        if only_errors && !domain.is_error_log_line(line) {
+            continue
+        }
+        if !q.is_empty() && !domain.contains_ci(line.text, q) {
             continue
         }
         out.push(line.clone())
     }
     move out
+}
+
+pub fn filter_log_lines(lines: [domain.LogLine], only_errors: bool) -> Vec<domain.LogLine> {
+    filter_log_lines_query(lines, only_errors, "")
+}
+
+priv fn resolve_scope_filter(
+    tool: str,
+    is_k8s: bool,
+    ns_opt: Option<str>,
+    stack_opt: Option<str>,
+) -> Result<str, str> {
+    if is_k8s {
+        if stack_opt is .Some(_) {
+            return .Err("$tool: 'stack' is only supported on docker (use 'namespace' on kubernetes)")
+        }
+        match ns_opt {
+            .Some(v) if v.is_empty() => .Err("$tool: namespace cannot be empty"),
+            .Some(v) => .Ok(v.clone()),
+            .None => .Ok(""),
+        }
+    } else {
+        if ns_opt is .Some(_) {
+            return .Err("$tool: 'namespace' is only supported on kubernetes (use 'stack' on docker)")
+        }
+        match stack_opt {
+            .Some(v) if v.is_empty() => .Err("$tool: stack cannot be empty"),
+            .Some(v) => .Ok(v.clone()),
+            .None => .Ok(""),
+        }
+    }
+}
+
+priv fn filter_topology_by_stack(graph: domain.TopologyGraph, stack_name: str) -> domain.TopologyGraph {
+    if stack_name.is_empty() {
+        return graph.clone()
+    }
+    let keep_ids: Map<str, bool> = std.Map.new()
+    let nodes: Vec<domain.TopoNode> = []
+    for n in graph.nodes {
+        if n.stack == stack_name {
+            keep_ids.insert(n.workload_id.clone(), true)
+            nodes.push(n.clone())
+        }
+    }
+    let edges: Vec<domain.TopoEdge> = []
+    for e in graph.edges {
+        if keep_ids.lookup(e.from_id) is .Some(_) && keep_ids.lookup(e.to_id) is .Some(_) {
+            edges.push(e.clone())
+        }
+    }
+    domain.TopologyGraph {
+        nodes: move nodes,
+        edges: move edges,
+        broken_services: [],
+        deployments: [],
+    }
 }
 
 priv fn check_null_fields(raw_json: str, fields: [str]) -> Option<str> {
@@ -291,6 +363,12 @@ pub fn dispatch_mcp_tool_text(
     let raw_args = if args_json.is_empty() { "{}" } else { args_json }
     match name {
         "list_stacks" => {
+            if check_unknown_object_keys(raw_args, ["all", "namespace", "stack", "unhealthy_only", "limit", "provider"]) is .Some(bad_key) {
+                return (true, "unknown argument '$bad_key' for list_stacks")
+            }
+            if check_null_fields(raw_args, ["all", "namespace", "stack", "unhealthy_only", "limit", "provider"]) is .Some(null_key) {
+                return (true, "list_stacks: '$null_key' cannot be null")
+            }
             let args = match try std.json.decode<ListArgs>(raw_args) {
                 .Ok(a) => a,
                 .Err(bad) => return (true, bad.format()),
@@ -299,19 +377,59 @@ pub fn dispatch_mcp_tool_text(
                 .Some(b) => b,
                 .None => return (true, "provider '${args.provider}' rejected (bound to '$bound_provider')"),
             }
+            let scope = match resolve_scope_filter("list_stacks", is_k8s, args.ns, args.stack) {
+                .Ok(s) => s,
+                .Err(msg) => return (true, msg),
+            }
+            let cap = if args.limit < 1u64 || args.limit > 500u64 {
+                return (true, "list_stacks: limit must be between 1 and 500")
+            } else {
+                args.limit
+            }
             if is_k8s {
-                match try kube.list_stacks() {
-                    .Ok(stacks) => (false, std.json.encode(strip_stacks_for_mcp(stacks))),
+                match try kube.list_stacks_in_namespace(scope) {
+                    .Ok(stacks) => {
+                        let out: Vec<domain.Stack> = []
+                        for s in strip_stacks_for_mcp(stacks) {
+                            if args.unhealthy_only && s.unhealthy_count == 0u64 {
+                                continue
+                            }
+                            if out.len() < cap {
+                                out.push(s.clone())
+                            }
+                        }
+                        (false, std.json.encode(out))
+                    },
                     .Err(err) => (true, kube_err_summary(err)),
                 }
             } else {
                 match try docker.list_stacks(args.all) {
-                    .Ok(stacks) => (false, std.json.encode(strip_stacks_for_mcp(stacks))),
+                    .Ok(stacks) => {
+                        let out: Vec<domain.Stack> = []
+                        for s in strip_stacks_for_mcp(stacks) {
+                            if !scope.is_empty() && s.name != scope {
+                                continue
+                            }
+                            if args.unhealthy_only && s.unhealthy_count == 0u64 {
+                                continue
+                            }
+                            if out.len() < cap {
+                                out.push(s.clone())
+                            }
+                        }
+                        (false, std.json.encode(out))
+                    },
                     .Err(err) => (true, docker_err_summary(err)),
                 }
             }
         },
         "list_workloads" => {
+            if check_unknown_object_keys(raw_args, ["all", "namespace", "stack", "unhealthy_only", "limit", "provider"]) is .Some(bad_key) {
+                return (true, "unknown argument '$bad_key' for list_workloads")
+            }
+            if check_null_fields(raw_args, ["all", "namespace", "stack", "unhealthy_only", "limit", "provider"]) is .Some(null_key) {
+                return (true, "list_workloads: '$null_key' cannot be null")
+            }
             let args = match try std.json.decode<ListArgs>(raw_args) {
                 .Ok(a) => a,
                 .Err(bad) => return (true, bad.format()),
@@ -320,19 +438,65 @@ pub fn dispatch_mcp_tool_text(
                 .Some(b) => b,
                 .None => return (true, "provider '${args.provider}' rejected (bound to '$bound_provider')"),
             }
+            let scope = match resolve_scope_filter("list_workloads", is_k8s, args.ns, args.stack) {
+                .Ok(s) => s,
+                .Err(msg) => return (true, msg),
+            }
+            let cap = if args.limit < 1u64 || args.limit > 500u64 {
+                return (true, "list_workloads: limit must be between 1 and 500")
+            } else {
+                args.limit
+            }
             if is_k8s {
-                match try kube.list_workloads() {
-                    .Ok(workloads) => (false, std.json.encode(strip_workloads_for_mcp(workloads))),
+                match try kube.list_workloads_in_namespace(scope) {
+                    .Ok(workloads) => {
+                        let out: Vec<domain.Workload> = []
+                        for w in strip_workloads_for_mcp(workloads) {
+                            if args.unhealthy_only && !domain.is_workload_unhealthy(w) {
+                                continue
+                            }
+                            if out.len() < cap {
+                                out.push(w.clone())
+                            }
+                        }
+                        (false, std.json.encode(out))
+                    },
                     .Err(err) => (true, kube_err_summary(err)),
                 }
             } else {
                 match try docker.list_workloads(args.all) {
-                    .Ok(workloads) => (false, std.json.encode(strip_workloads_for_mcp(workloads))),
+                    .Ok(workloads) => {
+                        let out: Vec<domain.Workload> = []
+                        for w in strip_workloads_for_mcp(workloads) {
+                            if !scope.is_empty() {
+                                let w_st = match w.stack {
+                                    .Some(st) if !st.is_empty() => st,
+                                    _ => "standalone",
+                                }
+                                if w_st != scope {
+                                    continue
+                                }
+                            }
+                            if args.unhealthy_only && !domain.is_workload_unhealthy(w) {
+                                continue
+                            }
+                            if out.len() < cap {
+                                out.push(w.clone())
+                            }
+                        }
+                        (false, std.json.encode(out))
+                    },
                     .Err(err) => (true, docker_err_summary(err)),
                 }
             }
         },
         "inspect_workload" => {
+            if check_unknown_object_keys(raw_args, ["id", "provider"]) is .Some(bad_key) {
+                return (true, "unknown argument '$bad_key' for inspect_workload")
+            }
+            if check_null_fields(raw_args, ["id", "provider"]) is .Some(null_key) {
+                return (true, "inspect_workload: '$null_key' must be a string, not null")
+            }
             let args = match try std.json.decode<InspectArgs>(raw_args) {
                 .Ok(a) => a,
                 .Err(bad) => return (true, bad.format()),
@@ -354,6 +518,12 @@ pub fn dispatch_mcp_tool_text(
             }
         },
         "tail_logs" => {
+            if check_unknown_object_keys(raw_args, ["id", "container", "tail", "only_errors", "previous", "since_seconds", "query", "provider"]) is .Some(bad_key) {
+                return (true, "unknown argument '$bad_key' for tail_logs")
+            }
+            if check_null_fields(raw_args, ["id", "container", "tail", "only_errors", "previous", "since_seconds", "query", "provider"]) is .Some(null_key) {
+                return (true, "tail_logs: '$null_key' cannot be null")
+            }
             let args = match try std.json.decode<TailLogsArgs>(raw_args) {
                 .Ok(a) => a,
                 .Err(bad) => return (true, bad.format()),
@@ -370,13 +540,22 @@ pub fn dispatch_mcp_tool_text(
                 args.tail
             }
             if is_k8s {
-                match try kube.tail_logs_container(args.id, args.container, capped) {
-                    .Ok(lines) => (false, std.json.encode(filter_log_lines(lines, args.only_errors))),
+                match try kube.tail_logs_options(args.id, args.container, capped, args.previous, args.since_seconds) {
+                    .Ok(lines) => (false, std.json.encode(filter_log_lines_query(lines, args.only_errors, args.query))),
                     .Err(err) => (true, kube_err_summary(err)),
                 }
             } else {
+                if args.previous {
+                    return (true, "tail_logs: 'previous' is only supported on kubernetes")
+                }
+                if args.since_seconds > 0u64 {
+                    return (true, "tail_logs: 'since_seconds' is only supported on kubernetes")
+                }
+                if !args.container.is_empty() {
+                    return (true, "tail_logs: 'container' is only supported on kubernetes")
+                }
                 match try docker.tail_logs(args.id, capped) {
-                    .Ok(lines) => (false, std.json.encode(filter_log_lines(lines, args.only_errors))),
+                    .Ok(lines) => (false, std.json.encode(filter_log_lines_query(lines, args.only_errors, args.query))),
                     .Err(err) => (true, docker_err_summary(err)),
                 }
             }
@@ -566,10 +745,10 @@ pub fn dispatch_mcp_tool_text(
             }
         },
         "get_stats" => {
-            if check_unknown_object_keys(raw_args, ["id", "provider"]) is .Some(bad_key) {
+            if check_unknown_object_keys(raw_args, ["id", "namespace", "provider"]) is .Some(bad_key) {
                 return (true, "unknown argument '$bad_key' for get_stats")
             }
-            if check_null_fields(raw_args, ["id", "provider"]) is .Some(null_key) {
+            if check_null_fields(raw_args, ["id", "namespace", "provider"]) is .Some(null_key) {
                 return (true, "get_stats: '$null_key' must be a string, not null")
             }
             let args = match try std.json.decode<StatsArgs>(raw_args) {
@@ -580,15 +759,24 @@ pub fn dispatch_mcp_tool_text(
                 .Some(b) => b,
                 .None => return (true, "provider '${args.provider}' rejected (bound to '$bound_provider')"),
             }
+            let scoped_ns = match resolve_scope_filter("get_stats", is_k8s, args.ns, .None) {
+                .Ok(s) => s,
+                .Err(msg) => return (true, msg),
+            }
             if is_k8s {
                 match args.id {
                     .Some(raw_id) if raw_id.is_empty() => (true, "get_stats: id cannot be empty"),
-                    .Some(raw_id) => match try kube.get_pod_stats(raw_id) {
-                        .Ok(.Some(st)) => (false, std.json.encode(StatsResponse { stats: [st], note: "" })),
-                        .Ok(.None) => (false, std.json.encode(StatsResponse { stats: [], note: "Metrics Server unavailable or pod has no active metrics" })),
-                        .Err(err) => (true, kube_err_summary(err)),
+                    .Some(raw_id) => {
+                        if !scoped_ns.is_empty() {
+                            return (true, "get_stats: pass either 'id' (namespace/pod) or 'namespace', not both")
+                        }
+                        match try kube.get_pod_stats(raw_id) {
+                            .Ok(.Some(st)) => (false, std.json.encode(StatsResponse { stats: [st], note: "" })),
+                            .Ok(.None) => (false, std.json.encode(StatsResponse { stats: [], note: "Metrics Server unavailable or pod has no active metrics" })),
+                            .Err(err) => (true, kube_err_summary(err)),
+                        }
                     },
-                    .None => match try kube.list_pod_stats() {
+                    .None => match try kube.list_pod_stats_in_namespace(scoped_ns) {
                         .Ok(items) => {
                             let note = if items.is_empty() { "Metrics Server unavailable or no pod metrics reported" } else { "" }
                             (false, std.json.encode(StatsResponse { stats: move items, note }))
@@ -607,10 +795,10 @@ pub fn dispatch_mcp_tool_text(
             }
         },
         "explain_failure" => {
-            if check_unknown_object_keys(raw_args, ["id", "provider"]) is .Some(bad_key) {
+            if check_unknown_object_keys(raw_args, ["id", "namespace", "provider"]) is .Some(bad_key) {
                 return (true, "unknown argument '$bad_key' for explain_failure")
             }
-            if check_null_fields(raw_args, ["id", "provider"]) is .Some(null_key) {
+            if check_null_fields(raw_args, ["id", "namespace", "provider"]) is .Some(null_key) {
                 return (true, "explain_failure: '$null_key' must be a string, not null")
             }
             let args = match try std.json.decode<ExplainArgs>(raw_args) {
@@ -621,7 +809,11 @@ pub fn dispatch_mcp_tool_text(
                 .Some(b) => b,
                 .None => return (true, "provider '${args.provider}' rejected (bound to '$bound_provider')"),
             }
-            let (is_err, bundle_opt, err_msg) = build_incident_bundle(args.id, is_k8s)
+            let scoped_ns = match resolve_scope_filter("explain_failure", is_k8s, args.ns, .None) {
+                .Ok(s) => s,
+                .Err(msg) => return (true, msg),
+            }
+            let (is_err, bundle_opt, err_msg) = build_incident_bundle_scoped(args.id, scoped_ns, is_k8s)
             if is_err {
                 return (true, err_msg)
             }
@@ -631,6 +823,12 @@ pub fn dispatch_mcp_tool_text(
             }
         },
         "diagnose_unhealthy" => {
+            if check_unknown_object_keys(raw_args, ["all", "namespace", "stack", "unhealthy_only", "limit", "provider"]) is .Some(bad_key) {
+                return (true, "unknown argument '$bad_key' for diagnose_unhealthy")
+            }
+            if check_null_fields(raw_args, ["all", "namespace", "stack", "unhealthy_only", "limit", "provider"]) is .Some(null_key) {
+                return (true, "diagnose_unhealthy: '$null_key' cannot be null")
+            }
             let args = match try std.json.decode<ListArgs>(raw_args) {
                 .Ok(a) => a,
                 .Err(bad) => return (true, bad.format()),
@@ -639,19 +837,43 @@ pub fn dispatch_mcp_tool_text(
                 .Some(b) => b,
                 .None => return (true, "provider '${args.provider}' rejected (bound to '$bound_provider')"),
             }
+            let scope = match resolve_scope_filter("diagnose_unhealthy", is_k8s, args.ns, args.stack) {
+                .Ok(s) => s,
+                .Err(msg) => return (true, msg),
+            }
+            let cap = if args.limit < 1u64 || args.limit > 500u64 {
+                return (true, "diagnose_unhealthy: limit must be between 1 and 500")
+            } else {
+                args.limit
+            }
             if is_k8s {
-                match try kube.diagnose() {
-                    .Ok(issues) => (false, std.json.encode(cap_health_issues(issues, 500u64))),
+                match try kube.diagnose_in_namespace(scope) {
+                    .Ok(issues) => (false, std.json.encode(cap_health_issues(issues, cap))),
                     .Err(err) => (true, kube_err_summary(err)),
                 }
             } else {
                 match try docker.diagnose(args.all) {
-                    .Ok(issues) => (false, std.json.encode(cap_health_issues(issues, 500u64))),
+                    .Ok(issues) => {
+                        let filtered: Vec<domain.HealthIssue> = []
+                        for iss in issues {
+                            if !scope.is_empty() && iss.stack_name != scope {
+                                continue
+                            }
+                            filtered.push(iss.clone())
+                        }
+                        (false, std.json.encode(cap_health_issues(filtered, cap)))
+                    },
                     .Err(err) => (true, docker_err_summary(err)),
                 }
             }
         },
         "get_topology" => {
+            if check_unknown_object_keys(raw_args, ["all", "namespace", "stack", "provider"]) is .Some(bad_key) {
+                return (true, "unknown argument '$bad_key' for get_topology")
+            }
+            if check_null_fields(raw_args, ["all", "namespace", "stack", "provider"]) is .Some(null_key) {
+                return (true, "get_topology: '$null_key' cannot be null")
+            }
             let args = match try std.json.decode<ListArgs>(raw_args) {
                 .Ok(a) => a,
                 .Err(bad) => return (true, bad.format()),
@@ -660,14 +882,18 @@ pub fn dispatch_mcp_tool_text(
                 .Some(b) => b,
                 .None => return (true, "provider '${args.provider}' rejected (bound to '$bound_provider')"),
             }
+            let scope = match resolve_scope_filter("get_topology", is_k8s, args.ns, args.stack) {
+                .Ok(s) => s,
+                .Err(msg) => return (true, msg),
+            }
             if is_k8s {
-                match try kube.build_topology() {
+                match try kube.build_topology_in_namespace(scope) {
                     .Ok(graph) => (false, std.json.encode(graph)),
                     .Err(err) => (true, kube_err_summary(err)),
                 }
             } else {
                 match try docker.build_topology(args.all) {
-                    .Ok(graph) => (false, std.json.encode(graph)),
+                    .Ok(graph) => (false, std.json.encode(filter_topology_by_stack(graph, scope))),
                     .Err(err) => (true, docker_err_summary(err)),
                 }
             }

@@ -87,6 +87,8 @@ pub struct WorkloadDetail {
     pub exit_code: i64,
     pub oom_killed: bool,
     pub error_message: str,
+    pub health_failing_streak: u64 = 0u64,
+    pub health_output: str = "",
     pub started_at: str,
     pub finished_at: str,
     pub memory_limit_bytes: Option<u64> = .None,
@@ -179,8 +181,49 @@ pub fn is_workload_unhealthy(w: Workload) -> bool {
         .Dead | .Restarting => true,
         .Exited => !is_clean_exit(w),
         .Running => w.health == HealthStatus.Unhealthy,
+        .Created => w.health == HealthStatus.Unhealthy,
         _ => false,
     }
+}
+
+priv fn is_ascii_word_ch(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+pub fn text_has_error_signal(text: str) -> bool {
+    let low = ascii_lower_str(text)
+    if low.contains("error")
+        || low.contains("fatal")
+        || low.contains("panic")
+        || low.contains("exception")
+        || low.contains("traceback")
+        || low.contains("segfault")
+        || low.contains("segmentation fault")
+        || low.contains("out of memory")
+        || low.contains("oomkilled")
+        || low.contains("oom-kill")
+        || low.contains("oom_kill")
+    {
+        return true
+    }
+    let n = low.len()
+    if n < 3u64 {
+        return false
+    }
+    for i in 0u64..(n - 2u64) {
+        if low.byte(i) == 'o' && low.byte(i + 1u64) == 'o' && low.byte(i + 2u64) == 'm' {
+            let left_ok = i == 0u64 || !is_ascii_word_ch(low.byte(i - 1u64))
+            let right_ok = i + 3u64 >= n || !is_ascii_word_ch(low.byte(i + 3u64))
+            if left_ok && right_ok {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn is_error_log_line(line: LogLine) -> bool {
+    line.stream == LogStreamKind.Stderr || text_has_error_signal(line.text)
 }
 
 pub fn format_ports_compact(ports: [PortMapping]) -> str {

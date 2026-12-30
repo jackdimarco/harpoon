@@ -2,7 +2,7 @@
 
 A fast, zero-bloat native GPU diagnostic workstation for Docker, Compose, and Kubernetes, written in [Blood](https://github.com/anomalyco/blood).
 
-Designed as a lightweight (~2.5 MB) native companion to your local Docker daemon and `kubectl` clusters: jump straight to unhealthy containers or failing Kubernetes pods, trace scoped service config references on a GPU Bezier topology map, inspect scrubbed config and scrollable logs, and expose the same read-only evidence to coding agents over MCP.
+Designed as a lightweight (~4 MB stripped native binary) companion to your local Docker daemon and `kubectl` clusters: jump straight to unhealthy containers or failing Kubernetes pods, trace scoped service config references on a GPU Bezier topology map, inspect scrubbed config and scrollable logs, and expose the same read-only evidence to coding agents over MCP.
 
 ## Architecture
 

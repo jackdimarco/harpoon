@@ -78,30 +78,63 @@ priv fn check_status(resp: RawResponse, resource_id: str) fails { Error } {
     }
 }
 
+priv fn pods_list_path(ns: str) -> str fails { Error } {
+    if ns.is_empty() {
+        return "/api/v1/pods"
+    }
+    if !validate_dns_label(ns, 63u64) {
+        fail Error.Api { status: 400u16, message: "invalid namespace: '$ns'" }
+    }
+    "/api/v1/namespaces/$ns/pods"
+}
+
+pub fn list_workloads_in_namespace(ns: str) -> Vec<domain.Workload>
+    needs { Transport }
+    fails { Error }
+{
+    let path = pods_list_path(ns)?
+    let resp = Transport.request(http.Method.Get, path)?
+    check_status(resp, "")?
+    decode_pod_list(resp.body)?
+}
+
 pub fn list_workloads() -> Vec<domain.Workload>
     needs { Transport }
     fails { Error }
 {
-    let resp = Transport.request(http.Method.Get, "/api/v1/pods")?
+    list_workloads_in_namespace("")?
+}
+
+pub fn list_workload_details_in_namespace(ns: str, redact_secrets: bool) -> Vec<domain.WorkloadDetail>
+    needs { Transport }
+    fails { Error }
+{
+    let path = pods_list_path(ns)?
+    let resp = Transport.request(http.Method.Get, path)?
     check_status(resp, "")?
-    decode_pod_list(resp.body)?
+    decode_pod_list_details(resp.body, redact_secrets)?
 }
 
 pub fn list_workload_details(redact_secrets: bool) -> Vec<domain.WorkloadDetail>
     needs { Transport }
     fails { Error }
 {
-    let resp = Transport.request(http.Method.Get, "/api/v1/pods")?
-    check_status(resp, "")?
-    decode_pod_list_details(resp.body, redact_secrets)?
+    list_workload_details_in_namespace("", redact_secrets)?
+}
+
+pub fn list_stacks_in_namespace(ns: str) -> Vec<domain.Stack>
+    needs { Transport }
+    fails { Error }
+{
+    let workloads = list_workloads_in_namespace(ns)?
+    domain.group_stacks(workloads)
 }
 
 pub fn list_stacks() -> Vec<domain.Stack>
     needs { Transport }
     fails { Error }
 {
-    let workloads = list_workloads()?
-    domain.group_stacks(workloads)
+    list_stacks_in_namespace("")?
 }
 
 pub fn inspect_workload(id: str, redact_secrets: bool) -> domain.WorkloadDetail
@@ -121,7 +154,13 @@ pub fn inspect_workload(id: str, redact_secrets: bool) -> domain.WorkloadDetail
     detail
 }
 
-pub fn tail_logs_container(id: str, container: str, tail: u64) -> Vec<domain.LogLine>
+pub fn tail_logs_options(
+    id: str,
+    container: str,
+    tail: u64,
+    previous: bool,
+    since_seconds: u64,
+) -> Vec<domain.LogLine>
     needs { Transport }
     fails { Error }
 {
@@ -135,10 +174,19 @@ pub fn tail_logs_container(id: str, container: str, tail: u64) -> Vec<domain.Log
     } else {
         ""
     }
-    let path = "/api/v1/namespaces/$ns/pods/$name/log?timestamps=true&tailLines=$capped$container_q"
+    let prev_q = if previous { "&previous=true" } else { "" }
+    let since_q = if since_seconds > 0u64 { "&sinceSeconds=$since_seconds" } else { "" }
+    let path = "/api/v1/namespaces/$ns/pods/$name/log?timestamps=true&tailLines=$capped$container_q$prev_q$since_q"
     let resp = Transport.request(http.Method.Get, path)?
     check_status(resp, id)?
     decode_pod_logs(resp.body)
+}
+
+pub fn tail_logs_container(id: str, container: str, tail: u64) -> Vec<domain.LogLine>
+    needs { Transport }
+    fails { Error }
+{
+    tail_logs_options(id, container, tail, false, 0u64)?
 }
 
 pub fn tail_logs(id: str, tail: u64) -> Vec<domain.LogLine>
@@ -267,12 +315,19 @@ pub fn list_pod_events(id: str) -> Vec<domain.RuntimeEvent>
     list_pod_events_with_uid(id, "")?
 }
 
+pub fn diagnose_pods_in_namespace(ns: str) -> Vec<domain.HealthIssue>
+    needs { Transport }
+    fails { Error }
+{
+    let workloads = list_workloads_in_namespace(ns)?
+    domain.diagnose_workloads(workloads)
+}
+
 pub fn diagnose_pods() -> Vec<domain.HealthIssue>
     needs { Transport }
     fails { Error }
 {
-    let workloads = list_workloads()?
-    domain.diagnose_workloads(workloads)
+    diagnose_pods_in_namespace("")?
 }
 
 priv fn is_rbac_or_missing(err: Error) -> Option<u16> {
@@ -284,21 +339,22 @@ priv fn is_rbac_or_missing(err: Error) -> Option<u16> {
     }
 }
 
-pub fn diagnose() -> Vec<domain.HealthIssue>
+pub fn diagnose_in_namespace(ns: str) -> Vec<domain.HealthIssue>
     needs { Transport }
     fails { Error }
 {
-    let workloads = list_workloads()?
+    let workloads = list_workloads_in_namespace(ns)?
     let issues = domain.diagnose_workloads(workloads)
+    let scope_lbl = if ns.is_empty() { "cluster" } else { ns.clone() }
     // Only RBAC/unavailable 403/404 degrades gracefully (with an explicit warning note); 500/decode errors fail loudly.
-    let deployments: Vec<domain.DeploymentSummary> = match try list_deployments("") {
+    let deployments: Vec<domain.DeploymentSummary> = match try list_deployments(ns) {
         .Ok(ds) => move ds,
         .Err(err) => match is_rbac_or_missing(err) {
             .Some(code) => {
                 issues.push(domain.HealthIssue {
-                    workload_id: "deploy/cluster",
-                    workload_name: "deploy/cluster",
-                    stack_name: "cluster",
+                    workload_id: "deploy/$scope_lbl",
+                    workload_name: "deploy/$scope_lbl",
+                    stack_name: scope_lbl.clone(),
                     severity: .Warning,
                     summary: "Deployment checks skipped (Kubernetes API HTTP $code)",
                 })
@@ -307,14 +363,14 @@ pub fn diagnose() -> Vec<domain.HealthIssue>
             .None => fail err,
         },
     }
-    let services: Vec<domain.ServiceSummary> = match try list_services_raw("") {
+    let services: Vec<domain.ServiceSummary> = match try list_services_raw(ns) {
         .Ok(raw) => domain.resolve_services_against_pods_and_deployments(raw, workloads, deployments),
         .Err(err) => match is_rbac_or_missing(err) {
             .Some(code) => {
                 issues.push(domain.HealthIssue {
-                    workload_id: "svc/cluster",
-                    workload_name: "svc/cluster",
-                    stack_name: "cluster",
+                    workload_id: "svc/$scope_lbl",
+                    workload_name: "svc/$scope_lbl",
+                    stack_name: scope_lbl,
                     severity: .Warning,
                     summary: "Service checks skipped (Kubernetes API HTTP $code)",
                 })
@@ -329,19 +385,26 @@ pub fn diagnose() -> Vec<domain.HealthIssue>
     move issues
 }
 
-pub fn build_topology() -> domain.TopologyGraph
+pub fn diagnose() -> Vec<domain.HealthIssue>
     needs { Transport }
     fails { Error }
 {
-    let details = list_workload_details(true)?
-    let services: Vec<domain.ServiceSummary> = match try list_services_raw("") {
+    diagnose_in_namespace("")?
+}
+
+pub fn build_topology_in_namespace(ns: str) -> domain.TopologyGraph
+    needs { Transport }
+    fails { Error }
+{
+    let details = list_workload_details_in_namespace(ns, true)?
+    let services: Vec<domain.ServiceSummary> = match try list_services_raw(ns) {
         .Ok(s) => move s,
         .Err(err) => match is_rbac_or_missing(err) {
             .Some(_) => [],
             .None => fail err,
         },
     }
-    let deployments: Vec<domain.DeploymentSummary> = match try list_deployments("") {
+    let deployments: Vec<domain.DeploymentSummary> = match try list_deployments(ns) {
         .Ok(d) => move d,
         .Err(err) => match is_rbac_or_missing(err) {
             .Some(_) => [],
@@ -349,4 +412,11 @@ pub fn build_topology() -> domain.TopologyGraph
         },
     }
     domain.build_kube_topology(details, services, deployments)
+}
+
+pub fn build_topology() -> domain.TopologyGraph
+    needs { Transport }
+    fails { Error }
+{
+    build_topology_in_namespace("")?
 }

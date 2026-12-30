@@ -489,6 +489,7 @@ priv fn sim_single_pod_json(path: str) -> Option<str> {
 }
 
 priv fn sim_pod_logs(path: str) -> str {
+    let is_prev = path.contains("previous=true")
     if path.contains("container=db-migrate") {
         return """
 2026-12-29T16:10:01.002Z INFO applying schema migrations (target=v42)
@@ -496,6 +497,9 @@ priv fn sim_pod_logs(path: str) -> str {
 """
     }
     if path.contains("billing-worker-5d2a1b-9v7lp") {
+        if is_prev {
+            return "2026-12-29T17:39:58.902Z ERROR previous run killed by kernel OOM killer (RSS 512Mi/512Mi)\n"
+        }
         return """
 2026-12-29T17:40:02.011Z INFO starting billing batch size=500 memory_limit=512Mi
 2026-12-29T17:40:14.880Z WARN heap usage reached 489Mi (95% of cgroup limit)
@@ -515,6 +519,12 @@ priv fn sim_pod_logs(path: str) -> str {
         return """
 2026-12-29T17:58:00.000Z LOG: database system is ready to accept connections
 2026-12-29T18:03:00.000Z LOG: checkpoint complete: wrote 19 buffers (0.1%)
+"""
+    }
+    if is_prev {
+        return """
+2026-12-29T18:09:40.011Z INFO checkout-api booting on :8080 (previous container)
+2026-12-29T18:09:41.201Z ERROR panic: migration lock held for >5s by crashed pod
 """
     }
     """
@@ -885,9 +895,27 @@ priv fn sim_dispatch(method: http.Method, path: str, _body_json: str) -> RawResp
         }
     }
     if method == http.Method.Get && (path == "/api/v1/pods" || (path.starts_with("/api/v1/namespaces/") && path.ends_with("/pods"))) {
+        if path == "/api/v1/pods" {
+            return RawResponse {
+                status: 200u16,
+                body: std.bytes.of_str(sim_pods_json()),
+            }
+        }
+        let body = if path == "/api/v1/namespaces/payments/pods" {
+            let p1 = sim_single_pod_json("/pods/billing-worker-5d2a1b-9v7lp") ?? "{}"
+            let p2 = sim_single_pod_json("/pods/fraud-scorer-8b3e1a-p4k8n") ?? "{}"
+            "{\"apiVersion\":\"v1\",\"kind\":\"PodList\",\"items\":[$p1,$p2]}"
+        } else if path == "/api/v1/namespaces/production/pods" {
+            let p1 = sim_single_pod_json("/pods/checkout-api-7f9b8c-xk2p9") ?? "{}"
+            let p2 = sim_single_pod_json("/pods/web-frontend-6c4d9f-m8q2t") ?? "{}"
+            let p3 = sim_single_pod_json("/pods/postgres-0") ?? "{}"
+            "{\"apiVersion\":\"v1\",\"kind\":\"PodList\",\"items\":[$p1,$p2,$p3]}"
+        } else {
+            r#"{"apiVersion":"v1","kind":"PodList","items":[]}"#
+        }
         return RawResponse {
             status: 200u16,
-            body: std.bytes.of_str(sim_pods_json()),
+            body: std.bytes.of_str(body),
         }
     }
     if method == http.Method.Get && path.contains("/events") {

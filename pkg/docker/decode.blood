@@ -33,8 +33,16 @@ priv struct RawContainerSummary {
 }
 
 @derive(std.Json)
+priv struct RawHealthLog {
+    @std.Json(rename: "ExitCode") pub exit_code: i64 = 0i64,
+    @std.Json(rename: "Output") pub output: str = "",
+}
+
+@derive(std.Json)
 priv struct RawHealth {
     @std.Json(rename: "Status") pub status: str = "",
+    @std.Json(rename: "FailingStreak") pub failing_streak: u64 = 0u64,
+    @std.Json(rename: "Log") pub log: Option<Vec<RawHealthLog>> = .None,
 }
 
 @derive(std.Json)
@@ -212,6 +220,18 @@ pub fn decode_containers(raw: [u8]) -> Vec<domain.Workload> fails { Error } {
     move out
 }
 
+priv fn sanitize_capped_detail(raw: str, max_bytes: u64) -> str {
+    let clean = domain.sanitize_inline_text(raw.trim())
+    if clean.len() <= max_bytes {
+        return clean
+    }
+    let cut = max_bytes
+    while cut > 0u64 && (clean.byte(cut) & 0xc0u8) == 0x80u8 {
+        cut -= 1u64
+    }
+    clean[0..cut].clone()
+}
+
 pub fn decode_container_detail(raw: [u8], redact_secrets: bool) -> domain.WorkloadDetail fails { Error } {
     let parsed = try std.json.decode_bytes<RawContainerInspect>(raw)
     let c = match move parsed {
@@ -219,9 +239,29 @@ pub fn decode_container_detail(raw: [u8], redact_secrets: bool) -> domain.Worklo
         .Err(bad) => fail Error.Decode { detail: bad.format() },
     }
 
-    let health = match c.state.health {
-        .Some(h) => domain.parse_health(h.status),
-        .None => domain.HealthStatus.None,
+    let (health, health_failing_streak, health_output) = match c.state.health {
+        .Some(h) => {
+            let last_out = match h.log {
+                .Some(entries) if !entries.is_empty() => {
+                    let last = entries[entries.len() - 1u64]
+                    let clean_out = sanitize_capped_detail(last.output, 256u64)
+                    if !clean_out.is_empty() {
+                        if last.exit_code != 0i64 {
+                            "exit ${last.exit_code}: $clean_out"
+                        } else {
+                            clean_out
+                        }
+                    } else if last.exit_code != 0i64 {
+                        "healthcheck exited ${last.exit_code}"
+                    } else {
+                        ""
+                    }
+                },
+                _ => "",
+            }
+            (domain.parse_health(h.status), h.failing_streak, last_out)
+        },
+        .None => (domain.HealthStatus.None, 0u64, ""),
     }
     let stack: Option<str> = match c.config.labels {
         .Some(lbls) => lbls.lookup("com.docker.compose.project"),
@@ -305,6 +345,10 @@ pub fn decode_container_detail(raw: [u8], redact_secrets: bool) -> domain.Worklo
         }
     }
 
+    let clean_err = sanitize_capped_detail(c.state.error, 256u64)
+    let final_err = if redact_secrets { domain.scrub_runtime_secrets(clean_err) } else { clean_err }
+    let final_health = if redact_secrets { domain.scrub_runtime_secrets(health_output) } else { health_output }
+
     domain.WorkloadDetail {
         workload,
         entrypoint,
@@ -314,7 +358,9 @@ pub fn decode_container_detail(raw: [u8], redact_secrets: bool) -> domain.Worklo
         restart_count: c.restart_count,
         exit_code: c.state.exit_code,
         oom_killed: c.state.oom_killed,
-        error_message: c.state.error.clone(),
+        error_message: final_err,
+        health_failing_streak,
+        health_output: final_health,
         started_at: c.state.started_at.clone(),
         finished_at: c.state.finished_at.clone(),
     }

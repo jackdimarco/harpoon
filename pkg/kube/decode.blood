@@ -117,6 +117,8 @@ priv struct RawContainerStatus {
 priv struct RawPodCondition {
     @std.Json(rename: "type") pub cond_type: Option<str> = .None,
     pub status: Option<str> = .None,
+    pub reason: Option<str> = .None,
+    pub message: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -273,10 +275,14 @@ priv fn evaluate_pod_status(pod: RawPod) -> PodSummaryEval {
     let worst_exit: i64 = 0i64
     let worst_has_exit = false
     let worst_oom = false
+    let had_last_oom = false
     let worst_msg = ""
     let focus_container = if !app_specs.is_empty() { app_specs[0].name.clone() } else { "" }
 
     for cs in init_statuses {
+        if cs.last_state.terminated is .Some(lt) && lt.reason == "OOMKilled" {
+            had_last_oom = true
+        }
         restarts = if domain.U64_MAX - restarts < cs.restart_count {
             domain.U64_MAX
         } else {
@@ -291,7 +297,7 @@ priv fn evaluate_pod_status(pod: RawPod) -> PodSummaryEval {
             worst_exit = ec
             worst_has_exit = has_ec
             worst_oom = oom
-            worst_msg = msg
+            worst_msg = domain.sanitize_inline_text(msg)
             if !cs.name.is_empty() {
                 focus_container = cs.name.clone()
             }
@@ -299,6 +305,9 @@ priv fn evaluate_pod_status(pod: RawPod) -> PodSummaryEval {
     }
 
     for cs in app_statuses {
+        if cs.last_state.terminated is .Some(lt) && lt.reason == "OOMKilled" {
+            had_last_oom = true
+        }
         restarts = if domain.U64_MAX - restarts < cs.restart_count {
             domain.U64_MAX
         } else {
@@ -316,7 +325,7 @@ priv fn evaluate_pod_status(pod: RawPod) -> PodSummaryEval {
             worst_exit = ec
             worst_has_exit = has_ec
             worst_oom = oom
-            worst_msg = msg
+            worst_msg = domain.sanitize_inline_text(msg)
             if !cs.name.is_empty() {
                 focus_container = cs.name.clone()
             }
@@ -333,7 +342,7 @@ priv fn evaluate_pod_status(pod: RawPod) -> PodSummaryEval {
             restarts,
             exit_code: worst_exit,
             has_exit_code: worst_has_exit,
-            oom_killed: worst_oom,
+            oom_killed: worst_oom || had_last_oom,
             err_msg: worst_msg,
             focus_container,
         }
@@ -350,18 +359,38 @@ priv fn evaluate_pod_status(pod: RawPod) -> PodSummaryEval {
             restarts,
             exit_code: 0i64,
             has_exit_code: false,
-            oom_killed: false,
+            oom_killed: had_last_oom,
             err_msg: "",
             focus_container,
         }
     }
 
     match pod.status.phase {
-        "Running" => PodSummaryEval { state: .Running, health: .Healthy, status_text: "Running", ready_count: total_count, total_count, restarts, exit_code: 0i64, has_exit_code: false, oom_killed: false, err_msg: "", focus_container },
-        "Pending" => PodSummaryEval { state: .Created, health: .Starting, status_text: "Pending", ready_count: 0u64, total_count, restarts, exit_code: 0i64, has_exit_code: false, oom_killed: false, err_msg: "", focus_container },
+        "Running" => PodSummaryEval { state: .Running, health: .Healthy, status_text: "Running", ready_count: total_count, total_count, restarts, exit_code: 0i64, has_exit_code: false, oom_killed: had_last_oom, err_msg: "", focus_container },
+        "Pending" => {
+            let unsched = false
+            let sched_reason = ""
+            let sched_msg = ""
+            if pod.status.conditions is .Some(conds) {
+                for c in conds {
+                    if (c.cond_type.clone() ?? "") == "PodScheduled" && (c.status.clone() ?? "") == "False" {
+                        unsched = true
+                        sched_reason = domain.sanitize_inline_text(c.reason.clone() ?? "")
+                        sched_msg = domain.sanitize_inline_text(c.message.clone() ?? "")
+                        break
+                    }
+                }
+            }
+            if unsched {
+                let st_txt = if !sched_reason.is_empty() { sched_reason } else { "Unschedulable" }
+                PodSummaryEval { state: .Created, health: .Unhealthy, status_text: st_txt, ready_count: 0u64, total_count, restarts, exit_code: 0i64, has_exit_code: false, oom_killed: false, err_msg: sched_msg, focus_container }
+            } else {
+                PodSummaryEval { state: .Created, health: .Starting, status_text: "Pending", ready_count: 0u64, total_count, restarts, exit_code: 0i64, has_exit_code: false, oom_killed: false, err_msg: "", focus_container }
+            }
+        },
         "Succeeded" => PodSummaryEval { state: .Exited, health: .None, status_text: "Succeeded (0)", ready_count: 0u64, total_count, restarts, exit_code: 0i64, has_exit_code: true, oom_killed: false, err_msg: "", focus_container },
-        "Failed" => PodSummaryEval { state: .Exited, health: .Unhealthy, status_text: "Failed (1)", ready_count: 0u64, total_count, restarts, exit_code: 1i64, has_exit_code: true, oom_killed: false, err_msg: "", focus_container },
-        _ => PodSummaryEval { state: .Unknown, health: .None, status_text: pod.status.phase.clone(), ready_count, total_count, restarts, exit_code: 0i64, has_exit_code: false, oom_killed: false, err_msg: "", focus_container },
+        "Failed" => PodSummaryEval { state: .Exited, health: .Unhealthy, status_text: "Failed (1)", ready_count: 0u64, total_count, restarts, exit_code: 1i64, has_exit_code: true, oom_killed: had_last_oom, err_msg: "", focus_container },
+        _ => PodSummaryEval { state: .Unknown, health: .None, status_text: pod.status.phase.clone(), ready_count, total_count, restarts, exit_code: 0i64, has_exit_code: false, oom_killed: had_last_oom, err_msg: "", focus_container },
     }
 }
 
@@ -683,7 +712,7 @@ priv fn pod_to_detail(pod: RawPod, redact_secrets: bool) -> domain.WorkloadDetai
         restart_count: eval.restarts,
         exit_code: eval.exit_code,
         oom_killed: eval.oom_killed,
-        error_message: eval.err_msg,
+        error_message: if redact_secrets { domain.scrub_runtime_secrets(eval.err_msg) } else { eval.err_msg },
         started_at: pod.status.start_time.clone(),
         finished_at: "",
         memory_limit_bytes: if all_mem_limited { .Some(total_mem_limit) } else { .None },

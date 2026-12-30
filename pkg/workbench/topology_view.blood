@@ -20,6 +20,26 @@ priv struct NodeLayout {
     pub y: f32,
 }
 
+@derive(Copy, Eq)
+priv struct WireSpec {
+    pub src_x: f32,
+    pub src_y: f32,
+    pub src_col: u64,
+    pub dst_x: f32,
+    pub dst_y: f32,
+    pub dst_col: u64,
+    pub src_off: f32,
+    pub dst_off: f32,
+    pub unhealthy: bool,
+    pub touches_sel: bool,
+}
+
+@derive(Copy, Eq)
+priv struct PortEntry {
+    pub peer_y: f32,
+    pub edge_ix: u64,
+}
+
 priv fn card_width() -> f32 {
     TOPO_LANE_W - TOPO_LANE_PAD_X * 2.0
 }
@@ -32,13 +52,106 @@ priv fn visible_id_set(visible: [domain.Workload]) -> Map<str, bool> {
     move ids
 }
 
-priv fn layout_for_id(layouts: [NodeLayout], nodes: [domain.TopoNode], id: str) -> Option<NodeLayout> {
-    for l in layouts {
-        if nodes[l.node_ix].workload_id == id {
-            return .Some(l)
+priv fn push_port_entry(
+    mut map: Map<str, u64>,
+    mut buckets: Vec<Vec<PortEntry>>,
+    node_id: str,
+    entry: PortEntry,
+) {
+    match map.lookup(node_id) {
+        .Some(bix) => buckets[bix].push(entry),
+        .None => {
+            let bix = buckets.len()
+            let b: Vec<PortEntry> = [entry]
+            buckets.push(move b)
+            map.insert(node_id.clone(), bix)
+        },
+    }
+}
+
+priv fn fill_port_offsets(mut buckets: Vec<Vec<PortEntry>>, mut offsets: Vec<f32>) {
+    for bix in 0..buckets.len() {
+        let total = buckets[bix].len()
+        if total <= 1u64 {
+            continue
+        }
+        buckets[bix].sort_by { a, b =>
+            if a.peer_y < b.peer_y {
+                std.Ordering.Less
+            } else if a.peer_y > b.peer_y {
+                std.Ordering.Greater
+            } else {
+                a.edge_ix.cmp(b.edge_ix)
+            }
+        }
+        let max_span = 52.0
+        let span = (total - 1u64).to_f32() * 14.0
+        let step = if span > max_span {
+            max_span / (total - 1u64).to_f32()
+        } else {
+            14.0
+        }
+        let center = (total - 1u64).to_f32() * 0.5
+        for rank in 0..total {
+            let eix = buckets[bix][rank].edge_ix
+            offsets[eix] = (rank.to_f32() - center) * step
         }
     }
-    .None
+}
+
+pub fn build_wire_specs(
+    selected_id: str,
+    edges: [domain.TopoEdge],
+    layout_map: Map<str, NodeLayout>,
+) -> Vec<WireSpec> {
+    let out_map: Map<str, u64> = std.Map.new()
+    let out_buckets: Vec<Vec<PortEntry>> = []
+    let in_map: Map<str, u64> = std.Map.new()
+    let in_buckets: Vec<Vec<PortEntry>> = []
+    let matched_srcs: Vec<NodeLayout> = []
+    let matched_dsts: Vec<NodeLayout> = []
+    let matched_edges: Vec<u64> = []
+
+    for ei in 0..edges.len() {
+        let e = edges[ei]
+        if layout_map.lookup(e.from_id) is .Some(src) && layout_map.lookup(e.to_id) is .Some(dst) {
+            let local_ix = matched_edges.len()
+            matched_edges.push(ei)
+            matched_srcs.push(src)
+            matched_dsts.push(dst)
+            push_port_entry(mut out_map, mut out_buckets, e.from_id, PortEntry { peer_y: dst.y, edge_ix: local_ix })
+            push_port_entry(mut in_map, mut in_buckets, e.to_id, PortEntry { peer_y: src.y, edge_ix: local_ix })
+        }
+    }
+
+    let n = matched_edges.len()
+    let src_offs = Vec.filled<f32>(n, 0.0)
+    let dst_offs = Vec.filled<f32>(n, 0.0)
+    fill_port_offsets(mut out_buckets, mut src_offs)
+    fill_port_offsets(mut in_buckets, mut dst_offs)
+
+    let specs: Vec<WireSpec> = []
+    for li in 0..n {
+        let e = edges[matched_edges[li]]
+        let src = matched_srcs[li]
+        let dst = matched_dsts[li]
+        let touches_sel = selected_id.is_empty()
+            || e.from_id == selected_id
+            || e.to_id == selected_id
+        specs.push(WireSpec {
+            src_x: src.x,
+            src_y: src.y,
+            src_col: src.col,
+            dst_x: dst.x,
+            dst_y: dst.y,
+            dst_col: dst.col,
+            src_off: src_offs[li],
+            dst_off: dst_offs[li],
+            unhealthy: e.unhealthy,
+            touches_sel,
+        })
+    }
+    move specs
 }
 
 priv fn short_topo_title(n: domain.TopoNode) -> str {
@@ -104,131 +217,72 @@ priv fn draw_port_socket(mut c: ui.canvas.Ctx, pt: ui.canvas.Pt, color: ui.Color
     c.ring(pt, 3.0, 0.0, 6.283, 1.0, ring_st)
 }
 
-priv fn port_offset_for(
-    edges: [domain.TopoEdge],
-    edge_ix: u64,
-    node_id: str,
-    outgoing: bool,
-    nodes: [domain.TopoNode],
-    layouts: [NodeLayout],
-) -> f32 {
-    let my_peer_id = if outgoing { edges[edge_ix].to_id } else { edges[edge_ix].from_id }
-    let my_peer_y = match layout_for_id(layouts, nodes, my_peer_id) {
-        .Some(l) => l.y,
-        .None => 0.0,
-    }
-    let total: u64 = 0u64
-    let rank: u64 = 0u64
-    for i in 0..edges.len() {
-        let matches = if outgoing {
-            edges[i].from_id == node_id
-        } else {
-            edges[i].to_id == node_id
-        }
-        if matches {
-            total += 1u64
-            let other_peer_id = if outgoing { edges[i].to_id } else { edges[i].from_id }
-            let other_y = match layout_for_id(layouts, nodes, other_peer_id) {
-                .Some(l) => l.y,
-                .None => 0.0,
-            }
-            if other_y < my_peer_y || (other_y == my_peer_y && i < edge_ix) {
-                rank += 1u64
-            }
-        }
-    }
-    if total <= 1u64 {
-        return 0.0
-    }
-    let max_span = 52.0
-    let step = if (total - 1u64).to_f32() * 14.0 > max_span {
-        max_span / (total - 1u64).to_f32()
-    } else {
-        14.0
-    }
-    let center = (total - 1u64).to_f32() * 0.5
-    (rank.to_f32() - center) * step
-}
-
 priv fn paint_topology_wires(
     mut c: ui.canvas.Ctx,
     p: Palette,
-    selected_id: str,
-    nodes: [domain.TopoNode],
-    edges: [domain.TopoEdge],
-    layouts: [NodeLayout],
+    wires: [WireSpec],
 ) {
     let cw = card_width()
 
-    for ei in 0..edges.len() {
-        let e = edges[ei]
-        let src_opt = layout_for_id(layouts, nodes, e.from_id)
-        let dst_opt = layout_for_id(layouts, nodes, e.to_id)
-        if src_opt is .Some(src) && dst_opt is .Some(dst) {
-            let touches_sel = selected_id.is_empty()
-                || e.from_id == selected_id
-                || e.to_id == selected_id
-            let alpha_mul = if touches_sel { 1.0 } else { 0.34 }
-            let src_off = port_offset_for(edges, ei, e.from_id, true, nodes, layouts)
-            let dst_off = port_offset_for(edges, ei, e.to_id, false, nodes, layouts)
-            let src_cy = src.y + TOPO_CARD_H * 0.5 + src_off
-            let dst_cy = dst.y + TOPO_CARD_H * 0.5 + dst_off
+    for w in wires {
+        let alpha_mul = if w.touches_sel { 1.0 } else { 0.34 }
+        let src_cy = w.src_y + TOPO_CARD_H * 0.5 + w.src_off
+        let dst_cy = w.dst_y + TOPO_CARD_H * 0.5 + w.dst_off
 
-            if src.col == dst.col {
-                let p0 = ui.canvas.Pt.new(src.x + cw, src_cy)
-                let tip = ui.canvas.Pt.new(dst.x + cw, dst_cy)
-                let p1 = ui.canvas.Pt.new(tip.x + 6.5, tip.y)
-                let ctrl = ui.canvas.Pt.new(src.x + cw + 46.0, (src_cy + dst_cy) * 0.5)
-                let col = if e.unhealthy { p.crimson_text } else { p.emerald }
-                let st = ui.canvas.StrokeStyle {
-                    width: if touches_sel { 2.0 } else { 1.5 },
-                    ink: col.with_alpha(0.85 * alpha_mul),
-                    caps: ui.CAP_ROUND,
-                }
-                c.quad_bezier(p0, ctrl, p1, st)
-                draw_port_socket(mut c, p0, col.with_alpha(0.95 * alpha_mul))
-                draw_arrow_h(mut c, tip, -1.0, col.with_alpha(0.95 * alpha_mul))
-                continue
+        if w.src_col == w.dst_col {
+            let p0 = ui.canvas.Pt.new(w.src_x + cw, src_cy)
+            let tip = ui.canvas.Pt.new(w.dst_x + cw, dst_cy)
+            let p1 = ui.canvas.Pt.new(tip.x + 6.5, tip.y)
+            let ctrl = ui.canvas.Pt.new(w.src_x + cw + 46.0, (src_cy + dst_cy) * 0.5)
+            let col = if w.unhealthy { p.crimson_text } else { p.emerald }
+            let st = ui.canvas.StrokeStyle {
+                width: if w.touches_sel { 2.0 } else { 1.5 },
+                ink: col.with_alpha(0.85 * alpha_mul),
+                caps: ui.CAP_ROUND,
             }
+            c.quad_bezier(p0, ctrl, p1, st)
+            draw_port_socket(mut c, p0, col.with_alpha(0.95 * alpha_mul))
+            draw_arrow_h(mut c, tip, -1.0, col.with_alpha(0.95 * alpha_mul))
+            continue
+        }
 
-            let l2r = src.col < dst.col
-            let dir_x = if l2r { 1.0 } else { -1.0 }
-            let p0 = ui.canvas.Pt.new(if l2r { src.x + cw } else { src.x }, src_cy)
-            let tip = ui.canvas.Pt.new(if l2r { dst.x } else { dst.x + cw }, dst_cy)
-            let p1 = ui.canvas.Pt.new(tip.x - dir_x * 6.5, tip.y)
-            let mid_x = (p0.x + p1.x) * 0.5
-            let c1 = ui.canvas.Pt.new(mid_x, p0.y)
-            let c2 = ui.canvas.Pt.new(mid_x, p1.y)
+        let l2r = w.src_col < w.dst_col
+        let dir_x = if l2r { 1.0 } else { -1.0 }
+        let p0 = ui.canvas.Pt.new(if l2r { w.src_x + cw } else { w.src_x }, src_cy)
+        let tip = ui.canvas.Pt.new(if l2r { w.dst_x } else { w.dst_x + cw }, dst_cy)
+        let p1 = ui.canvas.Pt.new(tip.x - dir_x * 6.5, tip.y)
+        let mid_x = (p0.x + p1.x) * 0.5
+        let c1 = ui.canvas.Pt.new(mid_x, p0.y)
+        let c2 = ui.canvas.Pt.new(mid_x, p1.y)
 
-            if e.unhealthy {
-                let fail_glow = ui.canvas.StrokeStyle {
-                    width: if touches_sel { 4.0 } else { 2.0 },
-                    ink: p.crimson.with_alpha(0.32 * alpha_mul),
-                    caps: ui.CAP_ROUND,
-                    drift: ui.canvas.Drift.Breathe { period_ns: 1_600_000_000u64, low: 0.35 },
-                }
-                let fail_line = ui.canvas.StrokeStyle {
-                    width: if touches_sel { 2.0 } else { 1.5 },
-                    ink: p.crimson_text.with_alpha(0.9 * alpha_mul),
-                    caps: ui.CAP_ROUND,
-                    drift: ui.canvas.Drift.Breathe { period_ns: 1_600_000_000u64, low: 0.5 },
-                }
-                if touches_sel {
-                    c.cubic_bezier(p0, c1, c2, p1, fail_glow)
-                }
-                c.cubic_bezier(p0, c1, c2, p1, fail_line)
-                draw_port_socket(mut c, p0, p.crimson_text.with_alpha(0.95 * alpha_mul))
-                draw_arrow_h(mut c, tip, dir_x, p.danger.with_alpha(0.95 * alpha_mul))
-            } else {
-                let ok_line = ui.canvas.StrokeStyle {
-                    width: if touches_sel { 2.0 } else { 1.5 },
-                    ink: p.emerald.with_alpha(0.75 * alpha_mul),
-                    caps: ui.CAP_ROUND,
-                }
-                c.cubic_bezier(p0, c1, c2, p1, ok_line)
-                draw_port_socket(mut c, p0, p.emerald.with_alpha(0.95 * alpha_mul))
-                draw_arrow_h(mut c, tip, dir_x, p.emerald.with_alpha(0.95 * alpha_mul))
+        if w.unhealthy {
+            let fail_glow = ui.canvas.StrokeStyle {
+                width: if w.touches_sel { 4.0 } else { 2.0 },
+                ink: p.crimson.with_alpha(0.32 * alpha_mul),
+                caps: ui.CAP_ROUND,
+                drift: ui.canvas.Drift.Breathe { period_ns: 1_600_000_000u64, low: 0.35 },
             }
+            let fail_line = ui.canvas.StrokeStyle {
+                width: if w.touches_sel { 2.0 } else { 1.5 },
+                ink: p.crimson_text.with_alpha(0.9 * alpha_mul),
+                caps: ui.CAP_ROUND,
+                drift: ui.canvas.Drift.Breathe { period_ns: 1_600_000_000u64, low: 0.5 },
+            }
+            if w.touches_sel {
+                c.cubic_bezier(p0, c1, c2, p1, fail_glow)
+            }
+            c.cubic_bezier(p0, c1, c2, p1, fail_line)
+            draw_port_socket(mut c, p0, p.crimson_text.with_alpha(0.95 * alpha_mul))
+            draw_arrow_h(mut c, tip, dir_x, p.danger.with_alpha(0.95 * alpha_mul))
+        } else {
+            let ok_line = ui.canvas.StrokeStyle {
+                width: if w.touches_sel { 2.0 } else { 1.5 },
+                ink: p.emerald.with_alpha(0.75 * alpha_mul),
+                caps: ui.CAP_ROUND,
+            }
+            c.cubic_bezier(p0, c1, c2, p1, ok_line)
+            draw_port_socket(mut c, p0, p.emerald.with_alpha(0.95 * alpha_mul))
+            draw_arrow_h(mut c, tip, dir_x, p.emerald.with_alpha(0.95 * alpha_mul))
         }
     }
 }
@@ -426,12 +480,12 @@ priv fn draw_topo_column(
     }
 }
 
-pub fn draw_topology(s: State, p: Palette, mut v: ui.View<Msg>) {
-    let visible_ids = visible_id_set(visible_workloads(s))
+pub fn draw_topology(s: State, p: Palette, visible: [domain.Workload], mut v: ui.View<Msg>) {
+    let visible_ids = visible_id_set(visible)
     let edge_ixs: Vec<u64> = []
     let svc_ixs: Vec<u64> = []
     let data_ixs: Vec<u64> = []
-    let layouts: Vec<NodeLayout> = []
+    let layout_map: Map<str, NodeLayout> = std.Map.new()
 
     let base_y = TOPO_PAD_Y + TOPO_LANE_PAD_TOP + TOPO_HEADER_H
     for i in 0..s.topology.nodes.len() {
@@ -439,51 +493,53 @@ pub fn draw_topology(s: State, p: Palette, mut v: ui.View<Msg>) {
         if visible_ids.lookup(n.workload_id) is .None {
             continue
         }
-        match n.tier {
+        let nl = match n.tier {
             .Edge => {
                 let row = edge_ixs.len()
                 edge_ixs.push(i)
-                layouts.push(NodeLayout {
+                NodeLayout {
                     node_ix: i,
                     col: 0u64,
                     row,
                     x: TOPO_PAD_X + TOPO_LANE_PAD_X,
                     y: base_y + row.to_f32() * (TOPO_CARD_H + TOPO_CARD_GAP),
-                })
+                }
             },
             .Service => {
                 let row = svc_ixs.len()
                 svc_ixs.push(i)
-                layouts.push(NodeLayout {
+                NodeLayout {
                     node_ix: i,
                     col: 1u64,
                     row,
                     x: TOPO_PAD_X + TOPO_LANE_W + TOPO_COL_GAP + TOPO_LANE_PAD_X,
                     y: base_y + row.to_f32() * (TOPO_CARD_H + TOPO_CARD_GAP),
-                })
+                }
             },
             .Data => {
                 let row = data_ixs.len()
                 data_ixs.push(i)
-                layouts.push(NodeLayout {
+                NodeLayout {
                     node_ix: i,
                     col: 2u64,
                     row,
                     x: TOPO_PAD_X + (TOPO_LANE_W + TOPO_COL_GAP) * 2.0 + TOPO_LANE_PAD_X,
                     y: base_y + row.to_f32() * (TOPO_CARD_H + TOPO_CARD_GAP),
-                })
+                }
             },
         }
+        layout_map.insert(n.workload_id.clone(), nl)
     }
 
     let visible_edges: Vec<domain.TopoEdge> = []
     for e in s.topology.edges {
-        if layout_for_id(layouts, s.topology.nodes, e.from_id) is .Some(_)
-            && layout_for_id(layouts, s.topology.nodes, e.to_id) is .Some(_)
+        if layout_map.lookup(e.from_id) is .Some(_)
+            && layout_map.lookup(e.to_id) is .Some(_)
         {
             visible_edges.push(e.clone())
         }
     }
+    let wire_specs = build_wire_specs(s.selected_id, visible_edges, layout_map)
 
     let max_rows = edge_ixs.len()
     if svc_ixs.len() > max_rows { max_rows = svc_ixs.len() }
@@ -554,7 +610,7 @@ pub fn draw_topology(s: State, p: Palette, mut v: ui.View<Msg>) {
                 }
 
                 v.canvas("topo_wires", ui.Size { w: stage_w, h: stage_h }) { mut c, _ =>
-                    paint_topology_wires(mut c, p, s.selected_id, s.topology.nodes, visible_edges, layouts)
+                    paint_topology_wires(mut c, p, wire_specs)
                 }
 
                 v.row(

@@ -82,9 +82,19 @@ Measured end-to-end against pre-encoded full-schema Kubernetes JSON (`PodList`, 
 
 *Note on fresh CLI floor:* `harpoon --k8s` CLI invocations install a POSIX signal watcher thread (to guarantee managed `kubectl proxy` cleanup on `SIGINT`/`SIGTERM`/`SIGHUP`/`SIGQUIT`) that joins on exit, adding a ~`16 ms` constant floor to short-lived `--k8s` CLI processes. Persistent MCP amortizes this once at startup, processing `2,500` synthetic pods + `101` Services + `100` Deployments (`2.18 MiB` JSON) in `21.18 ms` end-to-end (~`118,000` pods/sec) within `32.74 MiB` Peak RSS.
 
-## Live Runtime CI Verification & ABBA Head-to-Head Receipts
+## 4. Live Runtime CI Verification & ABBA Head-to-Head Receipts
 
-In addition to local fixture benchmarks, GitHub Actions CI (`.github/workflows/ci.yml`) runs the compiled binary against real daemons and prints ABBA-interleaved (`harpoon`, incumbent, incumbent, `harpoon`) head-to-head wall-clock, RSS, and payload receipts:
+In addition to local fixture benchmarks, GitHub Actions CI (`.github/workflows/ci.yml`, `ubuntu-24.04` runners) runs the compiled binary against a real Docker Engine + Compose stack and a real `kind` Kubernetes cluster, printing ABBA-interleaved (`harpoon`, incumbent, incumbent, `harpoon`) head-to-head wall-clock, Peak RSS, and payload receipts on every PR:
 
-- **Real Docker Engine + Compose (`scripts/integration-docker.sh`)**: verifies socket auto-discovery, failing Docker healthcheck diagnosis, live `IP_TO_UNHEALTHY_PEER` correlation across real container IPs, Compose manifest source mapping, MCP secret confidentiality, live unhealthy-to-`SETTLED` `verify` transitions, and ABBA head-to-head comparison (wall time, CPU time, Peak RSS, payload bytes) against the official `docker` CLI (`ps` and `explain` vs. `inspect + logs`).
-- **Real `kind` Kubernetes cluster (`scripts/integration-kind.sh`)**: verifies auto-managed loopback `kubectl proxy` lifecycle (with zero orphaned processes on exit), broken Service selector detection, CrashLoop pod diagnostics with zero secret leaks, Deployment `verify`, and ABBA head-to-head comparison against the official `kubectl` CLI (measured against a pre-started local `kubectl proxy` to isolate warm-proxy client latency; excludes proxy startup/RSS).
+| Live CI Workload (`ubuntu-24.04`, ABBA p50) | Harpoon | Official CLI | Difference |
+|---|---|---|---|
+| **Docker list** (`harpoon ps` vs. `docker ps -a`, live Compose stack) | **2.65 ms**, `8.35 MiB` RSS, `312 B` | `9.44 ms`, `26.08 MiB` RSS, `525 B` | **3.56x faster**, **3.1x less RAM**, `-40.6%` payload |
+| **Docker triage** (`harpoon --json explain` vs. `docker inspect` + `logs`) | **4.22 ms**, `8.76 MiB` RSS, `2,921 B` | `29.19 ms`, `26.29 MiB` RSS, `19,609 B` | **6.92x faster**, **3.0x less RAM**, **-85.1% payload** (`0` secrets leaked) |
+| **`kind` K8s triage** (`harpoon --k8s --json explain` vs. `kubectl get pods,svc,deploy,events -o json` + `logs --previous`, pre-started proxy) | **34.99 ms**, `8.71 MiB` RSS, `2,969 B` | `136.37 ms`, `45.64 MiB` RSS, `47,835 B` | **3.90x faster**, **5.2x less RAM**, **-93.8% payload** (`0` secrets leaked) |
+
+*Disclosure:* Measured on GitHub Actions `ubuntu-24.04` (PR #14 CI run, `19c33cb`). The `kind` triage row runs `harpoon --k8s` against a pre-started local `kubectl proxy` to isolate warm-proxy client latency and excludes `kubectl proxy` startup time and RSS. Live auto-managed proxy startup and zero-orphan cleanup are verified separately in the same job.
+
+What each live CI suite asserts end-to-end:
+
+- **Real Docker Engine + Compose (`scripts/integration-docker.sh`)**: verifies socket auto-discovery, failing Docker healthcheck diagnosis, live `IP_TO_UNHEALTHY_PEER` correlation across real container IPs, Compose manifest source mapping, MCP secret confidentiality across 4 tools, live unhealthy-to-`SETTLED` `verify` transitions, and the ABBA head-to-head comparison above.
+- **Real `kind` Kubernetes cluster (`scripts/integration-kind.sh`)**: verifies auto-managed loopback `kubectl proxy` lifecycle (with zero orphaned processes on exit), broken Service selector detection, CrashLoop pod diagnostics (`KUBE_PREVIOUS_CRASH`, `LOCALHOST_IN_CONTAINER`) with zero secret leaks, Deployment `verify`, and the ABBA head-to-head comparison above.

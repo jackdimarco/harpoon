@@ -8,9 +8,9 @@ Harpoon shares **one deterministic root-cause and verification engine** between 
 
 ## Measured Performance & Agent Efficiency
 
-All numbers below are measured on the stripped `--release` binary (`Linux x86_64`) via `python3 scripts/bench.py` (with `--demo` simulations vs. local Unix-socket / HTTP fixture servers labeled explicitly):
+All numbers below are measured on the stripped `--release` binary (`Linux x86_64`) via `python3 scripts/bench.py` (with `--demo` simulations vs. local Unix-socket / HTTP fixture servers labeled explicitly) and via the live CI integration suites (`scripts/integration-docker.sh` and `scripts/integration-kind.sh`):
 
-| Metric | Measured (`scripts/bench.py`) |
+| Metric | Measured |
 |---|---|
 | **Native footprint & startup** | **4.36 MiB** stripped binary (`13.3 MiB` Linux bundle with `libwgpu_native.so`; macOS uses native Metal), **8.45 MiB** CLI Peak RSS (`--demo`), **1.85 ms** fresh-process `help` start (p50, warm cache) |
 | **Persistent MCP efficiency** | **0.16 ms** p50 (`--demo`), **1.00 ms** p50 over local HTTP (`50` pods), **32.74 MiB** Peak RSS through `2,500`-pod scaling, **0.0 ms** OS CPU over `3s` idle, **4 -> 5** open FDs across `180` HTTP GETs |
@@ -18,6 +18,7 @@ All numbers below are measured on the stripped `--release` binary (`Linux x86_64
 | **Secret safety** | **0** env values or command args exposed over MCP (vs. `1-30` secret canaries in raw inspect/pod JSON dumps) |
 | **Large-cluster speed (`2,500` synthetic pods, local HTTP)** | **9.29 ms** `diagnose`, **21.18 ms** `topology` (persistent MCP p50 over `2.18 MiB` K8s JSON) |
 | **Headless UI launch & 500-pod stress (`1280x820@2x`, Mesa lavapipe CPU software Vulkan)** | **164.2 ms** launch-to-first-frame (`--demo` K8s List), **255.7 ms** (`+7.91 MiB` RSS delta) on `500` synthetic pods over local HTTP (`2.07 ms` List / `2.15 ms` Topology first-frame submit, p50 of 10 launches) |
+| **Live CI head-to-head vs. official CLIs (real Docker & `kind`, ABBA on `ubuntu-24.04`)** | Docker `ps`: **3.56x faster** (`2.65 ms` vs. `9.44 ms`, `3.1x` less RAM); Docker triage: **6.92x faster** (`4.22 ms` vs. `29.19 ms`, `3.0x` less RAM, `-85.1%` payload); `kind` K8s triage (pre-started proxy): **3.90x faster** (`34.99 ms` vs. `136.37 ms`, `5.2x` less RAM, `-93.8%` payload) |
 
 Full methodology, exact fixtures, and reproduction commands: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 

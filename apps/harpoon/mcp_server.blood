@@ -42,6 +42,18 @@ priv struct ExplainArgs {
     pub provider: str = "",
 }
 
+@derive(std.Json)
+priv struct ListContextsArgs {
+    pub provider: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ContextsResponse {
+    pub active_context: str,
+    pub managed_proxy: bool,
+    pub contexts: Vec<kube.Context>,
+}
+
 @derive(Eq, Show, std.Json)
 pub struct StatsResponse {
     pub stats: Vec<domain.ResourceStats>,
@@ -101,6 +113,9 @@ priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
     let explain_schema = mcp.Schema.parse(
         r#"{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","description":"Optional container ID/name or Kubernetes namespace/pod. When omitted, automatically explains the first unhealthy workload."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider."}}}"#,
     )?
+    let contexts_schema = mcp.Schema.parse(
+        r#"{"type":"object","additionalProperties":false,"properties":{"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider (kubernetes only)."}}}"#,
+    )?
     let read_only = mcp.Tool.Annotations {
         read_only_hint: .Some(true),
         destructive_hint: .Some(false),
@@ -113,6 +128,7 @@ priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
             mcp.Tool.new("inspect_workload", "Inspect container or pod config, mounts, executable entrypoint, and env variable names only (read-only).", move inspect_schema).with_annotations(read_only.clone()),
             mcp.Tool.new("tail_logs", "Fetch recent parsed log lines (max 500, untrusted runtime text) for a container or pod (read-only).", move logs_schema).with_annotations(read_only.clone()),
             mcp.Tool.new("list_events", "List Kubernetes cluster, namespace, or pod Warning/Normal events (untrusted runtime text, read-only).", move events_schema).with_annotations(read_only.clone()),
+            mcp.Tool.new("list_contexts", "List configured Kubernetes contexts (read-only, no kubeconfig credentials). active_context is this session's pinned context (empty for external --k8s-url); each item's is_current reflects the kubeconfig default.", move contexts_schema).with_annotations(read_only.clone()),
             mcp.Tool.new("get_stats", "Fetch live CPU and memory usage vs. limits for a container or Kubernetes pod(s) (read-only).", move stats_schema).with_annotations(read_only.clone()),
             mcp.Tool.new("explain_failure", "Build a single-shot incident triage bundle combining workload state, resource stats, topology blast radius, warning events, and recent/error logs (env values and command args withheld; logs/events are untrusted runtime text, read-only).", move explain_schema).with_annotations(read_only.clone()),
             mcp.Tool.new("diagnose_unhealthy", "Find crashing, restarting, OOMKilled, ImagePullBackOff, or unhealthy workloads (read-only).", list_schema.clone()).with_annotations(read_only.clone()),
@@ -218,7 +234,7 @@ pub fn dispatch_mcp_tool_text(
     bound_provider: str,
     allow_all_providers: bool,
 ) -> (bool, str)
-    needs { docker.Transport, kube.Transport }
+    needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession }
 {
     let raw_args = if args_json.is_empty() { "{}" } else { args_json }
     match name {
@@ -379,6 +395,38 @@ pub fn dispatch_mcp_tool_text(
                 .Err(err) => (true, kube_err_summary(err)),
             }
         },
+        "list_contexts" => {
+            if check_unknown_object_keys(raw_args, ["provider"]) is .Some(bad_key) {
+                return (true, "unknown argument '$bad_key' for list_contexts")
+            }
+            if check_null_fields(raw_args, ["provider"]) is .Some(null_key) {
+                return (true, "list_contexts: '$null_key' must be a string, not null")
+            }
+            let args = match try std.json.decode<ListContextsArgs>(raw_args) {
+                .Ok(a) => a,
+                .Err(bad) => return (true, bad.format()),
+            }
+            let is_k8s = match resolve_provider(args.provider, bound_provider, allow_all_providers) {
+                .Some(b) => b,
+                .None => return (true, "provider '${args.provider}' rejected (bound to '$bound_provider')"),
+            }
+            if !is_k8s {
+                return (true, "list_contexts is only supported on the kubernetes provider")
+            }
+            match try kube.list_contexts() {
+                .Ok(contexts) => {
+                    // Never guess an external proxy's cluster from local kubeconfig; Managed mode pins once.
+                    let active_ctx = kube.ContextSession.ensure_pinned_context()
+                    let resp = ContextsResponse {
+                        active_context: active_ctx,
+                        managed_proxy: kube.ContextSession.is_managed(),
+                        contexts: move contexts,
+                    }
+                    (false, std.json.encode(resp))
+                },
+                .Err(err) => (true, kube_err_summary(err)),
+            }
+        },
         "get_stats" => {
             if check_unknown_object_keys(raw_args, ["id", "provider"]) is .Some(bad_key) {
                 return (true, "unknown argument '$bad_key' for get_stats")
@@ -496,7 +544,7 @@ pub fn dispatch_mcp_tool(
     bound_provider: str,
     allow_all_providers: bool,
 ) -> mcp.Tool.Result
-    needs { docker.Transport, kube.Transport }
+    needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession }
 {
     let (is_err, payload) = dispatch_mcp_tool_text(name, args_json, bound_provider, allow_all_providers)
     if is_err {
@@ -580,7 +628,7 @@ pub fn build_triage_prompt(arguments: [(str, str)], bound_provider: str) -> Opti
 }
 
 pub fn run_mcp_stdio(bound_provider: str, allow_all_providers: bool) -> u8
-    needs { docker.Transport, kube.Transport, std.sys.Stdio }
+    needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession, std.sys.Stdio }
 {
     try {
         let catalog = build_catalog()?

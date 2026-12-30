@@ -1,7 +1,7 @@
 namespace harpoon
 
 test "mcp enforces provider boundaries and rejects invalid providers" {
-    provide { docker.Transport.Sim, kube.Transport.Sim } {
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east") } {
         let (ok_err, _) = dispatch_mcp_tool_text("list_stacks", r#"{"all":true}"#, "docker", false)
         assert !ok_err
 
@@ -21,7 +21,7 @@ test "mcp enforces provider boundaries and rejects invalid providers" {
 }
 
 test "mcp inspect confidentiality contract never exposes secret values and blocks path injection" {
-    provide { docker.Transport.Sim, kube.Transport.Sim } {
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east") } {
         let (is_err, body) = dispatch_mcp_tool_text("inspect_workload", r#"{"id":"b2c3d4e5f678"}"#, "docker", false)
         assert !is_err
         assert body.contains("env_keys")
@@ -110,7 +110,7 @@ test "mcp inspect confidentiality contract never exposes secret values and block
 }
 
 test "mcp tail_logs filters errors cleanly on both providers" {
-    provide { docker.Transport.Sim, kube.Transport.Sim } {
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east") } {
         let (e1, _) = dispatch_mcp_tool_text("tail_logs", r#"{"id":"b2c3d4e5f678","tail":50,"only_errors":false}"#, "docker", false)
         assert !e1
         let (e2, err_json) = dispatch_mcp_tool_text("tail_logs", r#"{"id":"b2c3d4e5f678","tail":50,"only_errors":true}"#, "docker", false)
@@ -152,7 +152,7 @@ test "formatters render stacks, topology, and issues cleanly for Docker and Kube
 }
 
 test "mcp list_events enforces provider binding, strict args, limit truncation, and injection checks" {
-    provide { docker.Transport.Sim, kube.Transport.Sim } {
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east") } {
         let (k_err, k_body) = dispatch_mcp_tool_text("list_events", r#"{"id":"payments/fraud-scorer-8b3e1a-p4k8n","only_warnings":true}"#, "kubernetes", false)
         assert !k_err
         assert k_body.contains("BackOff")
@@ -185,7 +185,7 @@ test "mcp list_events enforces provider binding, strict args, limit truncation, 
 }
 
 test "mcp get_stats, explain_failure, resources, and triage prompt enforce bounds and strict args" {
-    provide { docker.Transport.Sim, kube.Transport.Sim } {
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east") } {
         let (st_err, st_body) = dispatch_mcp_tool_text("get_stats", r#"{"id":"b2c3d4e5f678"}"#, "docker", false)
         assert !st_err
         assert st_body.contains("docker-stats")
@@ -288,5 +288,66 @@ test "mcp get_stats, explain_failure, resources, and triage prompt enforce bound
     assert bounded[bounded.len() - 1u64].text == "panic: FINAL_CRASH_LINE"
     for b in bounded {
         assert b.text.len() <= 512u64
+    }
+}
+
+test "cli context flags, HARPOON_KUBE_URL conflict checks, and mcp list_contexts" {
+    let ok_ctx = parse_cli(["--k8s", "--context", "staging-us-west", "ps"], .None)
+    assert ok_ctx.cli_error.is_empty()
+    assert ok_ctx.kube_context == "staging-us-west"
+    assert !ok_ctx.kube_url_explicit
+
+    let env_url = parse_cli(["--k8s", "ps"], .Some("http://127.0.0.1:9001"))
+    assert env_url.cli_error.is_empty()
+    assert env_url.kube_url_explicit
+    assert env_url.kube_url == "http://127.0.0.1:9001"
+
+    let conflict_flag = parse_cli(["--k8s", "--context", "prod", "--k8s-url", "http://127.0.0.1:8001", "ps"], .None)
+    assert !conflict_flag.cli_error.is_empty()
+
+    let conflict_env = parse_cli(["--k8s", "--context", "prod", "ps"], .Some("http://127.0.0.1:8001"))
+    assert !conflict_env.cli_error.is_empty()
+
+    let bad_flag = parse_cli(["--k8s", "--context", "--server=evil", "ps"], .None)
+    assert !bad_flag.cli_error.is_empty()
+
+    let ansi_ctx = parse_cli(["--k8s", "--context", "bad\x1b[31mctx", "ps"], .None)
+    assert !ansi_ctx.cli_error.is_empty()
+    assert !ansi_ctx.cli_error.contains("\x1b")
+
+    let empty_ctx = parse_cli(["--k8s", "--context", "", "ps"], .None)
+    assert !empty_ctx.cli_error.is_empty()
+
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east") } {
+        let ctxs = kube.list_contexts()?
+        let formatted = format_contexts(ctxs, "staging-us-west")
+        assert formatted.contains("* staging-us-west")
+        assert formatted.contains("  prod-us-east")
+
+        let ext_formatted = format_contexts(ctxs, "", false)
+        assert !ext_formatted.contains("* ")
+
+        let (k_err, k_body) = dispatch_mcp_tool_text("list_contexts", "{}", "kubernetes", false)
+        assert !k_err
+        assert k_body.contains("prod-us-east")
+        assert k_body.contains("staging-us-west")
+        assert k_body.contains(r#""managed_proxy":true"#)
+
+        let (d_err, _) = dispatch_mcp_tool_text("list_contexts", "{}", "docker", false)
+        assert d_err
+
+        let (null_err, _) = dispatch_mcp_tool_text("list_contexts", r#"{"provider":null}"#, "kubernetes", false)
+        assert null_err
+
+        let (unk_err, _) = dispatch_mcp_tool_text("list_contexts", r#"{"context":"prod"}"#, "kubernetes", false)
+        assert unk_err
+    }
+
+    // External fixed URL must report active_context="" instead of guessing local kubeconfig's current-context.
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Fixed("http://127.0.0.1:8001", "") } {
+        let (f_err, f_body) = dispatch_mcp_tool_text("list_contexts", "{}", "kubernetes", false)
+        assert !f_err
+        assert f_body.contains(r#""active_context":"""#)
+        assert f_body.contains(r#""managed_proxy":false"#)
     }
 }

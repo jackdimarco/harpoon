@@ -405,3 +405,94 @@ test "kube stats joins per-container limits, blocks overflow, and degrades on 40
     assert z_st.cpu_limit_millicores is .None
     assert !domain.is_memory_pressure(z_st)
 }
+
+test "kube context validation, credential-free decoding, proxy URL parsing, and session switching" {
+    assert (try validate_context_name("kind-local")) is .Ok(_)
+    assert (try validate_context_name("arn:aws:eks:us-east-1:123456789012:cluster/prod")) is .Ok(_)
+    assert (try validate_context_name("gke_proj_us-central1_app")) is .Ok(_)
+    assert (try validate_context_name("default/api.example.com:6443/dev")) is .Ok(_)
+    assert (try validate_context_name("")) is .Err(_)
+    assert (try validate_context_name("--kubeconfig=/etc/shadow")) is .Err(_)
+    assert (try validate_context_name("-x")) is .Err(_)
+    assert (try validate_context_name("bad context")) is .Err(_)
+    assert (try validate_context_name("ctx\n--server=evil")) is .Err(_)
+    assert (try validate_context_name("ctx\x1b[31m")) is .Err(_)
+
+    let raw_cfg = r#"{
+  "current-context": "staging-us-west",
+  "contexts": [
+    {"name": "kind-local", "context": {"cluster": "kind-dev", "namespace": null}},
+    {"name": "staging-us-west", "context": {"cluster": "\u001b[31meks-staging\u001b[0m", "namespace": "payments"}},
+    {"name": "prod-us-east", "context": {"cluster": "eks-prod", "namespace": "production"}},
+    {"name": "bad context", "context": {"cluster": "skip-me", "namespace": "default"}}
+  ],
+  "users": [
+    {"name": "admin", "user": {"token": "KUBE_TOKEN_CANARY", "client-key-data": "KEY_CANARY"}}
+  ]
+}"#
+    let ctxs = decode_kubeconfig_contexts(std.bytes.of_str(raw_cfg))?
+    assert ctxs.len() == 3u64
+    assert ctxs[0].name == "staging-us-west"
+    assert ctxs[0].cluster == "eks-staging"
+    assert ctxs[0].is_current
+    assert ctxs[0].default_namespace == "payments"
+    assert ctxs[1].name == "kind-local"
+    assert ctxs[1].default_namespace == "default"
+    assert ctxs[2].name == "prod-us-east"
+    let ctx_json = std.json.encode(ctxs)
+    assert !ctx_json.contains("KUBE_TOKEN_CANARY")
+    assert !ctx_json.contains("KEY_CANARY")
+
+    // Raw context names must NEVER be trimmed into aliasing another cluster ("prod " != "prod").
+    let alias_cfg = r#"{
+  "current-context": "prod ",
+  "contexts": [
+    {"name": "prod ", "context": {"cluster": "sandbox", "namespace": "default"}},
+    {"name": "prod", "context": {"cluster": "production", "namespace": "default"}}
+  ]
+}"#
+    let alias_ctxs = decode_kubeconfig_contexts(std.bytes.of_str(alias_cfg))?
+    assert alias_ctxs.len() == 1u64
+    assert alias_ctxs[0].name == "prod"
+    assert !alias_ctxs[0].is_current
+    assert (try decode_current_context_strict(std.bytes.of_str(alias_cfg))) is .Err(_)
+
+    // Null contexts / null current-context decode cleanly to empty list.
+    let empty_ctxs = decode_kubeconfig_contexts(std.bytes.of_str(r#"{"current-context":null,"contexts":null}"#))?
+    assert empty_ctxs.is_empty()
+
+    assert parse_proxy_listen_url("Starting to serve on 127.0.0.1:41234\n") == .Some("http://127.0.0.1:41234")
+    assert parse_proxy_listen_url("Starting to serve on [::1]:45123\r\n") == .Some("http://[::1]:45123")
+    // Incomplete line without trailing newline must be ignored so split writes never truncate the port.
+    assert parse_proxy_listen_url("Starting to serve on 127.0.0.1:4301") is .None
+    assert parse_proxy_listen_url("Starting to serve on 0.0.0.0:8001\n") is .None
+    assert parse_proxy_listen_url("Starting to serve on 192.168.1.5:8001\n") is .None
+    assert parse_proxy_listen_url("Starting to serve on 127.0.0.1:0\n") is .None
+    assert parse_proxy_listen_url("Starting to serve on 127.0.0.1\n") is .None
+    assert parse_proxy_listen_url("Starting to serve on example.com:8001\n") is .None
+
+    let safe_err = classify_kubectl_error(
+        "kubectl proxy",
+        std.sys.Exit.Code { code: 1u8 },
+        "error: token=STDERR_SECRET_CANARY context does not exist",
+    )
+    assert safe_err.contains("context not found")
+    assert !safe_err.contains("STDERR_SECRET_CANARY")
+
+    provide { Ctl.Sim, ContextSession.Sim("prod-us-east") } {
+        let listed = list_contexts()?
+        assert listed.len() == 3u64
+        assert ContextSession.active_context() == "prod-us-east"
+        assert ContextSession.can_switch_context()
+        let _ = ContextSession.switch_context("staging-us-west")?
+        assert ContextSession.active_context() == "staging-us-west"
+        assert (try ContextSession.switch_context("nonexistent")) is .Err(Error.NotFound { .. })
+        assert (try ContextSession.switch_context("--evil")) is .Err(Error.Api { status: 400u16, .. })
+    }
+
+    provide { ContextSession.Fixed("http://127.0.0.1:8001", "") } {
+        assert !ContextSession.is_managed()
+        assert !ContextSession.can_switch_context()
+        assert (try ContextSession.switch_context("prod-us-east")) is .Err(Error.Api { status: 400u16, .. })
+    }
+}

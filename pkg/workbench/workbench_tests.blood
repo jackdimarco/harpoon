@@ -1,7 +1,7 @@
 namespace workbench
 
 test "headless scene renders stacks, navigates with j/k, filters errors, and redacts secrets" {
-    provide { docker.Transport.Sim, kube.Transport.Sim } {
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east") } {
         let s = State.load(true, .Docker, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
         assert s.connected
         assert !s.topo_loaded
@@ -35,7 +35,7 @@ test "headless scene renders stacks, navigates with j/k, filters errors, and red
 }
 
 test "filtering to unhealthy workloads narrows visible list" {
-    provide { docker.Transport.Sim, kube.Transport.Sim } {
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east") } {
         let s = State.load(true, .Docker, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
         let scene = ui.Scene.open<Msg>(128, 1280.0, 820.0)
         let sh = ui.FakeShell {}
@@ -49,7 +49,7 @@ test "filtering to unhealthy workloads narrows visible list" {
 }
 
 test "switching between Docker and Kubernetes reloads namespaces, pods, and enforces two-step pod delete" {
-    provide { docker.Transport.Sim, kube.Transport.Sim } {
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east") } {
         let s = State.load(true, .Docker, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
         let scene = ui.Scene.open<Msg>(128, 1280.0, 820.0)
         let sh = ui.FakeShell {}
@@ -77,7 +77,7 @@ test "switching between Docker and Kubernetes reloads namespaces, pods, and enfo
 }
 
 test "toggling Topology map lazily loads Docker graph and clicking a node updates logs" {
-    provide { docker.Transport.Sim, kube.Transport.Sim } {
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east") } {
         let s = State.load(true, .Docker, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
         assert !s.topo_loaded
 
@@ -116,7 +116,7 @@ test "toggling Topology map lazily loads Docker graph and clicking a node update
 }
 
 test "live search focus does not steal typed shortcut letters and Escape clears search" {
-    provide { docker.Transport.Sim, kube.Transport.Sim } {
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east") } {
         let s = State.load(true, .Docker, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
         let scene = ui.Scene.open<Msg>(128, 1280.0, 820.0)
         let sh = ui.FakeShell {}
@@ -141,7 +141,7 @@ test "live search focus does not steal typed shortcut letters and Escape clears 
 }
 
 test "Kubernetes Events tab, multi-container switcher, log order, and generation-guarded auto-refresh" {
-    provide { docker.Transport.Sim, kube.Transport.Sim } {
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east") } {
         let s = State.load(true, .Kubernetes, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
         let scene = ui.Scene.open<Msg>(128, 1280.0, 820.0)
         let sh = ui.FakeShell {}
@@ -205,7 +205,7 @@ test "Kubernetes Events tab, multi-container switcher, log order, and generation
 }
 
 test "Inspect tab lazily loads live CPU and memory stats without slowing Logs navigation" {
-    provide { docker.Transport.Sim, kube.Transport.Sim } {
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east") } {
         let s = State.load(true, .Kubernetes, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
         assert s.bottom_tab == BottomTab.Logs
         assert !s.stats_loaded
@@ -225,4 +225,52 @@ test "Inspect tab lazily loads live CPU and memory stats without slowing Logs na
             assert domain.is_memory_pressure(st)
         }
     }
+}
+
+test "Kubernetes sidebar context switcher opens, switches context cleanly, and Docker skips context loading" {
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east") } {
+        let s = State.load(true, .Docker, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
+        assert !s.kube_contexts_loaded
+        assert s.kube_contexts.is_empty()
+
+        let scene = ui.Scene.open<Msg>(128, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+        scene.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: 'p' }, mods: ui.Mods {} }, draw, update)
+        assert s.provider == ProviderKind.Kubernetes
+        assert s.kube_contexts_loaded
+        assert s.kube_contexts.len() == 3u64
+        assert s.active_context == "prod-us-east"
+        assert !s.context_picker_open
+
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let ctx_btn = ui.key("root").child("sidebar").child("ctx_box").child("ctx_btn")
+        scene.input_with(mut s, .Activate { id: ctx_btn }, draw, update)
+        assert s.context_picker_open
+
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let opt1 = ui.key("root").child("sidebar").child("ctx_box").child("ctx_menu").child("ctx_scroll").child("ctx_opt").index(1u64)
+        scene.input_with(mut s, .Activate { id: opt1 }, draw, update)
+        assert !s.context_picker_open
+        assert s.active_context == "staging-us-west"
+        assert s.status_banner.contains("staging-us-west")
+    }
+
+    // Fixed external proxy URL must NOT guess local kubeconfig's current-context.
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Fixed("http://127.0.0.1:8001", "") } {
+        let ext = State.load(true, .Kubernetes, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
+        assert ext.active_context.is_empty()
+        assert !ext.can_switch_context
+        assert !ext.kube_managed_proxy
+    }
+
+    // Middle truncation preserves distinguishing EKS/GKE cluster suffixes and UTF-8 boundaries.
+    let arn_prod = truncate_middle_label("arn:aws:eks:us-east-1:123456789012:cluster/prod-core", 24u64)
+    let arn_stage = truncate_middle_label("arn:aws:eks:us-east-1:123456789012:cluster/stage-core", 24u64)
+    assert arn_prod != arn_stage
+    assert arn_prod.ends_with("prod-core")
+    assert arn_stage.ends_with("stage-core")
+    let utf8_lbl = truncate_middle_label("cluster-éééééééééééééé-prod", 20u64)
+    assert utf8_lbl.len() <= 20u64
 }

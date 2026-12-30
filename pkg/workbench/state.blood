@@ -35,6 +35,8 @@ pub enum StackFilter {
 pub enum Msg {
     SwitchProvider(ProviderKind),
     ToggleProvider,
+    ToggleContextPicker,
+    SwitchContext(u64),
     SetMainView(MainView),
     ToggleMainView,
     SelectAllStacks,
@@ -72,6 +74,12 @@ pub struct State {
     pub main_view: MainView,
     pub socket_path: str,
     pub kube_url: str,
+    pub kube_contexts: Vec<kube.Context>,
+    pub kube_contexts_loaded: bool,
+    pub active_context: str,
+    pub kube_managed_proxy: bool,
+    pub can_switch_context: bool,
+    pub context_picker_open: bool,
     pub stacks: Vec<domain.Stack>,
     pub all_workloads: Vec<domain.Workload>,
     pub topology: domain.TopologyGraph,
@@ -430,7 +438,26 @@ priv fn clear_on_disconnect(mut s: State, msg: str) {
     s.status_banner = msg.clone()
 }
 
-pub fn refresh_all(mut s: State) needs { docker.Transport, kube.Transport } {
+priv fn load_kube_contexts(mut s: State) needs { kube.Ctl, kube.ContextSession } {
+    s.kube_contexts_loaded = true
+    s.kube_managed_proxy = kube.ContextSession.is_managed()
+    s.can_switch_context = kube.ContextSession.can_switch_context()
+    let sess_ctx = kube.ContextSession.ensure_pinned_context()
+    let sess_url = kube.ContextSession.active_url()
+    if !sess_url.is_empty() {
+        s.kube_url = sess_url
+    }
+    // Never guess an external --k8s-url proxy's cluster from local kubeconfig.
+    s.active_context = sess_ctx
+    match try kube.list_contexts() {
+        .Ok(ctxs) => {
+            s.kube_contexts = move ctxs
+        },
+        .Err(_) => (),
+    }
+}
+
+pub fn refresh_all(mut s: State) needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession } {
     match s.provider {
         .Docker => {
             match try docker.list_workloads(true) {
@@ -442,12 +469,27 @@ pub fn refresh_all(mut s: State) needs { docker.Transport, kube.Transport } {
             }
         },
         .Kubernetes => {
+            if !s.kube_contexts_loaded {
+                load_kube_contexts(mut s)
+            }
             match try kube.list_workloads() {
                 .Ok(workloads) => {
+                    s.kube_managed_proxy = kube.ContextSession.is_managed()
+                    s.can_switch_context = kube.ContextSession.can_switch_context()
+                    let live_url = kube.ContextSession.active_url()
+                    if !live_url.is_empty() {
+                        s.kube_url = live_url
+                    }
                     let no_topo: Option<domain.TopologyGraph> = .None
                     apply_loaded_workloads(mut s, move workloads, move no_topo)
                 },
-                .Err(err) => clear_on_disconnect(mut s, "Kubernetes (${s.kube_url}) unreachable: $err (run kubectl proxy)"),
+                .Err(err) => {
+                    let live_url = kube.ContextSession.active_url()
+                    if !live_url.is_empty() {
+                        s.kube_url = live_url
+                    }
+                    clear_on_disconnect(mut s, "Kubernetes unreachable: $err")
+                },
             }
         },
     }
@@ -459,7 +501,7 @@ pub fn State.load(
     main_view: MainView,
     socket_path: str,
     kube_url: str,
-) -> State needs { docker.Transport, kube.Transport } {
+) -> State needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession } {
     let s = State {
         demo,
         connected: false,
@@ -467,6 +509,12 @@ pub fn State.load(
         main_view,
         socket_path: socket_path.clone(),
         kube_url: kube_url.clone(),
+        kube_contexts: [],
+        kube_contexts_loaded: false,
+        active_context: "",
+        kube_managed_proxy: false,
+        can_switch_context: false,
+        context_picker_open: false,
         stacks: [],
         all_workloads: [],
         topology: domain.TopologyGraph { nodes: [], edges: [] },
@@ -558,11 +606,12 @@ priv fn step_selection(mut s: State, delta: i64) needs { docker.Transport, kube.
     }
 }
 
-priv fn switch_provider_to(mut s: State, next: ProviderKind) needs { docker.Transport, kube.Transport } {
+priv fn switch_provider_to(mut s: State, next: ProviderKind) needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession } {
     if s.provider == next {
         return
     }
     s.provider = next
+    s.context_picker_open = false
     s.selected_stack = .All
     s.filter_mode = .All
     s.search_query = ""
@@ -579,7 +628,7 @@ priv fn switch_provider_to(mut s: State, next: ProviderKind) needs { docker.Tran
 }
 
 pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
-    needs { docker.Transport, kube.Transport }
+    needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession }
 {
     match msg {
         .SwitchProvider(next) => switch_provider_to(mut s, next),
@@ -589,6 +638,41 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                 .Kubernetes => ProviderKind.Docker,
             }
             switch_provider_to(mut s, next)
+        },
+        .ToggleContextPicker => {
+            if s.provider == ProviderKind.Kubernetes && s.can_switch_context && s.kube_contexts.len() > 1u64 {
+                s.context_picker_open = !s.context_picker_open
+            }
+        },
+        .SwitchContext(ix) => {
+            s.context_picker_open = false
+            if s.provider == ProviderKind.Kubernetes && s.can_switch_context && ix < s.kube_contexts.len() {
+                let target = s.kube_contexts[ix].name.clone()
+                if target != s.active_context {
+                    match try kube.ContextSession.switch_context(target) {
+                        .Ok(new_url) => {
+                            s.active_context = target.clone()
+                            s.kube_url = new_url
+                            s.kube_managed_proxy = kube.ContextSession.is_managed()
+                            s.selected_stack = .All
+                            s.filter_mode = .All
+                            s.search_query = ""
+                            s.selected_id = ""
+                            s.selected_uid = ""
+                            s.selected_container = ""
+                            s.topo_loaded = false
+                            disarm_recreate(mut s)
+                            refresh_all(mut s)
+                            if s.connected {
+                                s.status_banner = "Switched Kubernetes context to $target"
+                            }
+                        },
+                        .Err(err) => {
+                            s.status_banner = "Context switch failed: $err"
+                        },
+                    }
+                }
+            }
         },
         .SetMainView(view_mode) => {
             s.main_view = view_mode
@@ -696,6 +780,7 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
         },
         .CancelConfirm => {
             disarm_recreate(mut s)
+            s.context_picker_open = false
             cmds.focus(ui.Id.none())
             if !s.search_query.is_empty() {
                 s.search_query = ""
@@ -767,6 +852,10 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
         },
         .Refresh => {
             disarm_recreate(mut s)
+            s.context_picker_open = false
+            if s.provider == ProviderKind.Kubernetes {
+                load_kube_contexts(mut s)
+            }
             refresh_all(mut s)
         },
         .Quit => {

@@ -1,0 +1,489 @@
+namespace domain
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FindingConfidence {
+    High,
+    Medium,
+    Low,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RootCauseFinding {
+    pub code: str,
+    pub confidence: FindingConfidence,
+    pub title: str,
+    pub evidence: str,
+    pub next_step: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SourceLocation {
+    pub working_dir: str = "",
+    pub config_files: str = "",
+    pub service_name: str = "",
+}
+
+priv fn confidence_rank(c: FindingConfidence) -> u8 {
+    match c {
+        .High => 0u8,
+        .Medium => 1u8,
+        .Low => 2u8,
+    }
+}
+
+priv fn push_unique_finding(mut out: Vec<RootCauseFinding>, move f: RootCauseFinding) {
+    for existing in out {
+        if existing.code == f.code && existing.title == f.title {
+            return
+        }
+    }
+    out.push(move f)
+}
+
+priv fn is_digit_ch(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ipv4_boundary(s: str, idx: u64) -> bool {
+    let b = s.byte(idx)
+    !is_digit_ch(b) && b != '.'
+}
+
+pub fn extract_ipv4_addresses(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        if is_digit_ch(text.byte(i)) && (i == 0u64 || is_ipv4_boundary(text, i - 1u64)) {
+            let start = i
+            let octets: u64 = 0u64
+            let cur = i
+            let valid = true
+            while octets < 4u64 {
+                let d_start = cur
+                let val: u64 = 0u64
+                while cur < n && is_digit_ch(text.byte(cur)) && (cur - d_start) < 4u64 {
+                    val = val * 10u64 + (text.byte(cur) - '0').to_u64()
+                    cur += 1u64
+                }
+                if cur == d_start || (cur - d_start) > 3u64 || val > 255u64 {
+                    valid = false
+                    break
+                }
+                octets += 1u64
+                if octets < 4u64 {
+                    if cur < n && text.byte(cur) == '.' {
+                        cur += 1u64
+                    } else {
+                        valid = false
+                        break
+                    }
+                }
+            }
+            if valid && octets == 4u64 && (cur == n || is_ipv4_boundary(text, cur)) {
+                let ip = text[start..cur].clone()
+                if ip != "127.0.0.1" && ip != "0.0.0.0" && !out.contains(ip) {
+                    out.push(ip)
+                }
+                i = cur
+                continue
+            }
+        }
+        i += 1u64
+    }
+    move out
+}
+
+priv fn env_points_to_localhost(entry: str) -> Option<(str, str)> {
+    let eq = try entry.find("=")
+    match eq {
+        .Ok(pos) if pos > 0 && pos + 1 < entry.len() => {
+            let key = entry[0..pos].clone()
+            let val = entry[pos + 1..entry.len()].clone()
+            let uk = ascii_lower_str(key)
+            let looks_addr = uk.contains("url")
+                || uk.contains("host")
+                || uk.contains("addr")
+                || uk.contains("endpoint")
+                || uk.contains("dsn")
+                || uk.contains("server")
+                || uk.contains("broker")
+            if !looks_addr {
+                return .None
+            }
+            let lv = ascii_lower_str(val.trim())
+            if lv == "localhost"
+                || lv.starts_with("localhost:")
+                || lv.contains("://localhost")
+                || lv.contains("@localhost")
+            {
+                return .Some((key, "localhost"))
+            }
+            if lv == "127.0.0.1"
+                || lv.starts_with("127.0.0.1:")
+                || lv.contains("://127.0.0.1")
+                || lv.contains("@127.0.0.1")
+            {
+                return .Some((key, "127.0.0.1"))
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn shares_non_node_network(a: Workload, b: Workload) -> bool {
+    if a.networks.is_empty() || b.networks.is_empty() {
+        return true
+    }
+    for na in a.networks {
+        if na.is_node_placement {
+            return true
+        }
+        for nb in b.networks {
+            if nb.is_node_placement || na.network_name == nb.network_name {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn analyze_workload_root_causes(
+    detail: WorkloadDetail,
+    stats: Option<ResourceStats>,
+    all_workloads: [Workload],
+    graph: TopologyGraph,
+    warning_events: [RuntimeEvent],
+    error_logs: [LogLine],
+    previous_error_logs: [LogLine],
+) -> Vec<RootCauseFinding> {
+    let findings: Vec<RootCauseFinding> = []
+    let w = detail.workload
+
+    // 1. OOMKilled (active exit 137 or recovered lastState).
+    if detail.oom_killed || w.oom_killed {
+        let lim_hint = match detail.memory_limit_bytes {
+            .Some(b) => " (limit: ${format_bytes_compact(b)})",
+            .None => "",
+        }
+        push_unique_finding(mut findings, RootCauseFinding {
+            code: "OOM_KILLED",
+            confidence: .High,
+            title: "${w.name} was OOMKilled by the kernel memory cgroup$lim_hint",
+            evidence: "exit_code=${detail.exit_code}, oom_killed=true, restarts=${detail.restart_count}",
+            next_step: "Inspect memory usage spikes or increase the container/pod memory limit",
+        })
+    }
+
+    // 2. Docker failing healthcheck output.
+    if !detail.health_output.is_empty() && (w.health == HealthStatus.Unhealthy || detail.health_failing_streak > 0u64) {
+        let streak_s = if detail.health_failing_streak > 0u64 {
+            " (${detail.health_failing_streak} consecutive failures)"
+        } else {
+            ""
+        }
+        push_unique_finding(mut findings, RootCauseFinding {
+            code: "DOCKER_HEALTHCHECK_FAILING",
+            confidence: .High,
+            title: "Healthcheck failing for ${w.name}$streak_s",
+            evidence: scrub_runtime_secrets(detail.health_output),
+            next_step: "Fix the failing health endpoint or upstream dependency blocking readiness",
+        })
+    }
+
+    // 3. Unschedulable Pending pod or ImagePullBackOff.
+    if w.state == WorkloadState.Created && w.health == HealthStatus.Unhealthy {
+        let ev = if !detail.error_message.is_empty() {
+            scrub_runtime_secrets(detail.error_message)
+        } else {
+            w.status_text.clone()
+        }
+        push_unique_finding(mut findings, RootCauseFinding {
+            code: "POD_UNSCHEDULABLE",
+            confidence: .High,
+            title: "Pod ${w.name} cannot be scheduled onto any node",
+            evidence: ev,
+            next_step: "Check node CPU/memory capacity, taints/tolerations, and nodeSelector constraints",
+        })
+    } else if w.status_text.contains("ImagePull") || w.status_text.contains("ErrImagePull") || w.status_text.contains("InvalidImageName") {
+        let ev = if !detail.error_message.is_empty() {
+            scrub_runtime_secrets(detail.error_message)
+        } else {
+            "image=${w.image} (${w.status_text})"
+        }
+        push_unique_finding(mut findings, RootCauseFinding {
+            code: "IMAGE_PULL_FAILED",
+            confidence: .High,
+            title: "Container image pull failed for ${w.image}",
+            evidence: ev,
+            next_step: "Verify the image tag exists in the registry and check imagePullSecrets",
+        })
+    }
+
+    // 4. Previous terminated container crash trace (only when an actual error/stderr line exists).
+    let prev_crash_line: Option<str> = .None
+    for pl in previous_error_logs {
+        if text_has_error_signal(pl.text) || pl.stream == LogStreamKind.Stderr {
+            prev_crash_line = .Some(pl.text.clone())
+        }
+    }
+    if prev_crash_line is .Some(crash_txt) {
+        push_unique_finding(mut findings, RootCauseFinding {
+            code: "KUBE_PREVIOUS_CRASH",
+            confidence: .High,
+            title: "Previous container instance crashed before restart (${detail.restart_count} restarts)",
+            evidence: scrub_runtime_secrets(crash_txt),
+            next_step: "Fix the crash in the previous container trace before recreating the pod",
+        })
+    }
+
+    // 5. IP-in-error correlation against active sibling workloads (skip completed Job pods and ambiguous reused IPs).
+    let ip_to_peer: Map<str, u64> = std.Map.new()
+    let ambiguous_ips: Map<str, bool> = std.Map.new()
+    for i in 0..all_workloads.len() {
+        let peer = all_workloads[i]
+        if peer.id == w.id {
+            continue
+        }
+        if peer.state == WorkloadState.Created || (peer.state == WorkloadState.Exited && is_clean_exit(peer)) {
+            continue
+        }
+        for net in peer.networks {
+            if !net.ip_address.is_empty() && net.ip_address != "pending" {
+                if ip_to_peer.lookup(net.ip_address) is .Some(existing_ix) {
+                    if existing_ix != i {
+                        ambiguous_ips.insert(net.ip_address.clone(), true)
+                    }
+                } else {
+                    ip_to_peer.insert(net.ip_address.clone(), i)
+                }
+            }
+        }
+    }
+    let probe_texts: Vec<str> = []
+    if !detail.error_message.is_empty() {
+        probe_texts.push(detail.error_message.clone())
+    }
+    if !detail.health_output.is_empty() {
+        probe_texts.push(detail.health_output.clone())
+    }
+    for l in error_logs {
+        probe_texts.push(l.text.clone())
+    }
+    for l in previous_error_logs {
+        probe_texts.push(l.text.clone())
+    }
+    for txt in probe_texts {
+        for ip in extract_ipv4_addresses(txt) {
+            if ambiguous_ips.lookup(ip) is .Some(_) {
+                continue
+            }
+            if ip_to_peer.lookup(ip) is .Some(pix) {
+                let peer = all_workloads[pix]
+                if is_workload_unhealthy(peer) || !peer.endpoint_ready {
+                    push_unique_finding(mut findings, RootCauseFinding {
+                        code: "IP_TO_UNHEALTHY_PEER",
+                        confidence: .High,
+                        title: "Error output dials ${peer.name} ($ip), which is currently unhealthy (${peer.status_text})",
+                        evidence: scrub_runtime_secrets(txt),
+                        next_step: "Diagnose peer ${peer.short_id} first (harpoon explain ${peer.short_id})",
+                    })
+                } else if !shares_non_node_network(w, peer) {
+                    push_unique_finding(mut findings, RootCauseFinding {
+                        code: "IP_CROSS_NETWORK_PEER",
+                        confidence: .Medium,
+                        title: "Error output references ${peer.name} ($ip), which is on a different Docker network",
+                        evidence: scrub_runtime_secrets(txt),
+                        next_step: "Attach ${w.name} and ${peer.name} to a shared Compose network",
+                    })
+                }
+            }
+        }
+    }
+
+    // 6. Unhealthy downstream dependencies in Topology graph.
+    let name_by_id: Map<str, str> = std.Map.new()
+    for n in graph.nodes {
+        name_by_id.insert(n.workload_id.clone(), "${n.stack}/${n.name}")
+    }
+    for e in graph.edges {
+        if e.from_id == w.id && e.unhealthy {
+            let tgt = name_by_id.lookup(e.to_id) ?? e.to_id.clone()
+            push_unique_finding(mut findings, RootCauseFinding {
+                code: "UNHEALTHY_DEPENDENCY",
+                confidence: .High,
+                title: "Downstream dependency $tgt is unhealthy (via ${e.label})",
+                evidence: "edge ${w.name} -> $tgt (${e.label}) target unhealthy",
+                next_step: "Fix downstream target ${e.to_id} and re-verify ${w.name}",
+            })
+        }
+    }
+
+    // 7. Memory pressure warning (>= 85% of limit).
+    if stats is .Some(st) && is_memory_pressure(st) {
+        push_unique_finding(mut findings, RootCauseFinding {
+            code: "MEMORY_PRESSURE",
+            confidence: .Medium,
+            title: "High memory pressure: ${format_memory_compact(st)}",
+            evidence: "memory utilization >= 85% of cgroup limit",
+            next_step: "Profile memory allocation or raise the container/pod memory limit",
+        })
+    }
+
+    // 8. Common container misconfiguration: env var pointing to localhost / 127.0.0.1 (never emit raw env values).
+    for entry in detail.env {
+        if env_points_to_localhost(entry) is .Some((k, host_kind)) {
+            push_unique_finding(mut findings, RootCauseFinding {
+                code: "LOCALHOST_IN_CONTAINER",
+                confidence: .Medium,
+                title: "Environment variable $k points to $host_kind inside container",
+                evidence: "$k -> $host_kind (reaches only this container's own loopback interface; value withheld)",
+                next_step: "Use the Compose service name or Kubernetes Service DNS name instead of $host_kind",
+            })
+        }
+    }
+
+    // 9. Fallback: surface explicit runtime error or top warning event if no higher-specificity rule fired.
+    if findings.is_empty() && !detail.error_message.is_empty() {
+        push_unique_finding(mut findings, RootCauseFinding {
+            code: "RUNTIME_ERROR",
+            confidence: .Medium,
+            title: "Runtime reported an error for ${w.name}",
+            evidence: scrub_runtime_secrets(detail.error_message),
+            next_step: "Check container startup command, network connectivity, and logs",
+        })
+    }
+    if findings.is_empty() && !warning_events.is_empty() {
+        let ev = warning_events[0]
+        push_unique_finding(mut findings, RootCauseFinding {
+            code: "KUBE_WARNING_EVENT",
+            confidence: .Medium,
+            title: "Kubernetes Warning event: ${ev.reason} (x${ev.count})",
+            evidence: scrub_runtime_secrets(ev.message),
+            next_step: "Address the warning condition reported by ${ev.source}",
+        })
+    }
+
+    findings.sort_by { a, b =>
+        let r = confidence_rank(a.confidence).cmp(confidence_rank(b.confidence))
+        if r != std.Ordering.Equal { r } else { a.code.cmp(b.code) }
+    }
+    move findings
+}
+
+pub fn analyze_service_root_causes(svc: ServiceSummary, matching_pods: [Workload]) -> Vec<RootCauseFinding> {
+    let findings: Vec<RootCauseFinding> = []
+    if !svc.endpoints_known {
+        findings.push(RootCauseFinding {
+            code: "ENDPOINTS_UNKNOWN",
+            confidence: .Medium,
+            title: "Cannot verify endpoints for Service ${svc.id}",
+            evidence: svc.endpoints_note.clone(),
+            next_step: "Grant pods list RBAC in namespace ${svc.ns} or inspect pods directly",
+        })
+        return move findings
+    }
+    if svc.is_broken && svc.matched_pods == 0u64 {
+        let sel_parts: Vec<str> = []
+        for s in svc.selector {
+            sel_parts.push("${s.key}=${s.value}")
+        }
+        let sel_str = std.text.join(sel_parts, ", ")
+        findings.push(RootCauseFinding {
+            code: "BROKEN_SERVICE_SELECTOR",
+            confidence: .High,
+            title: "Service ${svc.id} selector matches 0 active pods (0 endpoints)",
+            evidence: "spec.selector={$sel_str} in namespace ${svc.ns} matched 0 pods",
+            next_step: "Compare Service spec.selector labels against Pod metadata.labels in namespace ${svc.ns}",
+        })
+    } else if svc.is_broken && svc.ready_pods == 0u64 {
+        let bad_names: Vec<str> = []
+        for p in matching_pods {
+            if !is_pod_endpoint_ready(p) && bad_names.len() < 4u64 {
+                bad_names.push("${p.name} (${p.status_text})")
+            }
+        }
+        let ev = if !bad_names.is_empty() {
+            "0/${svc.matched_pods} matching pods ready: ${std.text.join(bad_names, ", ")}"
+        } else {
+            "0/${svc.matched_pods} matching pods ready"
+        }
+        findings.push(RootCauseFinding {
+            code: "SERVICE_NO_READY_ENDPOINTS",
+            confidence: .High,
+            title: "Service ${svc.id} has 0 ready endpoints (${svc.matched_pods} matching pods unready)",
+            evidence: ev,
+            next_step: "Run explain on one of the unready backing pods to fix readiness probe or crash",
+        })
+    } else if svc.has_selector && svc.matched_pods > 0u64 && svc.ready_pods < svc.matched_pods {
+        let bad_names: Vec<str> = []
+        let first_bad_id = ""
+        for p in matching_pods {
+            if !is_pod_endpoint_ready(p) {
+                if first_bad_id.is_empty() {
+                    first_bad_id = p.id.clone()
+                }
+                if bad_names.len() < 4u64 {
+                    bad_names.push("${p.name} (${p.status_text})")
+                }
+            }
+        }
+        let ev = if !bad_names.is_empty() {
+            "${svc.ready_pods}/${svc.matched_pods} matching pods ready; unready: ${std.text.join(bad_names, ", ")}"
+        } else {
+            "${svc.ready_pods}/${svc.matched_pods} matching pods ready"
+        }
+        let next = if !first_bad_id.is_empty() {
+            "Explain unready backing pod $first_bad_id (harpoon --k8s explain $first_bad_id)"
+        } else {
+            "Inspect unready backing pods in namespace ${svc.ns}"
+        }
+        findings.push(RootCauseFinding {
+            code: "SERVICE_PARTIAL_ENDPOINTS",
+            confidence: .Medium,
+            title: "Service ${svc.id} has degraded endpoints (${svc.ready_pods}/${svc.matched_pods} ready)",
+            evidence: ev,
+            next_step: next,
+        })
+    }
+    move findings
+}
+
+pub fn analyze_deployment_root_causes(dep: DeploymentSummary, matching_pods: [Workload]) -> Vec<RootCauseFinding> {
+    let findings: Vec<RootCauseFinding> = []
+    if dep.is_unhealthy {
+        let reason = if !dep.condition_message.is_empty() { " (${dep.condition_message})" } else { "" }
+        let code = if dep.rollout_status == "Stalled" { "DEPLOYMENT_STALLED" } else { "DEPLOYMENT_DEGRADED" }
+        let bad_pods: Vec<str> = []
+        let first_bad_id = ""
+        for p in matching_pods {
+            if is_workload_unhealthy(p) || !is_pod_endpoint_ready(p) {
+                if first_bad_id.is_empty() {
+                    first_bad_id = p.id.clone()
+                }
+                if bad_pods.len() < 4u64 {
+                    bad_pods.push("${p.name}: ${p.status_text}")
+                }
+            }
+        }
+        let ev = if !bad_pods.is_empty() {
+            "ready=${dep.ready_replicas}/${dep.desired_replicas}, unavailable=${dep.unavailable_replicas}$reason; failing pods: ${std.text.join(bad_pods, ", ")}"
+        } else {
+            "ready=${dep.ready_replicas}/${dep.desired_replicas}, updated=${dep.updated_replicas}, unavailable=${dep.unavailable_replicas}$reason"
+        }
+        let next = if !first_bad_id.is_empty() {
+            "Explain failing pod $first_bad_id (harpoon --k8s explain $first_bad_id) or roll back the Deployment"
+        } else {
+            "Check ReplicaSet events and quotas in namespace ${dep.ns} (harpoon --k8s events -n ${dep.ns} --warnings)"
+        }
+        findings.push(RootCauseFinding {
+            code,
+            confidence: .High,
+            title: "Deployment ${dep.id} is ${dep.rollout_status} (${dep.ready_replicas}/${dep.desired_replicas} ready)",
+            evidence: ev,
+            next_step: next,
+        })
+    }
+    move findings
+}

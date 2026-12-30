@@ -89,6 +89,8 @@ pub struct WorkloadDetail {
     pub error_message: str,
     pub health_failing_streak: u64 = 0u64,
     pub health_output: str = "",
+    pub compose_working_dir: str = "",
+    pub compose_config_files: str = "",
     pub started_at: str,
     pub finished_at: str,
     pub memory_limit_bytes: Option<u64> = .None,

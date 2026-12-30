@@ -248,6 +248,13 @@ priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
                         }
                     }
                 }
+                if !s.kube_namespace.is_empty() {
+                    v.row("ns_scope", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                        v.text("lbl", "NAMESPACE", section_st)
+                        v.space()
+                        ui.kit.badge(mut v, "ns_val", truncate_middle_label(s.kube_namespace, 18u64), .Neutral, .Dark)
+                    }
+                }
             }
         }
 
@@ -1307,10 +1314,11 @@ pub fn launch(
     initial_tab: BottomTab,
     socket_path: str,
     kube_url: str,
+    kube_namespace: str,
 ) -> u8
     needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession, ui.WindowHost, std.tasks.Tasks, std.sys.Clock, std.sys.Process }
 {
-    let initial = State.load(demo, provider, main_view, socket_path, kube_url)
+    let initial = State.load_scoped(demo, provider, main_view, socket_path, kube_url, kube_namespace)
     let want_tab = if provider == ProviderKind.Kubernetes {
         initial_tab
     } else if initial_tab != BottomTab.Events {

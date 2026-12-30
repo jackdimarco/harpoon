@@ -8,6 +8,7 @@ pub fn candidate_socket_paths(home_env: Option<str>, xdg_runtime_env: Option<str
         paths.push("$home/.orbstack/run/docker.sock")
         paths.push("$home/.colima/default/docker.sock")
         paths.push("$home/.docker/run/docker.sock")
+        paths.push("$home/.docker/desktop/docker.sock")
         paths.push("$home/.rd/docker.sock")
     }
     if xdg_runtime_env is .Some(xdg) && !xdg.is_empty() {
@@ -15,6 +16,17 @@ pub fn candidate_socket_paths(home_env: Option<str>, xdg_runtime_env: Option<str
         paths.push("$xdg/podman/podman.sock")
     }
     move paths
+}
+
+priv fn safe_endpoint_scheme(raw: str) -> str {
+    let trimmed = raw.trim()
+    match try trimmed.find("://") {
+        .Ok(pos) if pos > 0u64 && pos <= 16u64 => {
+            let prefix = trimmed[0..pos].clone()
+            "${domain.sanitize_inline_text(prefix)}://..."
+        },
+        _ => "non-unix endpoint",
+    }
 }
 
 pub fn parse_docker_host_unix(raw: str) -> Result<str, str> {
@@ -25,16 +37,134 @@ pub fn parse_docker_host_unix(raw: str) -> Result<str, str> {
     if trimmed.starts_with("unix://") {
         let path = trimmed[7..trimmed.len()].clone()
         if path.is_empty() || !path.starts_with("/") {
-            return .Err("invalid DOCKER_HOST '$trimmed': expected unix:///path/to/docker.sock")
+            return .Err("invalid DOCKER_HOST: expected unix:///path/to/docker.sock")
         }
         return .Ok(path)
     }
-    .Err("unsupported DOCKER_HOST '$trimmed': Harpoon only connects to local unix:// sockets (use --socket PATH or DOCKER_HOST=unix:///...)")
+    let scheme = safe_endpoint_scheme(trimmed)
+    .Err("unsupported DOCKER_HOST ($scheme): Harpoon only connects to local unix:// sockets (use --socket PATH or DOCKER_HOST=unix:///...)")
 }
 
-pub fn resolve_docker_socket(
+@derive(std.Json)
+priv struct RawDockerCliConfig {
+    @std.Json(rename: "currentContext") pub current_context: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct RawDockerContextEndpoint {
+    @std.Json(rename: "Host") pub host: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct RawDockerContextEndpoints {
+    pub docker: Option<RawDockerContextEndpoint> = .None,
+}
+
+@derive(std.Json)
+priv struct RawDockerContextMeta {
+    @std.Json(rename: "Name") pub name: Option<str> = .None,
+    @std.Json(rename: "Endpoints") pub endpoints: Option<RawDockerContextEndpoints> = .None,
+}
+
+priv fn docker_config_dir(docker_config_env: Option<str>, home_env: Option<str>) -> str {
+    if docker_config_env is .Some(dc) {
+        let trimmed = dc.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    if home_env is .Some(home) {
+        let trimmed = home.trim()
+        if !trimmed.is_empty() {
+            return "$trimmed/.docker"
+        }
+    }
+    ""
+}
+
+priv fn read_config_current_context(config_dir: str) -> Option<str>
+    needs { std.sys.Fs }
+{
+    if config_dir.is_empty() {
+        return .None
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text("$config_dir/config.json")
+    let raw = match raw_opt {
+        .Some(text) => text,
+        .None => return .None,
+    }
+    let parsed = match try std.json.decode<RawDockerCliConfig>(raw) {
+        .Ok(cfg) => cfg,
+        .Err(_) => return .None,
+    }
+    match parsed.current_context {
+        .Some(name) => {
+            let trimmed = name.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        },
+        .None => .None,
+    }
+}
+
+priv fn lookup_context_host(config_dir: str, target_name: str) -> Option<str>
+    needs { std.sys.Fs }
+{
+    if config_dir.is_empty() || target_name.is_empty() {
+        return .None
+    }
+    let meta_root = "$config_dir/contexts/meta"
+    let entries = match try std.sys.Fs.list(meta_root) {
+        .Ok(es) => move es,
+        .Err(_) => return .None,
+    }
+    let checked: u64 = 0u64
+    for entry in entries {
+        if checked >= 128u64 {
+            break
+        }
+        if entry.name.is_empty() || entry.name == "." || entry.name == ".." || entry.name.contains("/") {
+            continue
+        }
+        checked += 1u64
+        let raw_opt: Option<str> = try std.sys.Fs.read_text("$meta_root/${entry.name}/meta.json")
+        let raw = match raw_opt {
+            .Some(text) => text,
+            .None => continue,
+        }
+        let parsed = match try std.json.decode<RawDockerContextMeta>(raw) {
+            .Ok(m) => m,
+            .Err(_) => continue,
+        }
+        if parsed.name is .Some(found_name) && found_name == target_name {
+            let host = match parsed.endpoints {
+                .Some(eps) => match eps.docker {
+                    .Some(ep) => ep.host.clone() ?? "",
+                    .None => "",
+                },
+                .None => "",
+            }
+            return .Some(host)
+        }
+    }
+    .None
+}
+
+priv fn safe_context_label(raw: str) -> str {
+    let clean = domain.sanitize_inline_text(raw)
+    if clean.contains("://") {
+        return "<invalid context (${safe_endpoint_scheme(clean)})>"
+    }
+    if clean.contains("@") {
+        return "<invalid context>"
+    }
+    domain.scrub_runtime_secrets(clean)
+}
+
+pub fn resolve_docker_socket_full(
     explicit_socket: str,
     docker_host_env: Option<str>,
+    docker_context_env: Option<str>,
+    docker_config_env: Option<str>,
     home_env: Option<str>,
     xdg_runtime_env: Option<str>,
 ) -> Result<str, str>
@@ -50,6 +180,35 @@ pub fn resolve_docker_socket(
         }
         if !parsed.is_empty() {
             return .Ok(parsed)
+        }
+    }
+    let cfg_dir = docker_config_dir(docker_config_env, home_env)
+    let ctx_name = match docker_context_env {
+        .Some(dc) if !dc.trim().is_empty() => dc.trim(),
+        _ => match read_config_current_context(cfg_dir) {
+            .Some(cur) => cur,
+            .None => "",
+        },
+    }
+    if !ctx_name.is_empty() && ctx_name != "default" {
+        let safe_ctx = safe_context_label(ctx_name)
+        match lookup_context_host(cfg_dir, ctx_name) {
+            .Some(host) => {
+                if host.trim().is_empty() {
+                    return .Err("active docker context '$safe_ctx' has no docker endpoint host (use --socket PATH or DOCKER_HOST=unix:///...)")
+                }
+                match parse_docker_host_unix(host) {
+                    .Ok(sock) if !sock.is_empty() => return .Ok(sock),
+                    .Ok(_) => return .Err("active docker context '$safe_ctx' has an empty docker endpoint host"),
+                    .Err(_) => {
+                        let scheme = safe_endpoint_scheme(host)
+                        return .Err("active docker context '$safe_ctx' uses unsupported endpoint ($scheme): Harpoon only connects to local unix:// sockets (use --socket PATH or DOCKER_HOST=unix:///...)")
+                    },
+                }
+            },
+            .None => {
+                return .Err("active docker context '$safe_ctx' not found in Docker config (run 'docker context use default', or override with --socket PATH or DOCKER_HOST=unix:///...)")
+            },
         }
     }
     let first_existing = ""
@@ -80,6 +239,17 @@ pub fn resolve_docker_socket(
         return .Ok(first_existing)
     }
     .Ok(DEFAULT_SOCKET_PATH)
+}
+
+pub fn resolve_docker_socket(
+    explicit_socket: str,
+    docker_host_env: Option<str>,
+    home_env: Option<str>,
+    xdg_runtime_env: Option<str>,
+) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net }
+{
+    resolve_docker_socket_full(explicit_socket, docker_host_env, .None, .None, home_env, xdg_runtime_env)
 }
 
 @derive(Eq, Show)
@@ -116,6 +286,12 @@ pub fn docker_request_timeout(method: http.Method) -> http.ClientTimeout {
             total_ms: 35_000u64,
             idle_ms: 30_000u64,
         }
+    }
+}
+
+pub layer Transport.Unavailable(detail: str): Transport {
+    fn request(_method: http.Method, _path: str) -> RawResponse fails { Error } {
+        fail Error.Transport { detail: detail.clone() }
     }
 }
 

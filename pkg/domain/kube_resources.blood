@@ -29,8 +29,17 @@ pub struct ServiceSummary {
     pub ready_pods: u64,
     pub endpoints_known: bool = true,
     pub endpoints_note: str = "",
+    pub endpoint_source: str = "selector",
     pub is_broken: bool,
     pub issue_summary: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EndpointSliceItem {
+    @std.Json(rename: "namespace") pub ns: str,
+    pub service_name: str,
+    pub target_key: str,
+    pub ready: bool,
 }
 
 @derive(Eq, Show, std.Json)
@@ -209,24 +218,161 @@ pub fn resolve_services_against_pods_and_deployments(
     workloads: [Workload],
     deployments: [DeploymentSummary],
 ) -> Vec<ServiceSummary> {
+    resolve_services_with_endpointslices(services, workloads, deployments, [], false)
+}
+
+priv struct SliceServiceBucket {
+    pub target_keys: Vec<str>,
+    pub target_ready: Vec<bool>,
+}
+
+priv fn build_slice_index(
+    slice_items: [EndpointSliceItem],
+) -> (Map<str, u64>, Vec<SliceServiceBucket>) {
+    let map: Map<str, u64> = std.Map.new()
+    let buckets: Vec<SliceServiceBucket> = []
+    for item in slice_items {
+        if item.ns.is_empty() || item.service_name.is_empty() || item.target_key.is_empty() {
+            continue
+        }
+        let svc_key = "${item.ns}/${item.service_name}"
+        match map.lookup(svc_key) {
+            .Some(bix) => {
+                let found_ix: Option<u64> = .None
+                for i in 0..buckets[bix].target_keys.len() {
+                    if buckets[bix].target_keys[i] == item.target_key {
+                        found_ix = .Some(i)
+                        break
+                    }
+                }
+                match found_ix {
+                    .Some(ti) => {
+                        if item.ready {
+                            buckets[bix].target_ready[ti] = true
+                        }
+                    },
+                    .None => {
+                        buckets[bix].target_keys.push(item.target_key.clone())
+                        buckets[bix].target_ready.push(item.ready)
+                    },
+                }
+            },
+            .None => {
+                let bix = buckets.len()
+                let keys: Vec<str> = [item.target_key.clone()]
+                let rdy: Vec<bool> = [item.ready]
+                buckets.push(SliceServiceBucket {
+                    target_keys: move keys,
+                    target_ready: move rdy,
+                })
+                map.insert(svc_key, bix)
+            },
+        }
+    }
+    (move map, move buckets)
+}
+
+priv fn slice_counts_for(
+    map: Map<str, u64>,
+    buckets: [SliceServiceBucket],
+    svc_id: str,
+) -> (u64, u64) {
+    match map.lookup(svc_id) {
+        .None => (0u64, 0u64),
+        .Some(bix) => {
+            let total = buckets[bix].target_keys.len()
+            let ready: u64 = 0u64
+            for r in buckets[bix].target_ready {
+                if r {
+                    ready += 1u64
+                }
+            }
+            (total, ready)
+        },
+    }
+}
+
+pub fn resolve_services_with_endpointslices(
+    services: [ServiceSummary],
+    workloads: [Workload],
+    deployments: [DeploymentSummary],
+    slice_items: [EndpointSliceItem],
+    has_slices: bool,
+) -> Vec<ServiceSummary> {
     let index = build_pod_label_index(workloads)
+    let (slice_map, slice_buckets): (Map<str, u64>, Vec<SliceServiceBucket>) = if has_slices {
+        build_slice_index(slice_items)
+    } else {
+        let empty_buckets: Vec<SliceServiceBucket> = []
+        (std.Map.new<str, u64>(), move empty_buckets)
+    }
     let out: Vec<ServiceSummary> = []
     for svc in services {
-        if !svc.has_selector {
+        if svc.service_type == "ExternalName" {
             out.push(ServiceSummary {
                 matched_pods: 0u64,
                 ready_pods: 0u64,
                 endpoints_known: true,
                 endpoints_note: "",
+                endpoint_source: "none",
                 is_broken: false,
                 issue_summary: "",
                 ..svc.clone()
             })
             continue
         }
+        if !svc.has_selector {
+            if has_slices {
+                let (es_total, es_ready) = slice_counts_for(slice_map, slice_buckets, svc.id)
+                if es_total == 0u64 {
+                    out.push(ServiceSummary {
+                        matched_pods: 0u64,
+                        ready_pods: 0u64,
+                        endpoints_known: false,
+                        endpoints_note: "selectorless Service has no EndpointSlice endpoints",
+                        endpoint_source: "endpointslice",
+                        is_broken: false,
+                        issue_summary: "",
+                        ..svc.clone()
+                    })
+                } else {
+                    let (broken, summary) = if es_ready == 0u64 {
+                        if svc.publish_not_ready_addresses {
+                            (false, "publishNotReadyAddresses")
+                        } else {
+                            (true, "0/${es_total} endpoints ready (EndpointSlice)")
+                        }
+                    } else {
+                        (false, "")
+                    }
+                    out.push(ServiceSummary {
+                        matched_pods: es_total,
+                        ready_pods: es_ready,
+                        endpoints_known: true,
+                        endpoints_note: "",
+                        endpoint_source: "endpointslice",
+                        is_broken: broken,
+                        issue_summary: summary,
+                        ..svc.clone()
+                    })
+                }
+            } else {
+                out.push(ServiceSummary {
+                    matched_pods: 0u64,
+                    ready_pods: 0u64,
+                    endpoints_known: false,
+                    endpoints_note: "selectorless Service (EndpointSlices unavailable)",
+                    endpoint_source: "selector",
+                    is_broken: false,
+                    issue_summary: "",
+                    ..svc.clone()
+                })
+            }
+            continue
+        }
         let raw_matched = match_selector_indices(index, workloads, svc.ns, svc.selector)
         let active_matched: u64 = 0u64
-        let ready: u64 = 0u64
+        let pod_ready: u64 = 0u64
         for idx in raw_matched {
             let w = workloads[idx]
             if is_completed_job_pod(w) {
@@ -234,7 +380,46 @@ pub fn resolve_services_against_pods_and_deployments(
             }
             active_matched += 1u64
             if is_pod_endpoint_ready(w) {
-                ready += 1u64
+                pod_ready += 1u64
+            }
+        }
+        if has_slices {
+            let (es_total, es_ready) = slice_counts_for(slice_map, slice_buckets, svc.id)
+            if es_total > 0u64 {
+                let (broken, summary) = if es_ready == 0u64 {
+                    if svc.publish_not_ready_addresses {
+                        (false, "publishNotReadyAddresses")
+                    } else {
+                        (true, "0/${es_total} endpoints ready (EndpointSlice)")
+                    }
+                } else {
+                    (false, "")
+                }
+                out.push(ServiceSummary {
+                    matched_pods: es_total,
+                    ready_pods: es_ready,
+                    endpoints_known: true,
+                    endpoints_note: "",
+                    endpoint_source: "endpointslice",
+                    is_broken: broken,
+                    issue_summary: summary,
+                    ..svc.clone()
+                })
+                continue
+            }
+            if active_matched > 0u64 && pod_ready > 0u64 {
+                let pod_word = if active_matched == 1u64 { "pod" } else { "pods" }
+                out.push(ServiceSummary {
+                    matched_pods: active_matched,
+                    ready_pods: 0u64,
+                    endpoints_known: true,
+                    endpoints_note: "",
+                    endpoint_source: "endpointslice",
+                    is_broken: true,
+                    issue_summary: "0/${active_matched} ready endpoints in EndpointSlices (selector matches ${active_matched} active $pod_word, ${pod_ready} ready)",
+                    ..svc.clone()
+                })
+                continue
             }
         }
         let (broken, summary) = if active_matched == 0u64 {
@@ -253,7 +438,7 @@ pub fn resolve_services_against_pods_and_deployments(
             } else {
                 (true, "selector matches 0 pods (0 endpoints)")
             }
-        } else if ready == 0u64 {
+        } else if pod_ready == 0u64 {
             if svc.publish_not_ready_addresses {
                 (false, "publishNotReadyAddresses")
             } else {
@@ -264,13 +449,77 @@ pub fn resolve_services_against_pods_and_deployments(
         }
         out.push(ServiceSummary {
             matched_pods: active_matched,
-            ready_pods: ready,
+            ready_pods: pod_ready,
             endpoints_known: true,
             endpoints_note: "",
+            endpoint_source: if has_slices { "endpointslice" } else { "selector" },
             is_broken: broken,
             issue_summary: summary,
             ..svc.clone()
         })
+    }
+    move out
+}
+
+pub fn resolve_services_from_slices_without_pods(
+    services: [ServiceSummary],
+    slice_items: [EndpointSliceItem],
+    pod_err_note: str,
+) -> Vec<ServiceSummary> {
+    let (slice_map, slice_buckets) = build_slice_index(slice_items)
+    let out: Vec<ServiceSummary> = []
+    for svc in services {
+        if svc.service_type == "ExternalName" {
+            out.push(ServiceSummary {
+                matched_pods: 0u64,
+                ready_pods: 0u64,
+                endpoints_known: true,
+                endpoints_note: "",
+                endpoint_source: "none",
+                is_broken: false,
+                issue_summary: "",
+                ..svc.clone()
+            })
+            continue
+        }
+        let (es_total, es_ready) = slice_counts_for(slice_map, slice_buckets, svc.id)
+        if es_total > 0u64 {
+            let (broken, summary) = if es_ready == 0u64 {
+                if svc.publish_not_ready_addresses {
+                    (false, "publishNotReadyAddresses")
+                } else {
+                    (true, "0/${es_total} endpoints ready (EndpointSlice)")
+                }
+            } else {
+                (false, "")
+            }
+            out.push(ServiceSummary {
+                matched_pods: es_total,
+                ready_pods: es_ready,
+                endpoints_known: true,
+                endpoints_note: "",
+                endpoint_source: "endpointslice",
+                is_broken: broken,
+                issue_summary: summary,
+                ..svc.clone()
+            })
+        } else {
+            let note = if svc.has_selector {
+                "$pod_err_note; 0 endpoints in EndpointSlices"
+            } else {
+                "selectorless Service has no EndpointSlice endpoints"
+            }
+            out.push(ServiceSummary {
+                matched_pods: 0u64,
+                ready_pods: 0u64,
+                endpoints_known: false,
+                endpoints_note: note,
+                endpoint_source: "endpointslice",
+                is_broken: false,
+                issue_summary: "",
+                ..svc.clone()
+            })
+        }
     }
     move out
 }

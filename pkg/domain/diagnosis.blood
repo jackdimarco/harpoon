@@ -404,17 +404,34 @@ pub fn analyze_service_root_causes(svc: ServiceSummary, matching_pods: [Workload
                 bad_names.push("${p.name} (${p.status_text})")
             }
         }
-        let ev = if !bad_names.is_empty() {
+        let is_slice_issue = svc.issue_summary.contains("EndpointSlice")
+        let title = if is_slice_issue && bad_names.is_empty() {
+            "Service ${svc.id} has 0 ready endpoints (${svc.issue_summary})"
+        } else {
+            "Service ${svc.id} has 0 ready endpoints (${svc.matched_pods} matching pods unready)"
+        }
+        let ev = if is_slice_issue && !svc.issue_summary.is_empty() {
+            if !bad_names.is_empty() {
+                "${svc.issue_summary}; unready pods: ${std.text.join(bad_names, ", ")}"
+            } else {
+                svc.issue_summary.clone()
+            }
+        } else if !bad_names.is_empty() {
             "0/${svc.matched_pods} matching pods ready: ${std.text.join(bad_names, ", ")}"
         } else {
             "0/${svc.matched_pods} matching pods ready"
         }
+        let next = if is_slice_issue && bad_names.is_empty() {
+            "Inspect EndpointSlices in namespace ${svc.ns} (kubectl -n ${svc.ns} get endpointslices -l kubernetes.io/service-name=${svc.name}) for controller lag, terminating endpoints, or manual readiness"
+        } else {
+            "Run explain on one of the unready backing pods to fix readiness probe or crash"
+        }
         findings.push(RootCauseFinding {
             code: "SERVICE_NO_READY_ENDPOINTS",
             confidence: .High,
-            title: "Service ${svc.id} has 0 ready endpoints (${svc.matched_pods} matching pods unready)",
+            title,
             evidence: ev,
-            next_step: "Run explain on one of the unready backing pods to fix readiness probe or crash",
+            next_step: next,
         })
     } else if svc.has_selector && svc.matched_pods > 0u64 && svc.ready_pods < svc.matched_pods {
         let bad_names: Vec<str> = []

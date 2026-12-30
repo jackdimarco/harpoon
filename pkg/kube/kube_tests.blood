@@ -535,6 +535,23 @@ priv layer ServerErrorResourcesTransport: Transport {
     }
 }
 
+priv layer PodsAndSlicesForbiddenTransport: Transport {
+    fn request(method: http.Method, path: str) -> RawResponse fails { Error } {
+        if path.contains("/pods") || path.contains("/endpointslices") {
+            return RawResponse { status: 403u16, body: std.bytes.of_str(r#"{"message":"forbidden"}"#) }
+        }
+        provide { Transport.Sim } {
+            Transport.request(method, path)?
+        }
+    }
+
+    fn request_json(method: http.Method, path: str, body_json: str) -> RawResponse fails { Error } {
+        provide { Transport.Sim } {
+            Transport.request_json(method, path, body_json)?
+        }
+    }
+}
+
 priv layer PodsForbiddenTransport: Transport {
     fn request(method: http.Method, path: str) -> RawResponse fails { Error } {
         if path.contains("/pods") {
@@ -659,8 +676,23 @@ test "kube Services and Deployments decode nullable payloads, detect broken endp
         assert (try build_topology()) is .Err(Error.Api { status: 500u16, .. })
     }
 
-    // Unreadable /api/v1/pods must mark selector-backed Services endpoints_known=false instead of 0/0 ready.
+    // Unreadable /api/v1/pods with readable EndpointSlices preserves slice ground truth (broken checkout-api) and marks zero-slice services unknown.
     provide { PodsForbiddenTransport } {
+        let svcs = list_services("")?
+        assert svcs.len() == 4u64
+        assert svcs[0].id == "payments/fraud-scoring"
+        assert !svcs[0].endpoints_known
+        assert svcs[0].endpoints_note.contains("HTTP 403")
+        assert svcs[1].id == "production/checkout-api"
+        assert svcs[1].endpoints_known
+        assert svcs[1].is_broken
+        assert svcs[2].id == "production/postgres"
+        assert svcs[2].endpoints_known
+        assert svcs[2].ready_pods == 1u64
+    }
+
+    // Unreadable /api/v1/pods AND /endpointslices marks every non-ExternalName Service endpoints_known=false instead of 0/0 ready.
+    provide { PodsAndSlicesForbiddenTransport } {
         let svcs = list_services("")?
         assert svcs.len() == 4u64
         for s in svcs {
@@ -791,5 +823,207 @@ test "kube detects Pending unschedulable pods, retains lastState OOMKilled, scop
         let prev_logs = tail_logs_options("production/checkout-api-7f9b8c-xk2p9", "checkout-api", 50u64, true, 0u64)?
         assert !prev_logs.is_empty()
         assert prev_logs[1].text.contains("panic: migration lock")
+    }
+}
+
+test "kube EndpointSlices provide ground-truth readiness, handle dual-stack and selectorless services, and degrade on 403/404" {
+    let slices_json = r#"{
+  "apiVersion": "discovery.k8s.io/v1",
+  "kind": "EndpointSliceList",
+  "items": [
+    {
+      "metadata": {"name": "api-v4", "namespace": "prod", "labels": {"kubernetes.io/service-name": "api"}},
+      "endpoints": [
+        {"addresses": ["10.0.0.1"], "conditions": {"ready": true, "terminating": false}, "targetRef": {"kind": "Pod", "namespace": "prod", "name": "api-0"}},
+        {"addresses": ["10.0.0.2"], "conditions": {"ready": true, "terminating": true}, "targetRef": {"kind": "Pod", "namespace": "prod", "name": "api-1"}}
+      ]
+    },
+    {
+      "metadata": {"name": "api-v6", "namespace": "prod", "labels": {"kubernetes.io/service-name": "api"}},
+      "endpoints": [
+        {"addresses": ["fd00::1"], "conditions": {"ready": true, "terminating": false}, "targetRef": {"kind": "Pod", "namespace": "prod", "name": "api-0"}}
+      ]
+    },
+    {
+      "metadata": {"name": "ext-db-1", "namespace": "prod", "labels": {"kubernetes.io/service-name": "ext-db"}},
+      "endpoints": [
+        {"addresses": ["192.168.1.10", "192.168.1.11"], "conditions": {"ready": false}, "targetRef": null}
+      ]
+    },
+    {
+      "metadata": {"name": "lag-svc-1", "namespace": "prod", "labels": {"kubernetes.io/service-name": "lag-svc"}},
+      "endpoints": null
+    }
+  ]
+}"#
+    let decoded = decode_endpoint_slice_list(std.bytes.of_str(slices_json))?
+    assert decoded.len() == 5u64
+
+    let pods_json = r#"{
+  "items": [
+    {
+      "metadata": {"name": "api-0", "namespace": "prod", "labels": {"app": "api"}},
+      "spec": {"containers": [{"name": "api", "image": "api:1"}]},
+      "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}], "containerStatuses": [{"name": "api", "ready": true}]}
+    },
+    {
+      "metadata": {"name": "api-1", "namespace": "prod", "labels": {"app": "api"}},
+      "spec": {"containers": [{"name": "api", "image": "api:1"}]},
+      "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}], "containerStatuses": [{"name": "api", "ready": true}]}
+    },
+    {
+      "metadata": {"name": "lag-0", "namespace": "prod", "labels": {"app": "lag"}},
+      "spec": {"containers": [{"name": "lag", "image": "lag:1"}]},
+      "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}], "containerStatuses": [{"name": "lag", "ready": true}]}
+    }
+  ]
+}"#
+    let svcs_json = r#"{
+  "items": [
+    {"metadata": {"name": "api", "namespace": "prod"}, "spec": {"type": "ClusterIP", "clusterIP": "10.96.0.10", "selector": {"app": "api"}}},
+    {"metadata": {"name": "ext-db", "namespace": "prod"}, "spec": {"type": "ClusterIP", "clusterIP": "10.96.0.20"}},
+    {"metadata": {"name": "lag-svc", "namespace": "prod"}, "spec": {"type": "ClusterIP", "clusterIP": "10.96.0.30", "selector": {"app": "lag"}}},
+    {"metadata": {"name": "cname", "namespace": "prod"}, "spec": {"type": "ExternalName", "externalName": "db.example.com"}}
+  ]
+}"#
+    let pods = decode_pod_list(std.bytes.of_str(pods_json))?
+    let raw_svcs = decode_service_list(std.bytes.of_str(svcs_json))?
+    let resolved = domain.resolve_services_with_endpointslices(raw_svcs, pods, [], decoded, true)
+    assert resolved.len() == 4u64
+
+    // api: dual-stack api-0 deduplicated to 1 ready, terminating api-1 counts as not ready -> 1/2.
+    assert resolved[0].name == "api"
+    assert resolved[0].matched_pods == 2u64
+    assert resolved[0].ready_pods == 1u64
+    assert resolved[0].endpoint_source == "endpointslice"
+    assert !resolved[0].is_broken
+
+    // cname ExternalName: never marked broken.
+    assert resolved[1].name == "cname"
+    assert resolved[1].endpoint_source == "none"
+    assert !resolved[1].is_broken
+
+    // ext-db selectorless Service with 2 unready addresses in EndpointSlice -> broken.
+    assert resolved[2].name == "ext-db"
+    assert resolved[2].matched_pods == 2u64
+    assert resolved[2].ready_pods == 0u64
+    assert resolved[2].is_broken
+    assert resolved[2].issue_summary.contains("EndpointSlice")
+
+    // lag-svc: Pod is Running+Ready, yet EndpointSlice has 0 endpoints -> broken (endpoint controller lag).
+    assert resolved[3].name == "lag-svc"
+    assert resolved[3].matched_pods == 1u64
+    assert resolved[3].ready_pods == 0u64
+    assert resolved[3].is_broken
+    assert resolved[3].issue_summary.contains("EndpointSlices")
+
+    // 403/404 on endpointslices degrades seamlessly to selector matching; 500 fails diagnose() loudly.
+    provide { SliceStatusTransport(403u16, pods_json, svcs_json) } {
+        let svcs_403 = list_services("prod")?
+        assert svcs_403[0].name == "api"
+        assert svcs_403[0].endpoint_source == "selector"
+        assert svcs_403[0].ready_pods == 2u64
+        assert svcs_403[3].name == "lag-svc"
+        assert !svcs_403[3].is_broken
+    }
+    provide { SliceStatusTransport(500u16, pods_json, svcs_json) } {
+        assert (try diagnose_in_namespace("prod")) is .Err(Error.Api { status: 500u16, .. })
+        assert (try build_topology_in_namespace("prod")) is .Err(Error.Api { status: 500u16, .. })
+        let svcs_500 = list_services("prod")?
+        assert svcs_500[0].endpoints_note.contains("HTTP 500")
+    }
+
+    // Missing `items` in non-EndpointSliceList JSON object must fail decoding.
+    assert (try decode_endpoint_slice_list(std.bytes.of_str(r#"{"hello":"world"}"#))) is .Err(Error.Decode { .. })
+
+    // Selectorless Service with 0 EndpointSlices must report endpoints_known=false so verify never falsely settles.
+    let manual_svc = decode_service_list(std.bytes.of_str(r#"{"items":[{"metadata":{"name":"manual","namespace":"prod"},"spec":{"type":"ClusterIP","clusterIP":"10.96.0.99"}}]}"#))?
+    let manual_res = domain.resolve_services_with_endpointslices(manual_svc, [], [], [], true)
+    assert manual_res.len() == 1u64
+    assert !manual_res[0].endpoints_known
+    assert !manual_res[0].is_broken
+
+    // Mixed ready + unready pods with 0 EndpointSlices must report exact ready/active counts, avoid blaming ready pods in explain, and mark topology edges unhealthy.
+    let mixed_pods_json = r#"{
+  "items": [
+    {
+      "metadata": {"name": "caller-0", "namespace": "prod", "labels": {"app": "caller"}},
+      "spec": {"containers": [{"name": "c", "image": "c:1", "env": [{"name": "API_URL", "value": "http://api.prod.svc.cluster.local:8080"}]}]},
+      "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}], "containerStatuses": [{"name": "c", "ready": true}]}
+    },
+    {
+      "metadata": {"name": "api-0", "namespace": "prod", "labels": {"app": "api"}},
+      "spec": {"containers": [{"name": "api", "image": "api:1"}]},
+      "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}], "containerStatuses": [{"name": "api", "ready": true}]}
+    },
+    {
+      "metadata": {"name": "api-1", "namespace": "prod", "labels": {"app": "api"}},
+      "spec": {"containers": [{"name": "api", "image": "api:1"}]},
+      "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "False"}], "containerStatuses": [{"name": "api", "ready": false}]}
+    }
+  ]
+}"#
+    let mixed_pods = decode_pod_list(std.bytes.of_str(mixed_pods_json))?
+    let mixed_details = decode_pod_list_details(std.bytes.of_str(mixed_pods_json), true)?
+    let api_only_svc = decode_service_list(std.bytes.of_str(r#"{"items":[{"metadata":{"name":"api","namespace":"prod"},"spec":{"type":"ClusterIP","clusterIP":"10.96.0.10","selector":{"app":"api"}}}]}"#))?
+    let mixed_res = domain.resolve_services_with_endpointslices(api_only_svc, mixed_pods, [], [], true)
+    assert mixed_res[0].is_broken
+    assert mixed_res[0].issue_summary.contains("2 active pods, 1 ready")
+    assert !mixed_res[0].issue_summary.contains("2 ready pods")
+
+    let ready_only_pods = [mixed_pods[1].clone()]
+    let lag_svc = domain.resolve_services_with_endpointslices(api_only_svc, ready_only_pods, [], [], true)
+    let lag_findings = domain.analyze_service_root_causes(lag_svc[0], ready_only_pods)
+    assert lag_findings.len() == 1u64
+    assert !lag_findings[0].title.contains("matching pods unready")
+    assert lag_findings[0].evidence.contains("EndpointSlices")
+
+    let lag_topo = domain.build_kube_topology_with_slices(mixed_details, api_only_svc, [], [], true)
+    let found_api_edge = false
+    for e in lag_topo.edges {
+        if e.from_id == "prod/caller-0" && e.to_id == "prod/api-0" {
+            found_api_edge = true
+            assert e.unhealthy
+        }
+    }
+    assert found_api_edge
+
+    // When /api/v1/pods returns 403 while EndpointSlices succeed, unready slice evidence is preserved.
+    let pods_403_svcs = domain.resolve_services_from_slices_without_pods(raw_svcs, decoded, "pods unreadable: HTTP 403")
+    assert pods_403_svcs[2].name == "ext-db"
+    assert pods_403_svcs[2].endpoints_known
+    assert pods_403_svcs[2].is_broken
+    assert pods_403_svcs[3].name == "lag-svc"
+    assert !pods_403_svcs[3].endpoints_known
+}
+
+priv layer SliceStatusTransport(slice_status: u16, pods_body: str, svcs_body: str): Transport {
+    fn request(_method: http.Method, path: str) -> RawResponse fails { Error } {
+        if path.contains("/endpointslices") {
+            return RawResponse {
+                status: slice_status,
+                body: std.bytes.of_str(r#"{"message":"slice status test"}"#),
+            }
+        }
+        if path.contains("/services") {
+            return RawResponse {
+                status: 200u16,
+                body: std.bytes.of_str(svcs_body),
+            }
+        }
+        if path.contains("/deployments") {
+            return RawResponse {
+                status: 200u16,
+                body: std.bytes.of_str(r#"{"items":[]}"#),
+            }
+        }
+        RawResponse {
+            status: 200u16,
+            body: std.bytes.of_str(pods_body),
+        }
+    }
+
+    fn request_json(_method: http.Method, _path: str, _body_json: str) -> RawResponse fails { Error } {
+        RawResponse { status: 200u16, body: [] }
     }
 }

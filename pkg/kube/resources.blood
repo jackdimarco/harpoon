@@ -78,6 +78,46 @@ priv struct RawDeploymentList {
     pub items: Option<Vec<RawDeployment>> = .None,
 }
 
+@derive(std.Json)
+priv struct RawEndpointSliceMeta {
+    pub name: Option<str> = .None,
+    @std.Json(rename: "namespace") pub ns: Option<str> = .None,
+    pub labels: Option<Map<str, str>> = .None,
+}
+
+@derive(Copy, std.Json)
+priv struct RawEndpointConditions {
+    pub ready: Option<bool> = .None,
+    pub serving: Option<bool> = .None,
+    pub terminating: Option<bool> = .None,
+}
+
+@derive(std.Json)
+priv struct RawEndpointTargetRef {
+    pub kind: Option<str> = .None,
+    @std.Json(rename: "namespace") pub ns: Option<str> = .None,
+    pub name: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct RawEndpoint {
+    pub addresses: Option<Vec<str>> = .None,
+    pub conditions: Option<RawEndpointConditions> = .None,
+    @std.Json(rename: "targetRef") pub target_ref: Option<RawEndpointTargetRef> = .None,
+}
+
+@derive(std.Json)
+priv struct RawEndpointSlice {
+    pub metadata: Option<RawEndpointSliceMeta> = .None,
+    pub endpoints: Option<Vec<RawEndpoint>> = .None,
+}
+
+@derive(std.Json)
+priv struct RawEndpointSliceList {
+    pub kind: Option<str> = .None,
+    pub items: Option<Vec<RawEndpointSlice>> = .None,
+}
+
 priv fn clamp_nonneg_i64(opt: Option<i64>, default_val: u64) -> u64 {
     match opt {
         .Some(v) if v <= 0i64 => 0u64,
@@ -367,7 +407,16 @@ pub fn list_services_raw(ns: str) -> Vec<domain.ServiceSummary>
 priv fn mark_endpoints_unknown(svcs: [domain.ServiceSummary], note: str) -> Vec<domain.ServiceSummary> {
     let out: Vec<domain.ServiceSummary> = []
     for svc in svcs {
-        if svc.has_selector {
+        if svc.service_type == "ExternalName" {
+            out.push(domain.ServiceSummary {
+                endpoints_known: true,
+                endpoints_note: "",
+                endpoint_source: "none",
+                is_broken: false,
+                issue_summary: "",
+                ..svc.clone()
+            })
+        } else {
             out.push(domain.ServiceSummary {
                 endpoints_known: false,
                 endpoints_note: note.clone(),
@@ -375,11 +424,108 @@ priv fn mark_endpoints_unknown(svcs: [domain.ServiceSummary], note: str) -> Vec<
                 issue_summary: "",
                 ..svc.clone()
             })
-        } else {
-            out.push(svc.clone())
         }
     }
     move out
+}
+
+pub fn decode_endpoint_slice_list(raw: [u8]) -> Vec<domain.EndpointSliceItem> fails { Error } {
+    let parsed = try std.json.decode_bytes<RawEndpointSliceList>(raw)
+    let list = match move parsed {
+        .Ok(v) => move v,
+        .Err(bad) => fail Error.Decode { detail: bad.format() },
+    }
+    if list.items is .None && list.kind != .Some("EndpointSliceList") {
+        fail Error.Decode { detail: "missing `items` array in EndpointSliceList response" }
+    }
+    let out: Vec<domain.EndpointSliceItem> = []
+    if list.items is .Some(items) {
+        for item in items {
+            let (ns, svc_name) = match item.metadata {
+                .Some(m) => {
+                    let ns_v = sanitize_capped(m.ns.clone() ?? "default", 63u64)
+                    let resolved_ns = if ns_v.is_empty() { "default" } else { ns_v }
+                    let svc_v = match m.labels {
+                        .Some(lbls) => match lbls.lookup("kubernetes.io/service-name") {
+                            .Some(sn) => sanitize_capped(sn, 253u64),
+                            .None => "",
+                        },
+                        .None => "",
+                    }
+                    (resolved_ns, svc_v)
+                },
+                .None => ("default", ""),
+            }
+            if svc_name.is_empty() {
+                continue
+            }
+            if item.endpoints is .Some(eps) {
+                for ep in eps {
+                    let is_ready = match ep.conditions {
+                        .Some(c) => (c.ready ?? true) && !(c.terminating ?? false),
+                        .None => true,
+                    }
+                    let target_key = match ep.target_ref {
+                        .Some(tr) => {
+                            let tr_name = sanitize_capped(tr.name.clone() ?? "", 253u64)
+                            if !tr_name.is_empty() {
+                                let tr_kind = sanitize_capped(tr.kind.clone() ?? "Pod", 32u64)
+                                let tr_ns_raw = match tr.ns {
+                                    .Some(v) => sanitize_capped(v, 63u64),
+                                    .None => "",
+                                }
+                                let tr_ns = if tr_ns_raw.is_empty() { ns } else { tr_ns_raw }
+                                let k_lbl = if tr_kind.is_empty() { "Pod" } else { tr_kind }
+                                "$k_lbl/$tr_ns/$tr_name"
+                            } else {
+                                ""
+                            }
+                        },
+                        .None => "",
+                    }
+                    if !target_key.is_empty() {
+                        out.push(domain.EndpointSliceItem {
+                            ns: ns.clone(),
+                            service_name: svc_name.clone(),
+                            target_key,
+                            ready: is_ready,
+                        })
+                    } else if ep.addresses is .Some(addrs) {
+                        for raw_addr in addrs {
+                            let addr = sanitize_capped(raw_addr, 64u64)
+                            if addr.is_empty() {
+                                continue
+                            }
+                            out.push(domain.EndpointSliceItem {
+                                ns: ns.clone(),
+                                service_name: svc_name.clone(),
+                                target_key: "addr/$addr",
+                                ready: is_ready,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    move out
+}
+
+pub fn list_endpoint_slices(ns: str) -> Vec<domain.EndpointSliceItem>
+    needs { Transport }
+    fails { Error }
+{
+    let path = if ns.is_empty() {
+        "/apis/discovery.k8s.io/v1/endpointslices"
+    } else {
+        if !validate_dns_label(ns, 63u64) {
+            fail Error.Api { status: 400u16, message: "invalid namespace: '$ns'" }
+        }
+        "/apis/discovery.k8s.io/v1/namespaces/$ns/endpointslices"
+    }
+    let resp = Transport.request(http.Method.Get, path)?
+    check_resource_status(resp, "endpointslices", ns)?
+    decode_endpoint_slice_list(resp.body)?
 }
 
 pub fn list_services(ns: str) -> Vec<domain.ServiceSummary>
@@ -387,6 +533,20 @@ pub fn list_services(ns: str) -> Vec<domain.ServiceSummary>
     fails { Error }
 {
     let raw_svcs = list_services_raw(ns)?
+    let slice_items: Vec<domain.EndpointSliceItem> = []
+    let has_slices = false
+    let slice_err_note = ""
+    match try list_endpoint_slices(ns) {
+        .Ok(items) => {
+            slice_items = items.clone()
+            has_slices = true
+        },
+        .Err(Error.Api { status: 403u16, .. }) => (),
+        .Err(Error.Api { status: 404u16, .. }) => (),
+        .Err(Error.NotFound { .. }) => (),
+        .Err(Error.Api { status, .. }) => slice_err_note = "selector-inferred (EndpointSlices HTTP $status)",
+        .Err(_) => slice_err_note = "selector-inferred (EndpointSlices unavailable)",
+    }
     let pods_path = if ns.is_empty() {
         "/api/v1/pods"
     } else {
@@ -399,12 +559,40 @@ pub fn list_services(ns: str) -> Vec<domain.ServiceSummary>
                     .Ok(ds) => move ds,
                     .Err(_) => [],
                 }
-                domain.resolve_services_against_pods_and_deployments(raw_svcs, ws, deps)
+                let resolved = domain.resolve_services_with_endpointslices(raw_svcs, ws, deps, slice_items, has_slices)
+                if !slice_err_note.is_empty() {
+                    let annotated: Vec<domain.ServiceSummary> = []
+                    for svc in resolved {
+                        if svc.has_selector && svc.endpoints_note.is_empty() {
+                            annotated.push(domain.ServiceSummary {
+                                endpoints_note: slice_err_note.clone(),
+                                ..svc.clone()
+                            })
+                        } else {
+                            annotated.push(svc.clone())
+                        }
+                    }
+                    move annotated
+                } else {
+                    move resolved
+                }
             },
-            .Err(_) => mark_endpoints_unknown(raw_svcs, "pods unreadable: decode error"),
+            .Err(_) => if has_slices {
+                domain.resolve_services_from_slices_without_pods(raw_svcs, slice_items, "pods unreadable: decode error")
+            } else {
+                mark_endpoints_unknown(raw_svcs, "pods unreadable: decode error")
+            },
         },
-        .Ok(resp) => mark_endpoints_unknown(raw_svcs, "pods unreadable: HTTP ${resp.status}"),
-        .Err(_) => mark_endpoints_unknown(raw_svcs, "pods unreadable: transport error"),
+        .Ok(resp) => if has_slices {
+            domain.resolve_services_from_slices_without_pods(raw_svcs, slice_items, "pods unreadable: HTTP ${resp.status}")
+        } else {
+            mark_endpoints_unknown(raw_svcs, "pods unreadable: HTTP ${resp.status}")
+        },
+        .Err(_) => if has_slices {
+            domain.resolve_services_from_slices_without_pods(raw_svcs, slice_items, "pods unreadable: transport error")
+        } else {
+            mark_endpoints_unknown(raw_svcs, "pods unreadable: transport error")
+        },
     }
 }
 

@@ -7,7 +7,7 @@ Usage:
   harpoon [--demo] [--k8s] [--context NAME] [-n|--namespace NS] [--socket PATH] [--k8s-url URL] [--json] <command> [args...]
 
 Commands:
-  ui [--topology] [--inspect|--events|--explain]
+  ui [-n|--namespace NS] [--topology] [--inspect|--events|--explain]
                                         Open the native GPU workstation (default)
   ps [-a|--all] [-n|--namespace NS]     List Compose stacks or Kubernetes namespaces
   topology [-a|--all] [-n|--namespace NS]
@@ -117,6 +117,17 @@ priv fn parse_cli(args: [str], env_kube_url: Option<str>) -> CliConfig {
                 cli_error = "harpoon: --namespace requires a non-empty value"
                 i += 1
             }
+        } else if (arg.starts_with("--namespace=") || arg.starts_with("-n=")) && command.is_empty() {
+            let eq = if arg.starts_with("--namespace=") { 12u64 } else { 3u64 }
+            let val = if eq < arg.len() { arg[eq..arg.len()].clone() } else { "" }
+            if val.is_empty() {
+                cli_error = "harpoon: --namespace requires a non-empty value"
+            } else if !kube_namespace.is_empty() {
+                cli_error = "harpoon: --namespace specified more than once"
+            } else {
+                kube_namespace = val
+            }
+            i += 1
         } else if command.is_empty() {
             command = arg.clone()
             i += 1
@@ -177,6 +188,17 @@ priv fn extract_ns_arg(cmd_name: str, base_ns: str, rest: [str]) -> Result<(str,
             }
             ns = rest[j + 1].clone()
             j += 2
+        } else if tok.starts_with("--namespace=") || tok.starts_with("-n=") {
+            if !ns.is_empty() {
+                return .Err("harpoon $cmd_name: --namespace specified more than once")
+            }
+            let eq = if tok.starts_with("--namespace=") { 12u64 } else { 3u64 }
+            let val = if eq < tok.len() { tok[eq..tok.len()].clone() } else { "" }
+            if val.is_empty() {
+                return .Err("harpoon $cmd_name: --namespace requires a non-empty value")
+            }
+            ns = val
+            j += 1
         } else {
             rem.push(tok.clone())
             j += 1
@@ -229,26 +251,57 @@ priv fn run_command(cfg: CliConfig, stop_flag: std.sync.Shared<std.sync.Atomic<b
         return 2u8
     }
     if cfg.command == "ui" {
+        let (ns, rem) = match extract_ns_arg("ui", cfg.kube_namespace, cfg.rest) {
+            .Ok(v) => v,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln(msg)
+                return 2u8
+            },
+        }
+        if !ns.is_empty() && !cfg.k8s {
+            std.sys.Stdio.eprintln("harpoon ui: --namespace requires --k8s")
+            return 2u8
+        }
+        if !ns.is_empty() && !kube.validate_namespace(ns) {
+            let safe_ns = domain.sanitize_inline_text(ns)
+            std.sys.Stdio.eprintln("harpoon ui: invalid Kubernetes namespace '$safe_ns'")
+            return 2u8
+        }
         let initial_provider = if cfg.k8s {
             workbench.ProviderKind.Kubernetes
         } else {
             workbench.ProviderKind.Docker
         }
-        let initial_view = if cfg.rest.contains("--topology") {
-            workbench.MainView.Topology
-        } else {
-            workbench.MainView.List
+        let initial_view = workbench.MainView.List
+        let initial_tab = workbench.BottomTab.Logs
+        let rj: u64 = 0u64
+        while rj < rem.len() {
+            let tok = rem[rj]
+            if tok == "--topology" {
+                initial_view = workbench.MainView.Topology
+                rj += 1u64
+            } else if tok == "--events" {
+                initial_tab = workbench.BottomTab.Events
+                rj += 1u64
+            } else if tok == "--explain" {
+                initial_tab = workbench.BottomTab.Explain
+                rj += 1u64
+            } else if tok == "--inspect" {
+                initial_tab = workbench.BottomTab.Inspect
+                rj += 1u64
+            } else if tok == "--headless-render" || tok == "--frames" {
+                if rj + 1u64 >= rem.len() || rem[rj + 1u64].is_empty() {
+                    std.sys.Stdio.eprintln("harpoon ui: $tok requires a value")
+                    return 2u8
+                }
+                rj += 2u64
+            } else {
+                let safe_tok = domain.sanitize_inline_text(tok)
+                std.sys.Stdio.eprintln("harpoon ui: unknown argument '$safe_tok'")
+                return 2u8
+            }
         }
-        let initial_tab = if cfg.rest.contains("--events") {
-            workbench.BottomTab.Events
-        } else if cfg.rest.contains("--explain") {
-            workbench.BottomTab.Explain
-        } else if cfg.rest.contains("--inspect") {
-            workbench.BottomTab.Inspect
-        } else {
-            workbench.BottomTab.Logs
-        }
-        return workbench.launch(cfg.demo, initial_provider, initial_view, initial_tab, cfg.socket_path, cfg.kube_url)
+        return workbench.launch(cfg.demo, initial_provider, initial_view, initial_tab, cfg.socket_path, cfg.kube_url, ns)
     }
     if cfg.command == "mcp" {
         return run_mcp_stdio(if cfg.k8s { "kubernetes" } else { "docker" }, cfg.allow_all_providers, stop_flag)
@@ -877,20 +930,26 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln(cfg.cli_error)
             return 2u8
         }
+        let docker_unavailable_err = ""
         if !cfg.demo {
             let explicit_sock = if cfg.socket_explicit { cfg.socket_path.clone() } else { "" }
-            match docker.resolve_docker_socket(
+            match docker.resolve_docker_socket_full(
                 explicit_sock,
                 std.sys.Env.var("DOCKER_HOST"),
+                std.sys.Env.var("DOCKER_CONTEXT"),
+                std.sys.Env.var("DOCKER_CONFIG"),
                 std.sys.Env.var("HOME"),
                 std.sys.Env.var("XDG_RUNTIME_DIR"),
             ) {
                 .Ok(resolved_sock) => cfg.socket_path = resolved_sock,
                 .Err(sock_err) => {
-                    if !cfg.k8s {
+                    let is_help = cfg.command == "help" || cfg.command == "--help" || cfg.command == "-h"
+                    let allow_soft_ui = cfg.command == "ui" && !cfg.socket_explicit
+                    if !cfg.k8s && !is_help && cfg.command != "contexts" && !allow_soft_ui {
                         std.sys.Stdio.eprintln("harpoon: $sock_err")
                         return 2u8
                     }
+                    docker_unavailable_err = sock_err
                 },
             }
         }
@@ -1000,11 +1059,31 @@ pub fn main() -> u8 {
                         let _ = sig_task.join()
                     }
                     if use_fixed {
+                        if !docker_unavailable_err.is_empty() {
+                            provide {
+                                docker.Transport.Unavailable(docker_unavailable_err),
+                                kube.Transport.Http(kurl),
+                                kube.Ctl.Live(kube.DEFAULT_KUBECTL_BIN, stop_flag, active_captures),
+                                kube.ContextSession.Fixed(kurl, ""),
+                            } {
+                                run_command(cfg, stop_flag)
+                            }
+                        } else {
+                            provide {
+                                docker.Transport.UnixSocket(sock),
+                                kube.Transport.Http(kurl),
+                                kube.Ctl.Live(kube.DEFAULT_KUBECTL_BIN, stop_flag, active_captures),
+                                kube.ContextSession.Fixed(kurl, ""),
+                            } {
+                                run_command(cfg, stop_flag)
+                            }
+                        }
+                    } else if !docker_unavailable_err.is_empty() {
                         provide {
-                            docker.Transport.UnixSocket(sock),
-                            kube.Transport.Http(kurl),
+                            docker.Transport.Unavailable(docker_unavailable_err),
+                            kube.Transport.Managed(rpc_mu, cmd_ch, reply_ch, state_mu),
                             kube.Ctl.Live(kube.DEFAULT_KUBECTL_BIN, stop_flag, active_captures),
-                            kube.ContextSession.Fixed(kurl, ""),
+                            kube.ContextSession.Managed(rpc_mu, cmd_ch, reply_ch, state_mu),
                         } {
                             run_command(cfg, stop_flag)
                         }

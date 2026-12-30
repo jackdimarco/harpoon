@@ -181,5 +181,79 @@ test "docker stats decoder follows cgroup inactive_file accounting and computes 
     assert cands.contains("/var/run/docker.sock")
     assert cands.contains("/Users/dev/.orbstack/run/docker.sock")
     assert cands.contains("/Users/dev/.colima/default/docker.sock")
+    assert cands.contains("/Users/dev/.docker/desktop/docker.sock")
     assert cands.contains("/run/user/1000/docker.sock")
+}
+
+test "docker active context discovery follows precedence and redacts remote endpoint secrets" {
+    provide { std.sys.MemFs, std.sys.Unix.Live, std.sys.Net.Live } {
+        let cfg_dir = "/virtual/docker-cfg"
+        let colima_dir = "$cfg_dir/contexts/meta/aaa111"
+        let remote_dir = "$cfg_dir/contexts/meta/bbb222"
+        std.sys.Fs.make_dir_all(colima_dir)?
+        std.sys.Fs.make_dir_all(remote_dir)?
+        std.sys.write_text("$cfg_dir/config.json", r#"{"currentContext":"colima-dev","auths":{"https://index.docker.io/v1/":{"auth":"SECRET_REGISTRY_TOKEN"}}}"#)?
+        std.sys.write_text("$colima_dir/meta.json", r#"{"Name":"colima-dev","Endpoints":{"docker":{"Host":"unix:///tmp/colima-dev.sock"}}}"#)?
+        std.sys.write_text("$remote_dir/meta.json", r#"{"Name":"remote-prod","Endpoints":{"docker":{"Host":"ssh://admin:SSH_CANARY_999@10.0.0.5"}}}"#)?
+
+        // config.json currentContext resolves its local unix socket.
+        let from_cfg = resolve_docker_socket_full("", .None, .None, .Some(cfg_dir.clone()), .None, .None)
+        assert from_cfg == .Ok("/tmp/colima-dev.sock")
+
+        // DOCKER_HOST overrides active docker context, and --socket overrides DOCKER_HOST.
+        let from_host = resolve_docker_socket_full("", .Some("unix:///tmp/env-host.sock"), .Some("colima-dev"), .Some(cfg_dir.clone()), .None, .None)
+        assert from_host == .Ok("/tmp/env-host.sock")
+        let from_flag = resolve_docker_socket_full("/tmp/explicit.sock", .Some("unix:///tmp/env-host.sock"), .Some("colima-dev"), .Some(cfg_dir.clone()), .None, .None)
+        assert from_flag == .Ok("/tmp/explicit.sock")
+
+        // DOCKER_CONTEXT=default bypasses config.json currentContext and falls back to local default socket.
+        let from_default = resolve_docker_socket_full("", .None, .Some("default"), .Some(cfg_dir.clone()), .Some("/nonexistent-home-xyz"), .None)
+        assert from_default is .Ok(_)
+        assert from_default != .Ok("/tmp/colima-dev.sock")
+
+        // Remote ssh:// context fails closed without echoing credentials.
+        let remote_res = resolve_docker_socket_full("", .None, .Some("remote-prod"), .Some(cfg_dir.clone()), .None, .None)
+        match remote_res {
+            .Err(msg) => {
+                assert msg.contains("remote-prod")
+                assert msg.contains("ssh://...")
+                assert !msg.contains("SSH_CANARY_999")
+                assert !msg.contains("SECRET_REGISTRY_TOKEN")
+            },
+            .Ok(_) => assert false,
+        }
+
+        // Explicit missing DOCKER_CONTEXT fails closed instead of connecting to a different daemon.
+        let missing_res = resolve_docker_socket_full("", .None, .Some("does-not-exist"), .Some(cfg_dir.clone()), .None, .None)
+        assert missing_res is .Err(_)
+
+        // Missing config.json currentContext ALSO fails closed so mutations never hit a fallback daemon.
+        std.sys.write_text("$cfg_dir/config.json", r#"{"currentContext":"missing-prod"}"#)?
+        let missing_cfg_ctx = resolve_docker_socket_full("", .None, .None, .Some(cfg_dir.clone()), .None, .None)
+        assert missing_cfg_ctx is .Err(_)
+
+        // Misconfigured DOCKER_CONTEXT containing embedded credentials never echoes the password.
+        let leak_ctx = resolve_docker_socket_full("", .None, .Some("ssh://u:CTX_SECRET_888@host"), .Some(cfg_dir.clone()), .None, .None)
+        match leak_ctx {
+            .Err(msg) => assert !msg.contains("CTX_SECRET_888"),
+            .Ok(_) => assert false,
+        }
+
+        // DOCKER_HOST rejection never echoes embedded credentials.
+        let bad_host = parse_docker_host_unix("tcp://user:HOST_CANARY_777@10.0.0.9:2375")
+        match bad_host {
+            .Err(msg) => {
+                assert msg.contains("tcp://...")
+                assert !msg.contains("HOST_CANARY_777")
+            },
+            .Ok(_) => assert false,
+        }
+    }
+
+    provide { Transport.Unavailable("custom docker error") } {
+        match try list_workloads(true) {
+            .Err(Error.Transport { detail }) => assert detail == "custom docker error",
+            _ => assert false,
+        }
+    }
 }

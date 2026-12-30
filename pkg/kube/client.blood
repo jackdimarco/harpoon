@@ -27,6 +27,10 @@ priv fn validate_dns_label(s: str, max_len: u64) -> bool {
     true
 }
 
+pub fn validate_namespace(ns: str) -> bool {
+    validate_dns_label(ns, 63u64)
+}
+
 priv fn validate_pod_name(s: str) -> bool {
     if s.is_empty() || s.len() > 253 || s.contains("..") {
         return false
@@ -363,8 +367,15 @@ pub fn diagnose_in_namespace(ns: str) -> Vec<domain.HealthIssue>
             .None => fail err,
         },
     }
+    let (slice_items, has_slices): (Vec<domain.EndpointSliceItem>, bool) = match try list_endpoint_slices(ns) {
+        .Ok(items) => (move items, true),
+        .Err(err) => match is_rbac_or_missing(err) {
+            .Some(_) => ([], false),
+            .None => fail err,
+        },
+    }
     let services: Vec<domain.ServiceSummary> = match try list_services_raw(ns) {
-        .Ok(raw) => domain.resolve_services_against_pods_and_deployments(raw, workloads, deployments),
+        .Ok(raw) => domain.resolve_services_with_endpointslices(raw, workloads, deployments, slice_items, has_slices),
         .Err(err) => match is_rbac_or_missing(err) {
             .Some(code) => {
                 issues.push(domain.HealthIssue {
@@ -411,7 +422,14 @@ pub fn build_topology_in_namespace(ns: str) -> domain.TopologyGraph
             .None => fail err,
         },
     }
-    domain.build_kube_topology(details, services, deployments)
+    let (slice_items, has_slices): (Vec<domain.EndpointSliceItem>, bool) = match try list_endpoint_slices(ns) {
+        .Ok(items) => (move items, true),
+        .Err(err) => match is_rbac_or_missing(err) {
+            .Some(_) => ([], false),
+            .None => fail err,
+        },
+    }
+    domain.build_kube_topology_with_slices(details, services, deployments, slice_items, has_slices)
 }
 
 pub fn build_topology() -> domain.TopologyGraph

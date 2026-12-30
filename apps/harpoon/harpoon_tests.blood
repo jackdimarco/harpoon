@@ -575,3 +575,31 @@ test "mcp list_services and list_deployments enforce provider binding, strict ar
         assert !scrubbed.contains("PW_CANARY")
     }
 }
+
+test "cli namespace flag supports equals syntax and rejects empty or duplicate values" {
+    let c1 = parse_cli(["--k8s", "--namespace=payments", "ui"], .None)
+    assert c1.cli_error.is_empty()
+    assert c1.kube_namespace == "payments"
+    assert c1.command == "ui"
+
+    let c2 = parse_cli(["--k8s", "-n=production", "ps"], .None)
+    assert c2.cli_error.is_empty()
+    assert c2.kube_namespace == "production"
+
+    let c_empty = parse_cli(["--k8s", "--namespace=", "ui"], .None)
+    assert !c_empty.cli_error.is_empty()
+
+    let c_dup = parse_cli(["--k8s", "-n=a", "--namespace=b", "ui"], .None)
+    assert !c_dup.cli_error.is_empty()
+
+    match extract_ns_arg("ui", "", ["--namespace=payments", "--topology"]) {
+        .Ok((ns, rem)) => {
+            assert ns == "payments"
+            assert rem.len() == 1u64
+            assert rem[0] == "--topology"
+        },
+        .Err(_) => assert false,
+    }
+    assert extract_ns_arg("ui", "payments", ["-n=other"]) is .Err(_)
+    assert extract_ns_arg("ui", "", ["--namespace="]) is .Err(_)
+}

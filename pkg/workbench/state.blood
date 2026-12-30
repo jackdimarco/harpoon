@@ -87,6 +87,7 @@ pub struct State {
     pub main_view: MainView,
     pub socket_path: str,
     pub kube_url: str,
+    pub kube_namespace: str,
     pub kube_contexts: Vec<kube.Context>,
     pub kube_contexts_loaded: bool,
     pub active_context: str,
@@ -402,6 +403,24 @@ priv fn disarm_recreate(mut s: State) {
     s.confirm_recreate_uid = ""
 }
 
+priv fn format_docker_err(err: docker.Error) -> str {
+    match err {
+        .Transport { detail } => detail.clone(),
+        .Api { status, message } => "HTTP $status: $message",
+        .Decode { detail } => "decode error: $detail",
+        .NotFound { id } => "container '$id' not found",
+    }
+}
+
+priv fn format_kube_err(err: kube.Error) -> str {
+    match err {
+        .Transport { detail } => detail.clone(),
+        .Api { status, message } => "HTTP $status: $message",
+        .Decode { detail } => "decode error: $detail",
+        .NotFound { id } => "pod '$id' not found",
+    }
+}
+
 priv fn ensure_stats_loaded(mut s: State) needs { docker.Transport, kube.Transport } {
     if s.stats_loaded || s.selected_id.is_empty() || !s.connected {
         return
@@ -426,7 +445,7 @@ priv fn ensure_stats_loaded(mut s: State) needs { docker.Transport, kube.Transpo
                 },
                 .Err(err) => {
                     s.selected_stats = .None
-                    s.stats_note = "Stats unavailable: $err"
+                    s.stats_note = "Stats unavailable: ${format_docker_err(err)}"
                 },
             }
         },
@@ -448,7 +467,7 @@ priv fn ensure_stats_loaded(mut s: State) needs { docker.Transport, kube.Transpo
                 },
                 .Err(err) => {
                     s.selected_stats = .None
-                    s.stats_note = "Metrics query failed: $err"
+                    s.stats_note = "Metrics query failed: ${format_kube_err(err)}"
                 },
             }
         },
@@ -486,7 +505,7 @@ pub fn load_selected_details(mut s: State) needs { docker.Transport, kube.Transp
                 },
                 .Err(err) => {
                     s.logs = []
-                    s.logs_error = "Failed to load Docker logs: $err"
+                    s.logs_error = "Failed to load Docker logs: ${format_docker_err(err)}"
                 },
             }
         },
@@ -516,7 +535,7 @@ pub fn load_selected_details(mut s: State) needs { docker.Transport, kube.Transp
                 },
                 .Err(err) => {
                     s.logs = []
-                    s.logs_error = "Failed to load pod logs: $err"
+                    s.logs_error = "Failed to load pod logs: ${format_kube_err(err)}"
                 },
             }
             match try kube.list_pod_events_with_uid(s.selected_id, pod_uid) {
@@ -526,7 +545,7 @@ pub fn load_selected_details(mut s: State) needs { docker.Transport, kube.Transp
                 },
                 .Err(err) => {
                     s.events = []
-                    s.events_error = "Failed to load pod events: $err"
+                    s.events_error = "Failed to load pod events: ${format_kube_err(err)}"
                 },
             }
         },
@@ -554,7 +573,7 @@ priv fn ensure_topology_loaded(mut s: State) needs { docker.Transport, kube.Tran
             }
         },
         .Kubernetes => {
-            match try kube.build_topology() {
+            match try kube.build_topology_in_namespace(s.kube_namespace) {
                 .Ok(g) => {
                     s.topology = move g
                     s.topo_loaded = true
@@ -621,7 +640,11 @@ priv fn apply_loaded_workloads(
     recompute_findings(mut s)
     s.status_banner = match s.provider {
         .Docker => "${s.all_workloads.len()} containers across ${s.stacks.len()} stacks",
-        .Kubernetes => "${s.all_workloads.len()} pods across ${s.stacks.len()} namespaces",
+        .Kubernetes => if !s.kube_namespace.is_empty() {
+            "${s.all_workloads.len()} pods in namespace ${s.kube_namespace}"
+        } else {
+            "${s.all_workloads.len()} pods across ${s.stacks.len()} namespaces"
+        },
     }
 }
 
@@ -675,14 +698,14 @@ pub fn refresh_all(mut s: State) needs { docker.Transport, kube.Transport, kube.
                     let no_topo: Option<domain.TopologyGraph> = .None
                     apply_loaded_workloads(mut s, move workloads, move no_topo)
                 },
-                .Err(err) => clear_on_disconnect(mut s, "Docker unreachable: $err"),
+                .Err(err) => clear_on_disconnect(mut s, "Docker unreachable: ${format_docker_err(err)}"),
             }
         },
         .Kubernetes => {
             if !s.kube_contexts_loaded {
                 load_kube_contexts(mut s)
             }
-            match try kube.list_workloads() {
+            match try kube.list_workloads_in_namespace(s.kube_namespace) {
                 .Ok(workloads) => {
                     s.kube_managed_proxy = kube.ContextSession.is_managed()
                     s.can_switch_context = kube.ContextSession.can_switch_context()
@@ -698,19 +721,20 @@ pub fn refresh_all(mut s: State) needs { docker.Transport, kube.Transport, kube.
                     if !live_url.is_empty() {
                         s.kube_url = live_url
                     }
-                    clear_on_disconnect(mut s, "Kubernetes unreachable: $err")
+                    clear_on_disconnect(mut s, "Kubernetes unreachable: ${format_kube_err(err)}")
                 },
             }
         },
     }
 }
 
-pub fn State.load(
+pub fn State.load_scoped(
     demo: bool,
     provider: ProviderKind,
     main_view: MainView,
     socket_path: str,
     kube_url: str,
+    kube_namespace: str,
 ) -> State needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession } {
     let s = State {
         demo,
@@ -719,6 +743,7 @@ pub fn State.load(
         main_view,
         socket_path: socket_path.clone(),
         kube_url: kube_url.clone(),
+        kube_namespace: kube_namespace.clone(),
         kube_contexts: [],
         kube_contexts_loaded: false,
         active_context: "",
@@ -770,6 +795,16 @@ pub fn State.load(
     }
     refresh_all(mut s)
     move s
+}
+
+pub fn State.load(
+    demo: bool,
+    provider: ProviderKind,
+    main_view: MainView,
+    socket_path: str,
+    kube_url: str,
+) -> State needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession } {
+    State.load_scoped(demo, provider, main_view, socket_path, kube_url, "")
 }
 
 priv fn submit_worker_req(
@@ -884,6 +919,7 @@ priv fn dispatch_load_topology(mut s: State, mut cmds: ui.Cmds<Msg>)
         .LoadTopology {
             session_gen: s.session_gen,
             provider: s.provider,
+            kube_namespace: s.kube_namespace.clone(),
         },
         "Building topology...",
     )
@@ -948,14 +984,14 @@ priv fn dispatch_tail_logs(mut s: State, mut cmds: ui.Cmds<Msg>)
                     s.logs = move lines
                     s.logs_error = ""
                 },
-                .Err(err) => s.logs_error = "Failed to load Docker logs: $err",
+                .Err(err) => s.logs_error = "Failed to load Docker logs: ${format_docker_err(err)}",
             },
             .Kubernetes => match try kube.tail_logs_container(s.selected_id, container, 500u64) {
                 .Ok(lines) => {
                     s.logs = move lines
                     s.logs_error = ""
                 },
-                .Err(err) => s.logs_error = "Failed to load pod logs: $err",
+                .Err(err) => s.logs_error = "Failed to load pod logs: ${format_kube_err(err)}",
             },
         }
         return
@@ -996,6 +1032,7 @@ priv fn dispatch_refresh_all(mut s: State, mut cmds: ui.Cmds<Msg>, reload_contex
             session_gen: s.session_gen,
             selection_gen: s.selection_gen,
             provider: s.provider,
+            kube_namespace: s.kube_namespace.clone(),
             need_contexts: reload_contexts || !s.kube_contexts_loaded,
             need_topology: s.main_view == MainView.Topology || s.bottom_tab == BottomTab.Explain,
             need_stats: s.bottom_tab == BottomTab.Inspect || s.bottom_tab == BottomTab.Explain,
@@ -1117,7 +1154,11 @@ priv fn apply_refresh_snapshot(
     } else {
         s.status_banner = match s.provider {
             .Docker => "${s.all_workloads.len()} containers across ${s.stacks.len()} stacks",
-            .Kubernetes => "${s.all_workloads.len()} pods across ${s.stacks.len()} namespaces",
+            .Kubernetes => if !s.kube_namespace.is_empty() {
+                "${s.all_workloads.len()} pods in namespace ${s.kube_namespace}"
+            } else {
+                "${s.all_workloads.len()} pods across ${s.stacks.len()} namespaces"
+            },
         }
     }
 }
@@ -1305,6 +1346,7 @@ priv fn switch_provider_to(mut s: State, mut cmds: ui.Cmds<Msg>, next: ProviderK
                 session_gen: next_session,
                 selection_gen: next_sel,
                 provider: next,
+                kube_namespace: s.kube_namespace.clone(),
                 need_contexts: next == ProviderKind.Kubernetes && !s.kube_contexts_loaded,
                 need_topology: s.main_view == MainView.Topology || next_tab == BottomTab.Explain,
                 need_stats: next_tab == BottomTab.Inspect || next_tab == BottomTab.Explain,
@@ -1421,7 +1463,7 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                                 }
                             },
                             .Err(err) => {
-                                s.status_banner = "Context switch failed: $err"
+                                s.status_banner = "Context switch failed: ${format_kube_err(err)}"
                             },
                         }
                     } else {
@@ -1433,9 +1475,10 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                             .SwitchContext {
                                 session_gen: next_session,
                                 selection_gen: next_sel,
+                                kube_namespace: s.kube_namespace.clone(),
                                 target_context: target.clone(),
-                                need_topology: s.main_view == MainView.Topology,
-                                need_stats: s.bottom_tab == BottomTab.Inspect,
+                                need_topology: s.main_view == MainView.Topology || s.bottom_tab == BottomTab.Explain,
+                                need_stats: s.bottom_tab == BottomTab.Inspect || s.bottom_tab == BottomTab.Explain,
                             },
                             "Switching context...",
                         ) {
@@ -1641,7 +1684,7 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                                 refresh_all(mut s)
                                 s.status_banner = "Started ${w.name}"
                             },
-                            .Err(err) => s.status_banner = "Start failed: $err",
+                            .Err(err) => s.status_banner = "Start failed: ${format_docker_err(err)}",
                         }
                     } else if submit_worker_req(
                         mut s,
@@ -1651,6 +1694,7 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                             selection_gen: s.selection_gen,
                             action: .Start,
                             provider: .Docker,
+                            kube_namespace: "",
                             workload_id: w.id.clone(),
                             workload_name: w.name.clone(),
                             expected_uid: "",
@@ -1675,7 +1719,7 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                                 refresh_all(mut s)
                                 s.status_banner = "Stopped ${w.name}"
                             },
-                            .Err(err) => s.status_banner = "Stop failed: $err",
+                            .Err(err) => s.status_banner = "Stop failed: ${format_docker_err(err)}",
                         }
                     } else if submit_worker_req(
                         mut s,
@@ -1685,6 +1729,7 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                             selection_gen: s.selection_gen,
                             action: .Stop,
                             provider: .Docker,
+                            kube_namespace: "",
                             workload_id: w.id.clone(),
                             workload_name: w.name.clone(),
                             expected_uid: "",
@@ -1711,7 +1756,7 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                                         refresh_all(mut s)
                                         s.status_banner = "Restarted ${w.name}"
                                     },
-                                    .Err(err) => s.status_banner = "Restart failed: $err",
+                                    .Err(err) => s.status_banner = "Restart failed: ${format_docker_err(err)}",
                                 }
                             } else if submit_worker_req(
                                 mut s,
@@ -1721,6 +1766,7 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                                     selection_gen: s.selection_gen,
                                     action: .Restart,
                                     provider: .Docker,
+                                    kube_namespace: "",
                                     workload_id: w.id.clone(),
                                     workload_name: w.name.clone(),
                                     expected_uid: "",
@@ -1753,7 +1799,7 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                                             refresh_all(mut s)
                                             s.status_banner = "Deleted managed pod ${w.name} for controller recreation"
                                         },
-                                        .Err(err) => s.status_banner = "Delete failed: $err",
+                                        .Err(err) => s.status_banner = "Delete failed: ${format_kube_err(err)}",
                                     }
                                 } else if submit_worker_req(
                                     mut s,
@@ -1763,6 +1809,7 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                                         selection_gen: s.selection_gen,
                                         action: .DeletePod,
                                         provider: .Kubernetes,
+                                        kube_namespace: s.kube_namespace.clone(),
                                         workload_id: w.id.clone(),
                                         workload_name: w.name.clone(),
                                         expected_uid,

@@ -869,6 +869,32 @@ priv fn sim_deployments_json(path: str) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => r#"{"items":[]}"# }
 }
 
+priv fn sim_endpoint_slices_json(path: str) -> str {
+    let prod_slices = [
+        r#"{"metadata":{"name":"checkout-api-abcde","namespace":"production","labels":{"kubernetes.io/service-name":"checkout-api"}},"addressType":"IPv4","endpoints":[{"addresses":["10.244.1.12"],"conditions":{"ready":false,"serving":false,"terminating":false},"targetRef":{"kind":"Pod","namespace":"production","name":"checkout-api-7f9b8c-xk2p9"}}]}"#,
+        r#"{"metadata":{"name":"postgres-abcde","namespace":"production","labels":{"kubernetes.io/service-name":"postgres"}},"addressType":"IPv4","endpoints":[{"addresses":["10.244.1.4"],"conditions":{"ready":true,"serving":true,"terminating":false},"targetRef":{"kind":"Pod","namespace":"production","name":"postgres-0"}}]}"#,
+        r#"{"metadata":{"name":"web-frontend-abcde","namespace":"production","labels":{"kubernetes.io/service-name":"web-frontend"}},"addressType":"IPv4","endpoints":[{"addresses":["10.244.2.11"],"conditions":{"ready":true,"serving":true,"terminating":false},"targetRef":{"kind":"Pod","namespace":"production","name":"web-frontend-6c4d9f-m8q2t"}}]}"#,
+    ]
+    let pay_slices = [
+        r#"{"metadata":{"name":"fraud-scoring-abcde","namespace":"payments","labels":{"kubernetes.io/service-name":"fraud-scoring"}},"addressType":"IPv4","endpoints":[]}"#,
+    ]
+    let items: Vec<str> = []
+    if path == "/apis/discovery.k8s.io/v1/endpointslices" || path == "/apis/discovery.k8s.io/v1/namespaces/production/endpointslices" {
+        for s in prod_slices { items.push(s.clone()) }
+    }
+    if path == "/apis/discovery.k8s.io/v1/endpointslices" || path == "/apis/discovery.k8s.io/v1/namespaces/payments/endpointslices" {
+        for s in pay_slices { items.push(s.clone()) }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"apiVersion":"discovery.k8s.io/v1","kind":"EndpointSliceList","items":["#)
+    for i in 0..items.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str(items[i])
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { std.Malformed { .. } => r#"{"items":[]}"# }
+}
+
 priv fn sim_dispatch(method: http.Method, path: str, _body_json: str) -> RawResponse {
     if method == http.Method.Get && path.starts_with("/apis/metrics.k8s.io/v1beta1/") {
         if sim_metrics_json(path) is .Some(body) {
@@ -880,6 +906,12 @@ priv fn sim_dispatch(method: http.Method, path: str, _body_json: str) -> RawResp
         return RawResponse {
             status: 404u16,
             body: std.bytes.of_str(r#"{"message":"pod metrics not found"}"#),
+        }
+    }
+    if method == http.Method.Get && (path == "/apis/discovery.k8s.io/v1/endpointslices" || (path.starts_with("/apis/discovery.k8s.io/v1/namespaces/") && path.ends_with("/endpointslices"))) {
+        return RawResponse {
+            status: 200u16,
+            body: std.bytes.of_str(sim_endpoint_slices_json(path)),
         }
     }
     if method == http.Method.Get && (path == "/api/v1/services" || (path.starts_with("/api/v1/namespaces/") && path.ends_with("/services"))) {

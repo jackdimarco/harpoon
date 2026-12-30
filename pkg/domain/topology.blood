@@ -382,17 +382,28 @@ pub fn build_kube_topology(
     services: [ServiceSummary],
     deployments: [DeploymentSummary],
 ) -> TopologyGraph {
+    build_kube_topology_with_slices(details, services, deployments, [], false)
+}
+
+pub fn build_kube_topology_with_slices(
+    details: [WorkloadDetail],
+    services: [ServiceSummary],
+    deployments: [DeploymentSummary],
+    slice_items: [EndpointSliceItem],
+    has_slices: bool,
+) -> TopologyGraph {
     let workloads: Vec<Workload> = []
     for d in details {
         workloads.push(d.workload.clone())
     }
-    let resolved_services = resolve_services_against_pods_and_deployments(services, workloads, deployments)
+    let resolved_services = resolve_services_with_endpointslices(services, workloads, deployments, slice_items, has_slices)
     let label_index = build_pod_label_index(workloads)
 
     // Ground-truth Service lookup: "ns_low|svc_name_low" -> matched pod indices.
     // Every Service (including selectorless / ExternalName) is registered so known Services never fall through to unrelated local pods.
     let svc_target_map: Map<str, u64> = std.Map.new()
     let svc_target_buckets: Vec<Vec<u64>> = []
+    let svc_target_broken: Vec<bool> = []
     let svc_names_by_pod: Vec<Vec<str>> = []
     let rollout_by_pod: Vec<str> = []
     for _ in 0..details.len() {
@@ -410,12 +421,14 @@ pub fn build_kube_topology(
             let empty_bucket: Vec<u64> = []
             let bix = svc_target_buckets.len()
             svc_target_buckets.push(move empty_bucket)
+            svc_target_broken.push(svc.is_broken)
             svc_target_map.insert(skey, bix)
             continue
         }
         let matched = match_selector_indices(label_index, workloads, svc.ns, svc.selector)
         let bix = svc_target_buckets.len()
         svc_target_buckets.push(matched.clone())
+        svc_target_broken.push(svc.is_broken)
         svc_target_map.insert(skey, bix)
         for pidx in matched {
             if !svc_names_by_pod[pidx].contains(svc.name) {
@@ -523,7 +536,7 @@ pub fn build_kube_topology(
                                     src_w.id,
                                     dst_w.id,
                                     "svc:$svc_name ($key)",
-                                    is_workload_unhealthy(dst_w) || !dst_w.endpoint_ready,
+                                    svc_target_broken[sbix] || is_workload_unhealthy(dst_w) || !dst_w.endpoint_ready,
                                     true,
                                 )
                             }
@@ -562,7 +575,7 @@ pub fn build_kube_topology(
                                         src_w.id,
                                         dst_w.id,
                                         "svc:$short_svc ($key)",
-                                        is_workload_unhealthy(dst_w) || !dst_w.endpoint_ready,
+                                        svc_target_broken[sbix] || is_workload_unhealthy(dst_w) || !dst_w.endpoint_ready,
                                         true,
                                     )
                                 }
@@ -583,7 +596,7 @@ pub fn build_kube_topology(
                                         src_w.id,
                                         dst_w.id,
                                         "svc:$host ($key)",
-                                        is_workload_unhealthy(dst_w) || !dst_w.endpoint_ready,
+                                        svc_target_broken[sbix] || is_workload_unhealthy(dst_w) || !dst_w.endpoint_ready,
                                         true,
                                     )
                                 }

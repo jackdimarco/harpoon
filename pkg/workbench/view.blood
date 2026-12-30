@@ -178,7 +178,7 @@ priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
                 "unset"
             }
             let ctx_short = truncate_middle_label(ctx_name, 24u64)
-            let can_pick = s.can_switch_context && s.kube_contexts.len() > 1u64
+            let can_pick = !s.mutation_in_flight && s.can_switch_context && s.kube_contexts.len() > 1u64
             let ctx_btn_st = v.style(ui.Style {
                 bg: .Some(if s.context_picker_open { p.surface_selected } else { p.surface }),
                 hover_bg: .Some(if can_pick { p.surface_hover } else { p.surface }),
@@ -332,8 +332,15 @@ priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
                 v.text("l_n", "Order", text_muted_sm)
             }
             v.row("h4", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                ui.kit.kbd(mut v, "f", "f", .Dark)
+                v.text("l_f", "Follow", text_muted_sm)
+                v.space()
                 ui.kit.kbd(mut v, "a", "a", .Dark)
                 v.text("l_a", "Auto", text_muted_sm)
+            }
+            v.row("h5", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                ui.kit.kbd(mut v, "r", "r", .Dark)
+                v.text("l_r", "Refresh", text_muted_sm)
                 v.space()
                 ui.kit.kbd(mut v, "tabs", if is_k8s { "1-3" } else { "1-2" }, .Dark)
                 v.text("l_tabs", "Tabs", text_muted_sm)
@@ -345,6 +352,7 @@ priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
 @derive(Copy, Eq)
 priv enum BtnKind {
     Danger,
+    Live,
     Active,
     Secondary,
     Ghost,
@@ -361,6 +369,7 @@ priv fn draw_btn(
 ) {
     let (bg, hover, pressed, border, fg) = match kind {
         .Danger => (p.crimson, p.crimson_hover, p.crimson_pressed, p.crimson_hover, p.text),
+        .Live => (p.emerald.with_alpha(0.18), p.emerald.with_alpha(0.28), p.emerald.with_alpha(0.14), p.emerald.with_alpha(0.75), p.emerald),
         .Active => (p.surface_selected, p.surface_hover, p.sidebar, p.selection_border, p.text),
         .Secondary => (p.surface, p.surface_hover, p.sidebar, p.border_strong, p.text_secondary),
         .Ghost => (p.bg.with_alpha(0.0), p.surface_hover, p.surface, p.bg.with_alpha(0.0), p.text_secondary),
@@ -483,6 +492,9 @@ priv fn draw_topbar(s: State, p: Palette, visible_count: u64, mut v: ui.View<Msg
             v.row("line", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 v.text("title", heading, title_st)
                 ui.kit.badge(mut v, "mode", mode_lbl, mode_tone, .Dark)
+                if s.in_flight_ops > 0u64 && !s.busy_label.is_empty() {
+                    ui.kit.badge(mut v, "busy", s.busy_label, .Neutral, .Dark)
+                }
             }
             v.text("sub", "${visible_count} shown", sub_st)
         }
@@ -509,14 +521,14 @@ priv fn draw_topbar(s: State, p: Palette, visible_count: u64, mut v: ui.View<Msg
         if is_k8s {
             let lbl = if s.confirm_recreate { "Confirm Delete?" } else { "Recreate Pod" }
             let kind = if s.confirm_recreate { BtnKind.Danger } else { BtnKind.Secondary }
-            draw_btn(p, mut v, "btn_restart", lbl, kind, !has_sel || !is_managed, .RestartSelected)
+            draw_btn(p, mut v, "btn_restart", lbl, kind, s.mutation_in_flight || !has_sel || !is_managed, .RestartSelected)
         } else {
-            draw_btn(p, mut v, "btn_start", "Start", .Secondary, !has_sel || is_running, .StartSelected)
-            draw_btn(p, mut v, "btn_stop", "Stop", .Secondary, !has_sel || !is_running, .StopSelected)
-            draw_btn(p, mut v, "btn_restart", "Restart", .Secondary, !has_sel, .RestartSelected)
+            draw_btn(p, mut v, "btn_start", "Start", .Secondary, s.mutation_in_flight || !has_sel || is_running, .StartSelected)
+            draw_btn(p, mut v, "btn_stop", "Stop", .Secondary, s.mutation_in_flight || !has_sel || !is_running, .StopSelected)
+            draw_btn(p, mut v, "btn_restart", "Restart", .Secondary, s.mutation_in_flight || !has_sel, .RestartSelected)
         }
         draw_btn(p, mut v, "btn_auto", if s.auto_refresh { "Auto 5s" } else { "Auto" }, if s.auto_refresh { BtnKind.Active } else { BtnKind.Secondary }, false, .ToggleAutoRefresh)
-        draw_btn(p, mut v, "btn_refresh", if s.connected { "Refresh" } else { "Retry" }, .Secondary, false, .Refresh)
+        draw_btn(p, mut v, "btn_refresh", if s.connected { "Refresh" } else { "Retry" }, .Secondary, s.mutation_in_flight, .Refresh)
     }
 }
 
@@ -702,6 +714,15 @@ priv fn draw_bottom_pane(s: State, p: Palette, mut v: ui.View<Msg>) {
                 let err_btn_kind = if s.errors_only { BtnKind.Danger } else { BtnKind.Secondary }
                 draw_btn(p, mut v, "btn_err_only", if s.errors_only { "Errors only: ON" } else { "Errors only" }, err_btn_kind, false, .ToggleErrorsOnly)
                 draw_btn(p, mut v, "btn_order", if s.logs_newest_first { "Newest first" } else { "Oldest first" }, .Secondary, false, .ToggleLogOrder)
+                draw_btn(
+                    p,
+                    mut v,
+                    "btn_follow",
+                    if s.logs_follow { "Follow: LIVE" } else { "Follow" },
+                    if s.logs_follow { BtnKind.Live } else { BtnKind.Secondary },
+                    false,
+                    .ToggleLogFollow,
+                )
             }
 
             if s.provider == ProviderKind.Kubernetes && s.bottom_tab == BottomTab.Logs {
@@ -793,7 +814,7 @@ priv fn draw_logs_view(s: State, p: Palette, lines: [domain.LogLine], mut v: ui.
 
     if lines.is_empty() {
         v.col("empty_logs", ui.Box { h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
-            v.text("msg", "No log lines to display.", ts_st)
+            v.text("msg", if s.details_loading { "Loading logs..." } else { "No log lines to display." }, ts_st)
         }
         return
     }
@@ -1033,7 +1054,7 @@ priv fn draw_events_view(s: State, p: Palette, mut v: ui.View<Msg>) {
 
     if s.events.is_empty() {
         v.col("ev_empty", ui.Box { h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
-            v.text("msg", "No Kubernetes events recorded for this pod.", ts_st)
+            v.text("msg", if s.details_loading { "Loading Kubernetes events..." } else { "No Kubernetes events recorded for this pod." }, ts_st)
         }
         return
     }
@@ -1085,6 +1106,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Up, ui.Mods {}, .PrevWorkload)
         v.key(ui.KeyIn.Char { ch: 'e' }, ui.Mods {}, .ToggleErrorsOnly)
         v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods {}, .ToggleLogOrder)
+        v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods {}, .ToggleLogFollow)
         v.key(ui.KeyIn.Char { ch: 'a' }, ui.Mods {}, .ToggleAutoRefresh)
         v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods {}, .SetBottomTab(.Logs))
         v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods {}, .SetBottomTab(.Inspect))
@@ -1118,7 +1140,7 @@ pub fn launch(
     socket_path: str,
     kube_url: str,
 ) -> u8
-    needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession, ui.WindowHost }
+    needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession, ui.WindowHost, std.tasks.Tasks, std.sys.Clock }
 {
     let initial = State.load(demo, provider, main_view, socket_path, kube_url)
     let want_tab = if provider == ProviderKind.Kubernetes {
@@ -1129,7 +1151,30 @@ pub fn launch(
         BottomTab.Logs
     }
     if want_tab != initial.bottom_tab {
-        let _ = update(mut initial, .SetBottomTab(want_tab), ui.Cmds.new<Msg>())
+        provide { IoWorker.Sync } {
+            let _ = update(mut initial, .SetBottomTab(want_tab), ui.Cmds.new<Msg>())
+        }
     }
-    ui.run("Harpoon", 1280.0, 820.0, move initial, draw, update)
+    let req_ch = std.sync.Channel.new<WorkerReq>(32u64)
+    defer std.sync.Channel.release(move req_ch)
+    let resp_ch = std.sync.Channel.new<WorkerResp>(32u64)
+    defer std.sync.Channel.release(move resp_ch)
+    let worker_stop = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move worker_stop)
+
+    scope {
+        let worker = fork {
+            run_io_worker(req_ch, resp_ch, worker_stop)
+        }
+        defer {
+            worker_stop.with { f => f.store(true, .Release) }
+            let _ = req_ch.try_send(.Shutdown)
+            req_ch.close()
+            resp_ch.close()
+            let _ = worker.join()
+        }
+        provide { IoWorker.Async(req_ch, resp_ch) } {
+            ui.run("Harpoon", 1280.0, 820.0, move initial, draw, update)
+        }
+    }
 }

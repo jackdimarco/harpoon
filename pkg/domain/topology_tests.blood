@@ -605,3 +605,37 @@ test "build_kube_topology handles ExternalName isolation, DNS labels, Service ed
     // publishNotReadyAddresses on 'db' and ScaledToZero backing 'paused-app' mean zero false broken Services.
     assert g.broken_services.is_empty()
 }
+
+test "diff_new_log_lines deduplicates overlapping polls and preserves disjoint bursts" {
+    let l1 = LogLine { stream: .Stdout, timestamp: .Some("2026-12-29T18:00:01Z"), text: "line 1" }
+    let l2 = LogLine { stream: .Stdout, timestamp: .Some("2026-12-29T18:00:02Z"), text: "line 2" }
+    let l3 = LogLine { stream: .Stderr, timestamp: .Some("2026-12-29T18:00:03Z"), text: "ERROR boom" }
+    let l4 = LogLine { stream: .Stdout, timestamp: .Some("2026-12-29T18:00:04Z"), text: "line 4" }
+
+    assert diff_new_log_lines([], [l1.clone(), l2.clone()]).len() == 2u64
+    assert diff_new_log_lines([l1.clone(), l2.clone()], [l1.clone(), l2.clone()]).is_empty()
+
+    let appended = diff_new_log_lines([l1.clone(), l2.clone()], [l2.clone(), l3.clone(), l4.clone()])
+    assert appended.len() == 2u64
+    assert appended[0] == l3
+    assert appended[1] == l4
+
+    // Disjoint window (burst exceeded tail size) emits all lines from next and flags a gap.
+    let (burst, burst_gap) = diff_new_log_lines_with_gap([l1.clone(), l2.clone()], [l3.clone(), l4.clone()])
+    assert burst_gap
+    assert burst.len() == 2u64
+    assert burst[0] == l3
+    assert burst[1] == l4
+
+    let (non_gap, had_gap) = diff_new_log_lines_with_gap([l1.clone(), l2.clone()], [l2.clone(), l3.clone()])
+    assert !had_gap
+    assert non_gap.len() == 1u64
+
+    // Repeated identical lines with distinct timestamps are preserved.
+    let r1 = LogLine { stream: .Stdout, timestamp: .Some("2026-12-29T18:00:01.001Z"), text: "heartbeat" }
+    let r2 = LogLine { stream: .Stdout, timestamp: .Some("2026-12-29T18:00:01.002Z"), text: "heartbeat" }
+    let r3 = LogLine { stream: .Stdout, timestamp: .Some("2026-12-29T18:00:01.003Z"), text: "heartbeat" }
+    let delta = diff_new_log_lines([r1.clone(), r2.clone()], [r1.clone(), r2.clone(), r3.clone()])
+    assert delta.len() == 1u64
+    assert delta[0] == r3
+}

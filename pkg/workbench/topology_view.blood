@@ -521,33 +521,6 @@ pub fn draw_topology(s: State, p: Palette, mut v: ui.View<Msg>) {
     let line_fail = v.style(ui.Style { bg: .Some(p.crimson_text), radius: 1.0 })
     let pass_st = v.style(ui.Style { blocks_input: false })
 
-    let q = domain.ascii_lower_str(s.search_query.trim())
-    let scoped_broken: Vec<domain.ServiceSummary> = []
-    for svc in s.topology.broken_services {
-        let in_scope = match s.selected_stack {
-            .All => true,
-            .Named { name } => svc.ns == name,
-        }
-        let matches_q = q.is_empty()
-            || domain.ascii_lower_str(svc.id).contains(q)
-            || domain.ascii_lower_str(svc.name).contains(q)
-            || domain.ascii_lower_str(svc.ns).contains(q)
-            || domain.ascii_lower_str(svc.issue_summary).contains(q)
-        if in_scope && matches_q {
-            scoped_broken.push(svc.clone())
-        }
-    }
-    let broken_bar_st = v.style(ui.Style {
-        bg: .Some(p.danger_soft),
-        border: .Some(p.crimson.with_alpha(0.6)),
-        border_w: 1.0,
-        pad: ui.Insets.xy(18.0, 6.0),
-    })
-    let broken_txt_st = v.style(ui.Style {
-        font: ui.Font.sized(11.0, ui.FACE_MONO),
-        color: .Some(p.danger_badge_text),
-    })
-
     v.col("topo_wrap", ui.Box { h: .Fill }) { mut v =>
         v.row("topo_bar", ui.Box { h: .Hug, gap: 12.0, align: .Center, style: bar_st }) { mut v =>
             v.text("ttl", if s.provider == ProviderKind.Kubernetes { "SERVICE REFS" } else { "CONFIG REFS" }, lbl_st)
@@ -560,27 +533,6 @@ pub fn draw_topology(s: State, p: Palette, mut v: ui.View<Msg>) {
             v.row("l_fail", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
                 v.rect("d", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 2.0 }, style: line_fail })
                 v.text("t", "Unhealthy target", legend_st)
-            }
-        }
-
-        if !scoped_broken.is_empty() {
-            v.row("broken_svc_bar", ui.Box { h: .Hug, gap: 10.0, align: .Center, style: broken_bar_st }) { mut v =>
-                draw_status_badge(p, mut v, "bs_tag", "BROKEN SVC", .Danger)
-                let summary = std.bytes.Bytes.new()
-                let show_n = if scoped_broken.len() > 2u64 { 2u64 } else { scoped_broken.len() }
-                for i in 0..show_n {
-                    if i > 0u64 { summary.push_str("  |  ") }
-                    let svc = scoped_broken[i]
-                    let sid = truncate_middle_label(svc.id, 26u64)
-                    let sdesc = truncate_middle_label(svc.issue_summary, 38u64)
-                    summary.push_str("$sid ($sdesc)")
-                }
-                let sum_s = try { summary.to_str()? } catch { std.Malformed { .. } => "broken services detected" }
-                v.text("bs_txt", sum_s, broken_txt_st)
-                if scoped_broken.len() > 2u64 {
-                    v.space()
-                    v.text("bs_more", "+${scoped_broken.len() - 2u64} more", broken_txt_st)
-                }
             }
         }
 

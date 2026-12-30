@@ -261,6 +261,87 @@ pub fn count_warning_events(events: [RuntimeEvent]) -> u64 {
     n
 }
 
+@derive(Eq, Show, std.Json)
+pub struct TaggedLogLine {
+    pub source: str,
+    pub stream: LogStreamKind,
+    pub timestamp: Option<str>,
+    pub text: str,
+}
+
+priv struct IndexedTaggedLog {
+    pub source: str,
+    pub seq: u64,
+    pub stream: LogStreamKind,
+    pub timestamp: Option<str>,
+    pub text: str,
+}
+
+priv fn compare_log_ts_asc(a_opt: Option<str>, b_opt: Option<str>) -> std.Ordering {
+    match (a_opt, b_opt) {
+        (.Some(a), .Some(b)) => match compare_timestamps_desc(a, b) {
+            .Less => .Greater,
+            .Greater => .Less,
+            .Equal => .Equal,
+        },
+        (.Some(_), .None) => .Less,
+        (.None, .Some(_)) => .Greater,
+        (.None, .None) => .Equal,
+    }
+}
+
+pub fn merge_tagged_logs(
+    sources: [str],
+    batches: [Vec<LogLine>],
+    max_lines: u64,
+) -> Vec<TaggedLogLine> {
+    let count = if sources.len() < batches.len() { sources.len() } else { batches.len() }
+    let items: Vec<IndexedTaggedLog> = []
+    for si in 0..count {
+        let src = sources[si]
+        let batch = batches[si]
+        for li in 0..batch.len() {
+            let line = batch[li]
+            items.push(IndexedTaggedLog {
+                source: src.clone(),
+                seq: li,
+                stream: line.stream,
+                timestamp: line.timestamp.clone(),
+                text: line.text.clone(),
+            })
+        }
+    }
+    items.sort_by { a, b =>
+        let ts_cmp = compare_log_ts_asc(a.timestamp, b.timestamp)
+        if ts_cmp != std.Ordering.Equal {
+            ts_cmp
+        } else {
+            let src_cmp = a.source.cmp(b.source)
+            if src_cmp != std.Ordering.Equal {
+                src_cmp
+            } else {
+                a.seq.cmp(b.seq)
+            }
+        }
+    }
+    let start = if max_lines > 0u64 && items.len() > max_lines {
+        items.len() - max_lines
+    } else {
+        0u64
+    }
+    let out: Vec<TaggedLogLine> = []
+    for i in start..items.len() {
+        let it = items[i]
+        out.push(TaggedLogLine {
+            source: it.source.clone(),
+            stream: it.stream,
+            timestamp: it.timestamp.clone(),
+            text: it.text.clone(),
+        })
+    }
+    move out
+}
+
 pub fn diff_new_log_lines_with_gap(prev: [LogLine], next: [LogLine]) -> (Vec<LogLine>, bool) {
     if next.is_empty() {
         return ([], false)

@@ -603,3 +603,125 @@ test "cli namespace flag supports equals syntax and rejects empty or duplicate v
     assert extract_ns_arg("ui", "payments", ["-n=other"]) is .Err(_)
     assert extract_ns_arg("ui", "", ["--namespace="]) is .Err(_)
 }
+
+test "merged stack and Deployment logs interleave timestamps chronologically and enforce MCP bounds" {
+    let b1: Vec<domain.LogLine> = [
+        domain.LogLine { stream: .Stdout, timestamp: .Some("2026-12-29T18:00:01.500Z"), text: "api boot" },
+        domain.LogLine { stream: .Stderr, timestamp: .Some("2026-12-29T18:00:03.000Z"), text: "ERROR db down" },
+    ]
+    let b2: Vec<domain.LogLine> = [
+        domain.LogLine { stream: .Stdout, timestamp: .Some("2026-12-29T18:00:02.100Z"), text: "worker start" },
+        domain.LogLine { stream: .Stderr, timestamp: .Some("2026-12-29T18:00:03.100Z"), text: "FATAL dial refused" },
+    ]
+    let merged = domain.merge_tagged_logs(["api", "worker"], [move b1, move b2], 3u64)
+    assert merged.len() == 3u64
+    assert merged[0].source == "worker"
+    assert merged[0].text == "worker start"
+    assert merged[1].source == "api"
+    assert merged[1].text == "ERROR db down"
+    assert merged[2].source == "worker"
+    assert merged[2].text == "FATAL dial refused"
+
+    // Budget enforcement preserves newest crash line and caps each line to 512B.
+    let long_lines: Vec<domain.TaggedLogLine> = []
+    let filler = std.bytes.Bytes.new()
+    for _ in 0u64..700u64 {
+        filler.push_byte('x')
+    }
+    let big_txt = try { filler.to_str()? } catch { std.Malformed { .. } => "x" }
+    for idx in 0u64..80u64 {
+        long_lines.push(domain.TaggedLogLine {
+            source: "api",
+            stream: .Stderr,
+            timestamp: .Some("2026-12-29T18:00:01.000Z"),
+            text: "line-$idx $big_txt",
+        })
+    }
+    long_lines.push(domain.TaggedLogLine {
+        source: "worker",
+        stream: .Stderr,
+        timestamp: .Some("2026-12-29T18:00:09.000Z"),
+        text: "panic: ROOTCAUSE_SURVIVES",
+    })
+    let (budgeted, was_trunc) = budget_trailing_tagged_logs(long_lines, 200u64, 8192u64)
+    assert was_trunc
+    assert !budgeted.is_empty()
+    assert budgeted[budgeted.len() - 1u64].text == "panic: ROOTCAUSE_SURVIVES"
+    let encoded_budget: u64 = 0u64
+    for bl in budgeted {
+        assert bl.text.len() <= 512u64
+        encoded_budget += std.json.encode(bl).len() + 1u64
+    }
+    assert encoded_budget <= 8192u64
+
+    // Quote-heavy JSON escaping must STILL stay strictly under the byte budget.
+    let quote_lines: Vec<domain.TaggedLogLine> = []
+    for idx in 0u64..500u64 {
+        quote_lines.push(domain.TaggedLogLine {
+            source: "api",
+            stream: .Stderr,
+            timestamp: .Some("2026-12-29T18:00:01.000Z"),
+            text: "\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\" quote-$idx",
+        })
+    }
+    let (q_budgeted, q_trunc) = budget_trailing_tagged_logs(quote_lines, 500u64, 16_384u64)
+    assert q_trunc
+    assert std.json.encode(q_budgeted).len() <= 16_384u64
+
+    let clock = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move clock)
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), VerifyWaiter.Instant(clock) } {
+        // Docker Compose stack merged logs.
+        let shop_res = fetch_merged_stack_logs(false, "shop", "", "", 50u64, false, false, "", false)
+        match move shop_res {
+            .Ok(r) => {
+                assert r.provider == "docker"
+                assert r.sources_included.len() == 4u64
+                assert r.lines.len() >= 10u64
+            },
+            .Err(_) => assert false,
+        }
+        assert fetch_merged_stack_logs(false, "nonexistent-stack", "", "", 50u64, false, false, "", false) is .Err(_)
+
+        // Kubernetes Deployment merged logs including previous=true.
+        let dep_res = fetch_merged_stack_logs(true, "deploy/production/checkout-api", "", "", 50u64, false, true, "", false)
+        match move dep_res {
+            .Ok(r) => {
+                assert r.provider == "kubernetes"
+                assert r.target == "deploy/production/checkout-api"
+                let found_prev = for l in r.lines {
+                    if l.text.contains("panic: migration lock") {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                assert found_prev
+            },
+            .Err(_) => assert false,
+        }
+        assert fetch_merged_stack_logs(true, "deploy/production/checkout-api", "payments", "", 50u64, false, false, "", false) is .Err(_)
+
+        // MCP tail_stack_logs enforces provider binding, strict args, and bounds.
+        let (d_err, d_out) = dispatch_mcp_tool_text("tail_stack_logs", r#"{"stack":"shop","only_errors":true,"tail":20}"#, "docker", false)
+        assert !d_err
+        assert d_out.contains("db pool exhausted")
+        assert d_out.contains("connection refused")
+        assert d_out.contains("untrusted")
+
+        let (k_err, k_out) = dispatch_mcp_tool_text("tail_stack_logs", r#"{"deployment":"deploy/production/checkout-api","previous":true,"tail":20}"#, "kubernetes", false)
+        assert !k_err
+        assert k_out.contains("panic: migration lock")
+
+        let (x1, _) = dispatch_mcp_tool_text("tail_stack_logs", r#"{"stack":"shop"}"#, "kubernetes", false)
+        assert x1
+        let (x2, _) = dispatch_mcp_tool_text("tail_stack_logs", r#"{"deployment":"deploy/production/checkout-api"}"#, "docker", false)
+        assert x2
+        let (x3, _) = dispatch_mcp_tool_text("tail_stack_logs", r#"{"stack":"shop","previous":true}"#, "docker", false)
+        assert x3
+        let (x4, _) = dispatch_mcp_tool_text("tail_stack_logs", r#"{"stack":"shop","tail":0}"#, "docker", false)
+        assert x4
+        let (x5, _) = dispatch_mcp_tool_text("tail_stack_logs", r#"{"stack":"shop","bogus":1}"#, "docker", false)
+        assert x5
+    }
+}

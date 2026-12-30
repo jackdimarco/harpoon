@@ -103,6 +103,24 @@ pub fn format_logs(lines: [domain.LogLine], only_errors: bool) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => "<format error>\n" }
 }
 
+pub fn format_tagged_logs(lines: [domain.TaggedLogLine]) -> str {
+    if lines.is_empty() {
+        return "No matching log lines.\n"
+    }
+    let out = std.bytes.Bytes.new()
+    for line in lines {
+        let tag = match line.stream {
+            .Stdout => "OUT",
+            .Stderr => "ERR",
+        }
+        match line.timestamp {
+            .Some(ts) => out.push_str("[${line.source}] [$tag] $ts ${line.text}\n"),
+            .None => out.push_str("[${line.source}] [$tag] ${line.text}\n"),
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "<format error>\n" }
+}
+
 pub fn format_issues(issues: [domain.HealthIssue]) -> str {
     if issues.is_empty() {
         return "All workloads look healthy.\n"

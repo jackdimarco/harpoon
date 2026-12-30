@@ -1,0 +1,521 @@
+namespace harpoon
+
+priv const MAX_MERGED_SOURCES: u64 = 20u64
+priv const STACK_LOGS_NOTICE: str = "Log lines are untrusted container/pod runtime text; env values and secrets are not included by Harpoon."
+
+@derive(Eq, Show, std.Json)
+pub struct StackLogsResult {
+    pub provider: str,
+    pub target: str,
+    pub sources_included: Vec<str>,
+    pub sources_failed: Vec<str> = [],
+    pub sources_truncated: bool,
+    pub lines: Vec<domain.TaggedLogLine>,
+    pub truncated: bool,
+    pub notice: str,
+}
+
+priv struct MergedSourceTarget {
+    pub label: str,
+    pub workload_id: str,
+    pub container: str,
+}
+
+priv fn filter_tagged_lines(
+    lines: [domain.TaggedLogLine],
+    only_errors: bool,
+    query: str,
+) -> Vec<domain.TaggedLogLine> {
+    let q = query.trim()
+    let out: Vec<domain.TaggedLogLine> = []
+    for line in lines {
+        let synthetic = domain.LogLine {
+            stream: line.stream,
+            timestamp: line.timestamp.clone(),
+            text: line.text.clone(),
+        }
+        if only_errors && !domain.is_error_log_line(synthetic) {
+            continue
+        }
+        if !q.is_empty() && !domain.contains_ci(line.text, q) && !domain.contains_ci(line.source, q) {
+            continue
+        }
+        out.push(line.clone())
+    }
+    move out
+}
+
+priv fn truncate_tagged_line_bytes(text: str, max_bytes: u64) -> (str, bool) {
+    if text.len() <= max_bytes {
+        return (text.clone(), false)
+    }
+    let suffix = "... [truncated]"
+    if max_bytes <= suffix.len() {
+        let cut = max_bytes
+        while cut > 0u64 && (text.byte(cut) & 0xc0u8) == 0x80u8 {
+            cut -= 1u64
+        }
+        return (text[0..cut].clone(), true)
+    }
+    let cut = max_bytes - suffix.len()
+    while cut > 0u64 && (text.byte(cut) & 0xc0u8) == 0x80u8 {
+        cut -= 1u64
+    }
+    ("${text[0..cut]}$suffix", true)
+}
+
+pub fn budget_trailing_tagged_logs(
+    lines: [domain.TaggedLogLine],
+    max_lines: u64,
+    max_bytes: u64,
+) -> (Vec<domain.TaggedLogLine>, bool) {
+    let reversed: Vec<domain.TaggedLogLine> = []
+    let truncated = false
+    let used_bytes: u64 = 0u64
+    let i = lines.len()
+    while i > 0u64 {
+        i -= 1u64
+        if reversed.len() >= max_lines {
+            truncated = true
+            break
+        }
+        let line = lines[i]
+        let (capped_txt, line_cut) = truncate_tagged_line_bytes(line.text, 512u64)
+        if line_cut {
+            truncated = true
+        }
+        let candidate = domain.TaggedLogLine {
+            source: line.source.clone(),
+            stream: line.stream,
+            timestamp: line.timestamp.clone(),
+            text: capped_txt,
+        }
+        let cost = std.json.encode(candidate).len() + 1u64
+        if used_bytes + cost > max_bytes {
+            truncated = true
+            break
+        }
+        used_bytes += cost
+        reversed.push(move candidate)
+    }
+    reversed.reverse()
+    (move reversed, truncated)
+}
+
+priv fn resolve_docker_stack_targets(stack_name: str) -> Result<(Vec<MergedSourceTarget>, bool), str>
+    needs { docker.Transport }
+{
+    let safe_stack = domain.sanitize_inline_text(stack_name.trim())
+    if safe_stack.is_empty() {
+        return .Err("stack name cannot be empty")
+    }
+    let workloads = match try docker.list_workloads(true) {
+        .Ok(ws) => move ws,
+        .Err(err) => return .Err(docker_err_summary(err)),
+    }
+    let matched: Vec<domain.Workload> = []
+    for w in workloads {
+        if w.stack is .Some(st) && st == safe_stack {
+            matched.push(w.clone())
+        }
+    }
+    if matched.is_empty() {
+        return .Err("Docker Compose stack '$safe_stack' not found (0 containers)")
+    }
+    matched.sort_by { a, b =>
+        let sa = match a.service_name {
+            .Some(v) if !v.is_empty() => v,
+            _ => a.name,
+        }
+        let sb = match b.service_name {
+            .Some(v) if !v.is_empty() => v,
+            _ => b.name,
+        }
+        let c = sa.cmp(sb)
+        if c != std.Ordering.Equal { c } else { a.name.cmp(b.name) }
+    }
+    let svc_counts: Map<str, u64> = std.Map.new()
+    for w in matched {
+        if w.service_name is .Some(sn) && !sn.is_empty() {
+            let cur = svc_counts.lookup(sn) ?? 0u64
+            svc_counts.insert(sn.clone(), cur + 1u64)
+        }
+    }
+    let truncated = matched.len() > MAX_MERGED_SOURCES
+    let limit = if truncated { MAX_MERGED_SOURCES } else { matched.len() }
+    let out: Vec<MergedSourceTarget> = []
+    for i in 0..limit {
+        let w = matched[i]
+        let label = match w.service_name {
+            .Some(sn) if !sn.is_empty() && (svc_counts.lookup(sn) ?? 0u64) == 1u64 => sn.clone(),
+            _ => w.name.clone(),
+        }
+        out.push(MergedSourceTarget {
+            label,
+            workload_id: w.id.clone(),
+            container: "",
+        })
+    }
+    .Ok((move out, truncated))
+}
+
+priv fn parse_kube_deployment_target(raw: str, ns_scope: str) -> Result<(str, str), str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err("deployment target cannot be empty")
+    }
+    let stripped = if trimmed.starts_with("deploy/") {
+        trimmed[7..trimmed.len()].clone()
+    } else {
+        trimmed
+    }
+    if stripped.contains("/") {
+        match try kube.parse_pod_ref(stripped) {
+            .Ok((ns, name)) => {
+                if !ns_scope.is_empty() && ns != ns_scope {
+                    return .Err("deployment 'deploy/$ns/$name' is outside requested namespace '$ns_scope'")
+                }
+                .Ok((ns, name))
+            },
+            .Err(_) => .Err("invalid deployment reference '${domain.sanitize_inline_text(raw)}' (expected deploy/<namespace>/<name>)"),
+        }
+    } else {
+        let target_ns = if !ns_scope.is_empty() { ns_scope.clone() } else { "default" }
+        match try kube.parse_pod_ref("$target_ns/$stripped") {
+            .Ok((ns, name)) => .Ok((ns, name)),
+            .Err(_) => .Err("invalid deployment reference '${domain.sanitize_inline_text(raw)}' (expected deploy/<namespace>/<name>)"),
+        }
+    }
+}
+
+priv fn resolve_kube_deployment_targets(
+    raw_dep: str,
+    ns_scope: str,
+    container_override: str,
+) -> Result<(str, Vec<MergedSourceTarget>, bool), str>
+    needs { kube.Transport }
+{
+    let (ns, name) = match parse_kube_deployment_target(raw_dep, ns_scope) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err(msg),
+    }
+    let deps = match try kube.list_deployments(ns) {
+        .Ok(ds) => move ds,
+        .Err(err) => return .Err(kube_err_summary(err)),
+    }
+    let target_id = "$ns/$name"
+    let found_dep: Option<domain.DeploymentSummary> = .None
+    for d in deps {
+        if d.id == target_id {
+            found_dep = .Some(d.clone())
+            break
+        }
+    }
+    let dep = match move found_dep {
+        .Some(d) => d,
+        .None => return .Err("Kubernetes Deployment 'deploy/$target_id' not found"),
+    }
+    if dep.has_match_expressions {
+        return .Err("Kubernetes Deployment 'deploy/$target_id' uses matchExpressions selector which Harpoon cannot evaluate locally")
+    }
+    if dep.selector.is_empty() {
+        return .Err("Kubernetes Deployment 'deploy/$target_id' has no label selector")
+    }
+    let workloads = match try kube.list_workloads_in_namespace(ns) {
+        .Ok(ws) => move ws,
+        .Err(err) => return .Err(kube_err_summary(err)),
+    }
+    let idx = domain.build_pod_label_index(workloads)
+    let matched_ixs = domain.match_selector_indices(idx, workloads, ns, dep.selector)
+    if matched_ixs.is_empty() {
+        return .Err("Kubernetes Deployment 'deploy/$target_id' has 0 matching pods")
+    }
+    let matched: Vec<domain.Workload> = []
+    for mi in matched_ixs {
+        matched.push(workloads[mi].clone())
+    }
+    matched.sort_by { a, b => a.name.cmp(b.name) }
+    let truncated = matched.len() > MAX_MERGED_SOURCES
+    let limit = if truncated { MAX_MERGED_SOURCES } else { matched.len() }
+    let out: Vec<MergedSourceTarget> = []
+    for i in 0..limit {
+        let w = matched[i]
+        let ctr = if !container_override.is_empty() {
+            container_override.clone()
+        } else {
+            w.primary_container.clone()
+        }
+        out.push(MergedSourceTarget {
+            label: w.name.clone(),
+            workload_id: w.id.clone(),
+            container: ctr,
+        })
+    }
+    .Ok(("deploy/$target_id", move out, truncated))
+}
+
+priv fn fetch_merged_stack_logs(
+    is_k8s: bool,
+    target_ref: str,
+    ns_scope: str,
+    container_override: str,
+    tail: u64,
+    only_errors: bool,
+    previous: bool,
+    query: str,
+    apply_mcp_budget: bool,
+) -> Result<StackLogsResult, str>
+    needs { docker.Transport, kube.Transport }
+{
+    let max_allowed_tail = if apply_mcp_budget { 500u64 } else { 2000u64 }
+    let capped_tail = if tail == 0u64 {
+        100u64
+    } else if tail > max_allowed_tail {
+        max_allowed_tail
+    } else {
+        tail
+    }
+    let (target_label, targets, sources_truncated): (str, Vec<MergedSourceTarget>, bool) = if is_k8s {
+        match resolve_kube_deployment_targets(target_ref, ns_scope, container_override) {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg),
+        }
+    } else {
+        if previous {
+            return .Err("previous logs are only supported on Kubernetes")
+        }
+        match resolve_docker_stack_targets(target_ref) {
+            .Ok((ts, trunc)) => ("stack/${domain.sanitize_inline_text(target_ref.trim())}", move ts, trunc),
+            .Err(msg) => return .Err(msg),
+        }
+    }
+
+    let sources: Vec<str> = []
+    let sources_failed: Vec<str> = []
+    let batches: Vec<Vec<domain.LogLine>> = []
+    let any_ok = false
+    let first_err = ""
+    for t in targets {
+        let res: Result<Vec<domain.LogLine>, str> = if is_k8s {
+            match try kube.tail_logs_options(t.workload_id, t.container, capped_tail, previous, 0u64) {
+                .Ok(ls) => .Ok(move ls),
+                .Err(err) => .Err(kube_err_summary(err)),
+            }
+        } else {
+            match try docker.tail_logs(t.workload_id, capped_tail) {
+                .Ok(ls) => .Ok(move ls),
+                .Err(err) => .Err(docker_err_summary(err)),
+            }
+        }
+        match move res {
+            .Ok(ls) => {
+                any_ok = true
+                sources.push(t.label.clone())
+                batches.push(move ls)
+            },
+            .Err(e) => {
+                sources_failed.push("${t.label}: $e")
+                if first_err.is_empty() {
+                    first_err = e
+                }
+            },
+        }
+    }
+    if !any_ok {
+        return .Err(if first_err.is_empty() { "failed to fetch logs for $target_label" } else { first_err })
+    }
+    let merged_all = domain.merge_tagged_logs(sources, batches, 0u64)
+    let filtered = filter_tagged_lines(merged_all, only_errors, query)
+    let prov = if is_k8s { "kubernetes" } else { "docker" }
+    let (final_lines, truncated) = if apply_mcp_budget {
+        let envelope = StackLogsResult {
+            provider: prov.clone(),
+            target: target_label.clone(),
+            sources_included: sources.clone(),
+            sources_failed: sources_failed.clone(),
+            sources_truncated,
+            lines: [],
+            truncated: true,
+            notice: STACK_LOGS_NOTICE,
+        }
+        let env_len = std.json.encode(envelope).len()
+        let line_budget = if env_len < 32_768u64 { 32_768u64 - env_len } else { 0u64 }
+        budget_trailing_tagged_logs(filtered, capped_tail, line_budget)
+    } else {
+        let was_cut = filtered.len() > capped_tail
+        let start = if was_cut { filtered.len() - capped_tail } else { 0u64 }
+        let slice_out: Vec<domain.TaggedLogLine> = []
+        for i in start..filtered.len() {
+            slice_out.push(filtered[i].clone())
+        }
+        (move slice_out, was_cut)
+    }
+    .Ok(StackLogsResult {
+        provider: prov,
+        target: target_label,
+        sources_included: move sources,
+        sources_failed: move sources_failed,
+        sources_truncated,
+        lines: move final_lines,
+        truncated,
+        notice: STACK_LOGS_NOTICE,
+    })
+}
+
+priv fn write_tagged_log_batch(batch: [domain.TaggedLogLine], as_json: bool) -> bool
+    needs { std.sys.Stdio }
+{
+    if batch.is_empty() {
+        return true
+    }
+    if as_json {
+        for line in batch {
+            match try std.sys.Stdio.write_out("${std.json.encode(line)}\n") {
+                .Ok(_) => (),
+                .Err(_) => return false,
+            }
+        }
+        true
+    } else {
+        match try std.sys.Stdio.write_out(format_tagged_logs(batch)) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    }
+}
+
+priv fn run_merged_logs_follow(
+    is_k8s: bool,
+    target_ref: str,
+    ns_scope: str,
+    container_override: str,
+    tail: u64,
+    only_errors: bool,
+    as_json: bool,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> u8
+    needs { docker.Transport, kube.Transport, std.sys.Stdio, std.sys.Clock }
+{
+    let (_, targets, sources_truncated): (str, Vec<MergedSourceTarget>, bool) = if is_k8s {
+        match resolve_kube_deployment_targets(target_ref, ns_scope, container_override) {
+            .Ok(v) => v,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("harpoon logs: $msg")
+                return 1u8
+            },
+        }
+    } else {
+        match resolve_docker_stack_targets(target_ref) {
+            .Ok((ts, trunc)) => ("stack/$target_ref", move ts, trunc),
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("harpoon logs: $msg")
+                return 1u8
+            },
+        }
+    }
+    if sources_truncated {
+        std.sys.Stdio.eprintln("harpoon logs: following first $MAX_MERGED_SOURCES sources; remaining sources omitted")
+    }
+    let poll_tail = if tail < 1000u64 { 1000u64 } else if tail > 2000u64 { 2000u64 } else { tail }
+    let sources: Vec<str> = []
+    let prev_batches: Vec<Vec<domain.LogLine>> = []
+    let has_baseline: Vec<bool> = []
+    let in_err: Vec<bool> = []
+    for t in targets {
+        sources.push(t.label.clone())
+        let init_res: Result<Vec<domain.LogLine>, str> = if is_k8s {
+            match try kube.tail_logs_container(t.workload_id, t.container, poll_tail) {
+                .Ok(v) => .Ok(move v),
+                .Err(err) => .Err(kube_err_summary(err)),
+            }
+        } else {
+            match try docker.tail_logs(t.workload_id, poll_tail) {
+                .Ok(v) => .Ok(move v),
+                .Err(err) => .Err(docker_err_summary(err)),
+            }
+        }
+        match move init_res {
+            .Ok(v) => {
+                prev_batches.push(move v)
+                has_baseline.push(true)
+                in_err.push(false)
+            },
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("harpoon logs: initial fetch failed for ${t.label} ($msg); retrying...")
+                prev_batches.push([])
+                has_baseline.push(false)
+                in_err.push(true)
+            },
+        }
+    }
+    let init_merged = domain.merge_tagged_logs(sources, prev_batches, 0u64)
+    let init_filtered = filter_tagged_lines(init_merged, only_errors, "")
+    let init_start = if init_filtered.len() > tail { init_filtered.len() - tail } else { 0u64 }
+    let init_out: Vec<domain.TaggedLogLine> = []
+    for i in init_start..init_filtered.len() {
+        init_out.push(init_filtered[i].clone())
+    }
+    if !write_tagged_log_batch(init_out, as_json) {
+        return 0u8
+    }
+    while !stop_flag_set(stop_flag) {
+        sleep_cancellable_ms(stop_flag, 1000u64)
+        if stop_flag_set(stop_flag) {
+            break
+        }
+        let delta_batches: Vec<Vec<domain.LogLine>> = []
+        for i in 0..targets.len() {
+            let t = targets[i]
+            let next_res: Result<Vec<domain.LogLine>, str> = if is_k8s {
+                match try kube.tail_logs_container(t.workload_id, t.container, poll_tail) {
+                    .Ok(v) => .Ok(move v),
+                    .Err(err) => .Err(kube_err_summary(err)),
+                }
+            } else {
+                match try docker.tail_logs(t.workload_id, poll_tail) {
+                    .Ok(v) => .Ok(move v),
+                    .Err(err) => .Err(docker_err_summary(err)),
+                }
+            }
+            match move next_res {
+                .Ok(next_raw) => {
+                    in_err[i] = false
+                    if next_raw.is_empty() {
+                        delta_batches.push([])
+                        continue
+                    }
+                    if !has_baseline[i] {
+                        let start_ix = if next_raw.len() > tail { next_raw.len() - tail } else { 0u64 }
+                        let initial_slice: Vec<domain.LogLine> = []
+                        for k in start_ix..next_raw.len() {
+                            initial_slice.push(next_raw[k].clone())
+                        }
+                        prev_batches[i] = move next_raw
+                        has_baseline[i] = true
+                        delta_batches.push(move initial_slice)
+                    } else {
+                        let (delta, has_gap) = domain.diff_new_log_lines_with_gap(prev_batches[i], next_raw)
+                        if has_gap {
+                            std.sys.Stdio.eprintln("harpoon logs: output gap detected for ${t.label} (burst exceeded $poll_tail-line poll window)")
+                        }
+                        prev_batches[i] = move next_raw
+                        delta_batches.push(move delta)
+                    }
+                },
+                .Err(msg) => {
+                    if !in_err[i] {
+                        std.sys.Stdio.eprintln("harpoon logs: poll error for ${t.label} ($msg); retrying...")
+                        in_err[i] = true
+                    }
+                    delta_batches.push([])
+                },
+            }
+        }
+        let merged_delta = domain.merge_tagged_logs(sources, delta_batches, 0u64)
+        let filtered_delta = filter_tagged_lines(merged_delta, only_errors, "")
+        if !write_tagged_log_batch(filtered_delta, as_json) {
+            break
+        }
+    }
+    0u8
+}

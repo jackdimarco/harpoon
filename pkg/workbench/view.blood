@@ -356,6 +356,18 @@ priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
                 ui.kit.kbd(mut v, "c", "c", .Dark)
                 v.text("l_c", "Copy AI", text_muted_sm)
                 v.space()
+                ui.kit.kbd(mut v, "v", "v", .Dark)
+                v.text("l_v", "Verify", text_muted_sm)
+            }
+            v.row("h7", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                if is_k8s {
+                    ui.kit.kbd(mut v, "b", "b", .Dark)
+                    v.text("l_b", "Prev Log", text_muted_sm)
+                } else {
+                    ui.kit.kbd(mut v, "s", "s", .Dark)
+                    v.text("l_sh", "Shell", text_muted_sm)
+                }
+                v.space()
                 ui.kit.kbd(mut v, "tabs", if is_k8s { "1-4" } else { "1-3" }, .Dark)
                 v.text("l_tabs", "Tabs", text_muted_sm)
             }
@@ -759,6 +771,17 @@ priv fn draw_bottom_pane(s: State, p: Palette, mut v: ui.View<Msg>) {
                     false,
                     .ToggleLogFollow,
                 )
+                if s.provider == ProviderKind.Kubernetes {
+                    draw_btn(
+                        p,
+                        mut v,
+                        "btn_prev",
+                        if s.logs_previous { "Prev: ON" } else { "Prev" },
+                        if s.logs_previous { BtnKind.Danger } else { BtnKind.Secondary },
+                        s.selected_id.is_empty(),
+                        .ToggleLogPrevious,
+                    )
+                }
                 v.field("log_search_input", "Grep... (g)", s.log_query, log_search_spec, { move next => .SetLogQuery(move next) })
                 if !s.log_query.is_empty() {
                     draw_btn(p, mut v, "btn_clear_log_q", "Clear", .Ghost, false, .ClearLogSearch)
@@ -854,22 +877,41 @@ priv fn draw_logs_view(s: State, p: Palette, lines: [domain.LogLine], mut v: ui.
     }
 
     if lines.is_empty() {
+        let empty_msg = if s.details_loading {
+            "Loading logs..."
+        } else if s.provider == ProviderKind.Kubernetes && s.logs_previous {
+            "No previous container logs available for this pod."
+        } else {
+            "No log lines to display."
+        }
         v.col("empty_logs", ui.Box { h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
-            v.text("msg", if s.details_loading { "Loading logs..." } else { "No log lines to display." }, ts_st)
+            v.text("msg", empty_msg, ts_st)
         }
         return
     }
+
+    let prev_tag = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO),
+        color: .Some(p.amber),
+    })
 
     v.scroll("log_scroll", ui.Box { h: .Fill, pad: ui.Insets.xy(12.0, 8.0), gap: 2.0 }) { mut v =>
         for i in 0..lines.len() {
             let line = lines[i]
             let is_err = is_error_log_line(line)
             let stream_tag = if s.provider == ProviderKind.Kubernetes {
-                "LOG"
+                if s.logs_previous { "PREV" } else { "LOG" }
             } else if line.stream == domain.LogStreamKind.Stderr {
                 "ERR"
             } else {
                 "OUT"
+            }
+            let tag_st = if is_err {
+                err_tag
+            } else if s.provider == ProviderKind.Kubernetes && s.logs_previous {
+                prev_tag
+            } else {
+                out_tag
             }
             v.row_at("log", i, ui.Box { h: .Hug, gap: 8.0, align: .Center, style: if is_err { err_row_st } else { ok_row_st } }) { mut v =>
                 if is_err {
@@ -877,7 +919,7 @@ priv fn draw_logs_view(s: State, p: Palette, lines: [domain.LogLine], mut v: ui.
                 } else {
                     v.rect("bar", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: 14.0 } })
                 }
-                v.text("tag", stream_tag, if is_err { err_tag } else { out_tag })
+                v.text("tag", stream_tag, tag_st)
                 if line.timestamp is .Some(ts) {
                     v.text("ts", ts, ts_st)
                 }
@@ -1115,13 +1157,40 @@ priv fn draw_explain_view(s: State, p: Palette, mut v: ui.View<Msg>) {
         radius: 6.0,
         pad: ui.Insets.xy(12.0, 9.0),
     })
-    let has_sel = selected_workload(s) is .Some(_)
+    let has_resource = s.selected_resource is .Some(_)
+    let has_sel = has_resource || (selected_workload(s) is .Some(_))
+    let card_settled = v.style(ui.Style {
+        bg: .Some(p.emerald.with_alpha(0.12)),
+        border: .Some(p.emerald.with_alpha(0.55)),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets.xy(12.0, 8.0),
+    })
 
     v.scroll("explain_scroll", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 10.0), gap: 8.0 }) { mut v =>
         v.row("explain_actions", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
             draw_btn(p, mut v, "btn_copy_ai", "Copy for AI (c)", .Active, !has_sel, .CopyIncidentBrief)
             draw_btn(p, mut v, "btn_copy_sh", "Copy Shell Cmd (s)", .Secondary, !has_sel, .CopyShellCmd)
-            if s.selected_detail is .Some(d) {
+            draw_btn(
+                p,
+                mut v,
+                "btn_verify",
+                if s.verify_in_flight { "Verifying..." } else { "Verify (v)" },
+                if s.verify_settled == .Some(true) { BtnKind.Live } else { BtnKind.Secondary },
+                !has_sel || !s.connected || s.verify_in_flight,
+                .VerifySelected,
+            )
+            if s.selected_resource is .Some(rk) {
+                let rk_lbl = match rk {
+                    .Service => "SVC",
+                    .Deployment => "DEPLOY",
+                }
+                v.space()
+                v.row("res_focus", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    ui.kit.badge(mut v, "rk", rk_lbl, .Warn, .Dark)
+                    v.text("rv", truncate_middle_label(s.selected_resource_id, 32u64), src_val_st)
+                }
+            } else if s.selected_detail is .Some(d) {
                 if !d.compose_config_files.is_empty() || !d.compose_working_dir.is_empty() {
                     let loc = if !d.compose_config_files.is_empty() {
                         d.compose_config_files.clone()
@@ -1137,9 +1206,34 @@ priv fn draw_explain_view(s: State, p: Palette, mut v: ui.View<Msg>) {
             }
         }
 
+        if s.verify_in_flight {
+            v.row("verify_busy", ui.Box { h: .Hug, gap: 8.0, align: .Center, style: card_ok }) { mut v =>
+                ui.kit.badge(mut v, "vb", "VERIFY", .Neutral, .Dark)
+                v.text("vt", s.verify_summary, next_st)
+            }
+        } else if s.verify_settled is .Some(ok) {
+            v.row("verify_res", ui.Box { h: .Hug, gap: 8.0, align: .Center, style: if ok { card_settled } else { card_high } }) { mut v =>
+                draw_status_badge(p, mut v, "vr", if ok { "SETTLED" } else { "UNSETTLED" }, if ok { .Ok } else { .Danger })
+                v.text("vt", s.verify_summary, title_st)
+            }
+        }
+
         if !has_sel {
-            v.text("no_sel", "Select a workload to run deterministic root-cause analysis.", next_st)
-        } else if s.details_loading {
+            v.text("no_sel", "Select a workload or Kubernetes alert to run deterministic root-cause analysis.", next_st)
+        } else if has_resource && selected_kube_service(s) is .None && selected_kube_deployment(s) is .None {
+            let miss_msg = if !s.kube_resources_error.is_empty() {
+                "Resource status unavailable (${s.kube_resources_error})."
+            } else {
+                "Focused resource '${s.selected_resource_id}' is no longer present (deleted or outside current scope)."
+            }
+            v.col("res_missing", ui.Box { h: .Hug, gap: 4.0, style: card_med }) { mut v =>
+                v.row("rm_hdr", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    ui.kit.badge(mut v, "unk", "UNKNOWN", .Warn, .Dark)
+                    v.text("t", miss_msg, title_st)
+                }
+                v.text("sub", "Click Refresh (r) to re-query Kubernetes Services and Deployments, or select another workload.", next_st)
+            }
+        } else if !has_resource && s.details_loading {
             v.text("loading", "Analyzing workload state, logs, and dependencies...", next_st)
         } else if s.findings.is_empty() {
             v.col("clean_card", ui.Box { h: .Hug, gap: 4.0, style: card_ok }) { mut v =>
@@ -1250,6 +1344,69 @@ priv fn draw_events_view(s: State, p: Palette, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn draw_kube_alerts_bar(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let alerts = kube_alerts(s)
+    let has_err = s.provider == ProviderKind.Kubernetes && !s.kube_resources_error.is_empty()
+    if alerts.is_empty() && !has_err {
+        return
+    }
+    let bar_st = v.style(ui.Style {
+        bg: .Some(p.danger_soft),
+        border: .Some(p.crimson.with_alpha(0.55)),
+        border_w: 1.0,
+        pad: ui.Insets.xy(14.0, 6.0),
+    })
+    let lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+        color: .Some(p.danger_badge_text),
+    })
+    let pill_txt_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_MONO),
+        color: .Some(p.text),
+    })
+    if alerts.is_empty() {
+        v.row("kube_alerts", ui.Box { h: .Hug, gap: 8.0, align: .Center, style: bar_st }) { mut v =>
+            ui.kit.badge(mut v, "ka_warn", "CHECKS DEGRADED", .Warn, .Dark)
+            v.text("ka_err", truncate_middle_label(s.kube_resources_error, 96u64), lbl_st)
+        }
+        return
+    }
+    let show_n = if alerts.len() > 3u64 { 3u64 } else { alerts.len() }
+    v.row("kube_alerts", ui.Box { h: .Hug, gap: 8.0, align: .Center, style: bar_st }) { mut v =>
+        draw_status_badge(p, mut v, "ka_tag", "ALERTS (${alerts.len()})", .Danger)
+        for i in 0..show_n {
+            let a = alerts[i]
+            let is_sel = s.selected_resource == .Some(a.kind) && s.selected_resource_id == a.id
+            let pill_st = v.style(ui.Style {
+                bg: .Some(if is_sel { p.surface_selected } else { p.surface }),
+                hover_bg: .Some(p.surface_hover),
+                border: .Some(if is_sel { p.selection_border } else { p.crimson.with_alpha(0.65) }),
+                border_w: if is_sel { 1.25 } else { 1.0 },
+                radius: 5.0,
+                pad: ui.Insets.xy(8.0, 3.0),
+            })
+            let prefix = match a.kind {
+                .Service => "SVC",
+                .Deployment => "DEPLOY",
+            }
+            let title = "$prefix ${truncate_middle_label(a.id, 24u64)}"
+            v.row_at("ka_pill", i, ui.Box { w: .Hug, h: .Hug, align: .Center, style: pill_st }) { mut v =>
+                v.on_click(.SelectKubeAlert(i))
+                v.text("t", title, pill_txt_st)
+            }
+        }
+        if alerts.len() > show_n {
+            v.text("ka_more", "+${alerts.len() - show_n} more", lbl_st)
+        }
+        v.space()
+        if has_err {
+            v.text("ka_err_hint", truncate_middle_label("Partial checks: ${s.kube_resources_error}", 48u64), lbl_st)
+        } else {
+            v.text("ka_hint", "Click alert to Explain & Verify", lbl_st)
+        }
+    }
+}
+
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let p = Palette.obsidian()
     let root_st = v.style(ui.Style { bg: .Some(p.bg) })
@@ -1277,7 +1434,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch: 'e' }, ui.Mods {}, .ToggleErrorsOnly)
         v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods {}, .ToggleLogOrder)
         v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods {}, .ToggleLogFollow)
+        v.key(ui.KeyIn.Char { ch: 'b' }, ui.Mods {}, .ToggleLogPrevious)
         v.key(ui.KeyIn.Char { ch: 'a' }, ui.Mods {}, .ToggleAutoRefresh)
+        v.key(ui.KeyIn.Char { ch: 'v' }, ui.Mods {}, .VerifySelected)
         v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods {}, .SetBottomTab(.Logs))
         v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods {}, .SetBottomTab(.Inspect))
         v.key(ui.KeyIn.Char { ch: '3' }, ui.Mods {}, if s.provider == ProviderKind.Kubernetes { .SetBottomTab(.Events) } else { .SetBottomTab(.Explain) })
@@ -1293,6 +1452,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
 
         v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             draw_topbar(s, p, visible.len(), mut v)
+            draw_kube_alerts_bar(s, p, mut v)
             match s.main_view {
                 .List => draw_table(s, p, visible, mut v),
                 .Topology => draw_topology(s, p, mut v),

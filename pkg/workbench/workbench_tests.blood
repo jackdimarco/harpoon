@@ -401,6 +401,7 @@ test "background IoWorker keeps UI non-blocking during slow stop, rejects stale 
                     session_gen: s.session_gen,
                     selection_gen: stale_gen,
                     workload_id: s.selected_id.clone(),
+                    previous: false,
                     logs: [],
                     logs_error: "",
                 })
@@ -747,5 +748,231 @@ test "GUI opens cleanly when Docker transport is unavailable and can switch to K
         assert s.provider == ProviderKind.Kubernetes
         assert s.connected
         assert s.all_workloads.len() == 5u64
+    }
+}
+
+test "GUI Previous logs toggle, clickable K8s Service/Deployment alerts, and VerifySelected work end-to-end" {
+    let clip = std.sync.Shared.new_mutex<str>("")
+    defer std.sync.Shared.release_mutex(move clip)
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip) } {
+        let s = State.load_scoped(true, .Kubernetes, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL, "")
+        assert s.connected
+        assert !s.kube_services.is_empty()
+        assert !s.kube_deployments.is_empty()
+
+        // ToggleLogPrevious fetches previous crashed container logs and disables Follow; Follow disables Previous.
+        s.selected_id = "production/checkout-api-7f9b8c-xk2p9"
+        let _ = update(mut s, .ToggleLogFollow, ui.Cmds.new<Msg>())
+        assert s.logs_follow
+        assert !s.logs_previous
+        let _ = update(mut s, .ToggleLogPrevious, ui.Cmds.new<Msg>())
+        assert s.logs_previous
+        assert !s.logs_follow
+        let has_prev_panic = for l in s.logs {
+            if l.text.contains("panic: migration lock") {
+                break true
+            }
+        } else {
+            false
+        }
+        assert has_prev_panic
+        let _ = update(mut s, .ToggleLogFollow, ui.Cmds.new<Msg>())
+        assert s.logs_follow
+        assert !s.logs_previous
+
+        // VerifySelected proves unhealthy pod is unsettled and healthy postgres-0 is settled.
+        let _ = update(mut s, .VerifySelected, ui.Cmds.new<Msg>())
+        assert s.bottom_tab == BottomTab.Explain
+        assert s.verify_settled == .Some(false)
+
+        s.selected_id = "production/postgres-0"
+        let _ = update(mut s, .VerifySelected, ui.Cmds.new<Msg>())
+        assert s.verify_settled == .Some(true)
+        assert s.verify_summary.contains("settled")
+
+        // Clickable Kubernetes alerts include broken Services and stalled Deployments.
+        let alerts = kube_alerts(s)
+        assert alerts.len() >= 2u64
+        let svc_ix: Option<u64> = .None
+        let dep_ix: Option<u64> = .None
+        for i in 0..alerts.len() {
+            if alerts[i].kind == ResourceFocusKind.Service && alerts[i].id == "payments/fraud-scoring" {
+                svc_ix = .Some(i)
+            }
+            if alerts[i].kind == ResourceFocusKind.Deployment && alerts[i].id == "production/checkout-api" {
+                dep_ix = .Some(i)
+            }
+        }
+        let si = match svc_ix {
+            .Some(v) => v,
+            .None => {
+                assert false
+                0u64
+            },
+        }
+        let di = match dep_ix {
+            .Some(v) => v,
+            .None => {
+                assert false
+                0u64
+            },
+        }
+
+        // Clicking broken Service alert focuses it in Explain, formats Service brief & kubectl describe, and Verify marks it unsettled.
+        let _ = update(mut s, .SelectKubeAlert(si), ui.Cmds.new<Msg>())
+        assert s.selected_resource == .Some(ResourceFocusKind.Service)
+        assert s.selected_resource_id == "payments/fraud-scoring"
+        assert s.bottom_tab == BottomTab.Explain
+        assert !s.findings.is_empty()
+        assert s.findings[0].code == "BROKEN_SERVICE_SELECTOR"
+        assert format_clipboard_brief(s).contains("svc/payments/fraud-scoring")
+        assert format_shell_handoff_cmd(s) == .Some("kubectl --context prod-us-east -n payments describe svc/fraud-scoring")
+        let _ = update(mut s, .VerifySelected, ui.Cmds.new<Msg>())
+        assert s.verify_settled == .Some(false)
+
+        // Clicking stalled Deployment alert focuses it in Explain, formats rollout status cmd, and Verify marks it unsettled.
+        let _ = update(mut s, .SelectKubeAlert(di), ui.Cmds.new<Msg>())
+        assert s.selected_resource == .Some(ResourceFocusKind.Deployment)
+        assert s.selected_resource_id == "production/checkout-api"
+        assert !s.findings.is_empty()
+        assert s.findings[0].code == "DEPLOYMENT_STALLED"
+        assert format_shell_handoff_cmd(s) == .Some("kubectl --context prod-us-east -n production rollout status deploy/checkout-api")
+        let _ = update(mut s, .VerifySelected, ui.Cmds.new<Msg>())
+        assert s.verify_settled == .Some(false)
+
+        // Render scene with active alerts bar and Verify card to confirm zero layout errors.
+        let scene = ui.Scene.open<Msg>(128, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+        // Selecting a workload clears resource focus and resets verify state.
+        let _ = update(mut s, .SelectWorkload(0u64), ui.Cmds.new<Msg>())
+        assert s.selected_resource is .None
+        assert s.verify_settled is .None
+
+        // Context switch clears verify, alert focus, and Prev toggle cleanly.
+        s.selected_id = "production/checkout-api-7f9b8c-xk2p9"
+        let _ = update(mut s, .ToggleLogPrevious, ui.Cmds.new<Msg>())
+        assert s.logs_previous
+        let _ = update(mut s, .SelectKubeAlert(si), ui.Cmds.new<Msg>())
+        let _ = update(mut s, .VerifySelected, ui.Cmds.new<Msg>())
+        assert s.verify_settled is .Some(_)
+        assert s.selected_resource is .Some(_)
+        let _ = update(mut s, .SwitchContext(1u64), ui.Cmds.new<Msg>())
+        assert !s.logs_previous
+        assert s.selected_resource is .None
+        assert s.verify_settled is .None
+
+        // Refresh preserves Prev logs when ToggleLogPrevious is active.
+        s.selected_id = "production/checkout-api-7f9b8c-xk2p9"
+        let _ = update(mut s, .ToggleLogPrevious, ui.Cmds.new<Msg>())
+        assert s.logs_previous
+        let _ = update(mut s, .Refresh, ui.Cmds.new<Msg>())
+        assert s.logs_previous
+        let still_prev = for l in s.logs {
+            if l.text.contains("panic: migration lock") {
+                break true
+            }
+        } else {
+            false
+        }
+        assert still_prev
+    }
+}
+
+test "async IoWorker keeps pod DetailsLoaded alive on SelectKubeAlert, preserves Prev on Refresh, and guards stale Verify" {
+    let clip = std.sync.Shared.new_mutex<str>("")
+    defer std.sync.Shared.release_mutex(move clip)
+    let req_ch = std.sync.Channel.new<WorkerReq>(32u64)
+    defer std.sync.Channel.release(move req_ch)
+    let resp_ch = std.sync.Channel.new<WorkerResp>(32u64)
+    defer std.sync.Channel.release(move resp_ch)
+    let worker_stop = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move worker_stop)
+
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), Clipboard.Memory(clip) } {
+        let s = State.load_scoped(true, .Kubernetes, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL, "")
+        provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+            scope {
+                let worker = fork {
+                    run_io_worker(req_ch, resp_ch, worker_stop)
+                }
+                defer {
+                    worker_stop.with { f => f.store(true, .Release) }
+                    let _ = req_ch.try_send(.Shutdown)
+                    req_ch.close()
+                    resp_ch.close()
+                    let _ = worker.join()
+                }
+                provide { IoWorker.Async(req_ch, resp_ch) } {
+                    // Blocker 4: SelectWorkload then immediately SelectKubeAlert before DetailsLoaded arrives must NOT drop DetailsLoaded.
+                    let _ = update(mut s, .SelectWorkload(1u64), ui.Cmds.new<Msg>())
+                    assert s.details_loading
+                    let _ = update(mut s, .SelectKubeAlert(0u64), ui.Cmds.new<Msg>())
+                    assert s.selected_resource is .Some(_)
+                    while s.in_flight_ops > 0u64 {
+                        match resp_ch.recv_timeout(2_000_000_000u64) {
+                            .Ok(item) => { let _ = resp_ch.send(move item) },
+                            .Err(_) => assert false,
+                        }
+                        let _ = update(mut s, .PollWorker, ui.Cmds.new<Msg>())
+                    }
+                    assert !s.details_loading
+                    assert s.selected_detail is .Some(_)
+
+                    // Blocker 2: ToggleLogPrevious then Refresh on async worker keeps previous logs.
+                    let _ = update(mut s, .SelectWorkload(1u64), ui.Cmds.new<Msg>())
+                    while s.in_flight_ops > 0u64 {
+                        match resp_ch.recv_timeout(2_000_000_000u64) {
+                            .Ok(item) => { let _ = resp_ch.send(move item) },
+                            .Err(_) => assert false,
+                        }
+                        let _ = update(mut s, .PollWorker, ui.Cmds.new<Msg>())
+                    }
+                    s.selected_id = "production/checkout-api-7f9b8c-xk2p9"
+                    let _ = update(mut s, .ToggleLogPrevious, ui.Cmds.new<Msg>())
+                    while s.in_flight_ops > 0u64 {
+                        match resp_ch.recv_timeout(2_000_000_000u64) {
+                            .Ok(item) => { let _ = resp_ch.send(move item) },
+                            .Err(_) => assert false,
+                        }
+                        let _ = update(mut s, .PollWorker, ui.Cmds.new<Msg>())
+                    }
+                    let _ = update(mut s, .Refresh, ui.Cmds.new<Msg>())
+                    while s.in_flight_ops > 0u64 {
+                        match resp_ch.recv_timeout(2_000_000_000u64) {
+                            .Ok(item) => { let _ = resp_ch.send(move item) },
+                            .Err(_) => assert false,
+                        }
+                        let _ = update(mut s, .PollWorker, ui.Cmds.new<Msg>())
+                    }
+                    assert s.logs_previous
+                    let has_prev = for l in s.logs {
+                        if l.text.contains("panic: migration lock") {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    assert has_prev
+
+                    // Stale Verified response with old verify_gen must NOT clear active verify_in_flight.
+                    let stale_vgen = s.verify_gen
+                    s.verify_gen += 1u64
+                    s.verify_in_flight = true
+                    s.in_flight_ops += 1u64
+                    let _ = resp_ch.send(.Verified {
+                        session_gen: s.session_gen,
+                        verify_gen: stale_vgen,
+                        target_id: s.selected_id.clone(),
+                        settled: true,
+                        summary: "stale",
+                    })
+                    let _ = update(mut s, .PollWorker, ui.Cmds.new<Msg>())
+                    assert s.verify_in_flight
+                    assert s.verify_settled is .None
+                }
+            }
+        }
     }
 }

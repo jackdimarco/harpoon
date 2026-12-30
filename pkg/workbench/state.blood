@@ -95,7 +95,7 @@ pub fn search_field_id() -> ui.Id {
 }
 
 pub fn log_search_field_id() -> ui.Id {
-    ui.key("root").child("main").child("bottom").child("tabbar").child("log_search_input")
+    ui.key("root").child("main").child("bottom").child("logbar").child("log_search_input")
 }
 
 pub struct State {
@@ -198,33 +198,33 @@ pub fn scoped_unhealthy_count(s: State) -> u64 {
     count
 }
 
-priv fn workload_matches_topo_service(s: State, workload_id: str, raw_query: str) -> bool {
+priv fn build_matching_topo_service_ids(s: State, raw_query: str) -> Map<str, bool> {
+    let matched: Map<str, bool> = std.Map.new()
     let q = domain.ascii_lower_str(raw_query.trim())
-    if q.is_empty() {
-        return false
+    if q.is_empty() || s.topology.nodes.is_empty() {
+        return move matched
     }
     for n in s.topology.nodes {
-        if n.workload_id == workload_id {
-            for svc in n.service_names {
-                if domain.ascii_lower_str(svc).contains(q) {
-                    return true
-                }
+        for svc in n.service_names {
+            if domain.ascii_lower_str(svc).contains(q) {
+                matched.insert(n.workload_id.clone(), true)
+                break
             }
-            return false
         }
     }
-    false
+    move matched
 }
 
 pub fn visible_workloads(s: State) -> Vec<domain.Workload> {
     let base = scoped_workloads(s)
+    let topo_svc_hits = build_matching_topo_service_ids(s, s.search_query)
     let filtered: Vec<domain.Workload> = []
     for w in base {
         if s.filter_mode == FilterMode.Unhealthy && !domain.is_workload_unhealthy(w) {
             continue
         }
         if !domain.workload_matches_query(w, s.search_query)
-            && !workload_matches_topo_service(s, w.id, s.search_query)
+            && topo_svc_hits.lookup(w.id) is .None
         {
             continue
         }
@@ -1625,13 +1625,14 @@ priv fn step_selection(mut s: State, mut cmds: ui.Cmds<Msg>, delta: i64)
     }
     let ordered_ids: Vec<str> = []
     if s.main_view == MainView.Topology && !s.topology.nodes.is_empty() {
+        let vis_set: Map<str, bool> = std.Map.new()
+        for w in visible {
+            vis_set.insert(w.id.clone(), true)
+        }
         let lane_ids = domain.topo_lane_order(s.topology)
         for id in lane_ids {
-            for w in visible {
-                if w.id == id {
-                    ordered_ids.push(id.clone())
-                    break
-                }
+            if vis_set.lookup(id) is .Some(_) {
+                ordered_ids.push(id.clone())
             }
         }
     }

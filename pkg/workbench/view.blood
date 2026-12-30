@@ -26,6 +26,140 @@ pub fn truncate_middle_label(s: str, max_bytes: u64) -> str {
     "${s[0..head_cut]}...${s[tail_start..s.len()]}"
 }
 
+priv fn floor_utf8(s: str, idx: u64) -> u64 {
+    let i = if idx > s.len() { s.len() } else { idx }
+    while i > 0u64 && (s.byte(i) & 0xc0u8) == 0x80u8 {
+        i -= 1u64
+    }
+    i
+}
+
+priv fn ceil_utf8(s: str, idx: u64) -> u64 {
+    let i = if idx > s.len() { s.len() } else { idx }
+    while i < s.len() && (s.byte(i) & 0xc0u8) == 0x80u8 {
+        i += 1u64
+    }
+    i
+}
+
+priv fn first_diff_byte(a: str, b: str) -> u64 {
+    let lim = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..lim {
+        if a.byte(i) != b.byte(i) {
+            return i
+        }
+    }
+    lim
+}
+
+priv fn disambiguate_container_labels(containers: [str], max_bytes: u64) -> Vec<str> {
+    let labels: Vec<str> = []
+    for c in containers {
+        labels.push(truncate_middle_label(c, max_bytes))
+    }
+    let has_dup = for i in 0..labels.len() {
+        let dup = for j in (i + 1u64)..labels.len() {
+            if labels[i] == labels[j] && containers[i] != containers[j] {
+                break true
+            }
+        } else {
+            false
+        }
+        if dup {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_dup {
+        return move labels
+    }
+    let out: Vec<str> = []
+    for i in 0..containers.len() {
+        let c = containers[i]
+        let base = labels[i]
+        let collides = for j in 0..containers.len() {
+            if i != j && labels[j] == base && containers[j] != c {
+                break true
+            }
+        } else {
+            false
+        }
+        if !collides {
+            out.push(base.clone())
+            continue
+        }
+        // Find the earliest byte where this container differs from a colliding sibling and window around it.
+        let diff_pos = c.len()
+        for j in 0..containers.len() {
+            if i != j && labels[j] == base && containers[j] != c {
+                let d = first_diff_byte(c, containers[j])
+                if d < diff_pos {
+                    diff_pos = d
+                }
+            }
+        }
+        let body = if max_bytes > 6u64 { max_bytes - 6u64 } else { 4u64 }
+        let start = if diff_pos > 2u64 { ceil_utf8(c, diff_pos - 2u64) } else { 0u64 }
+        let end = floor_utf8(c, start + body)
+        if end <= start {
+            end = floor_utf8(c, c.len())
+        }
+        let prefix = if start > 0u64 { "..." } else { "" }
+        let suffix = if end < c.len() { "..." } else { "" }
+        let cand = "$prefix${c[start..end]}$suffix"
+        out.push(cand)
+    }
+    // Final guarantee: if any pair still collides (e.g. tiny max_bytes), prefix with 1-based index.
+    let final_out: Vec<str> = []
+    for i in 0..out.len() {
+        let dup = for j in 0..out.len() {
+            if i != j && out[i] == out[j] && containers[i] != containers[j] {
+                break true
+            }
+        } else {
+            false
+        }
+        if dup {
+            let idx_prefix = "${i + 1u64}:"
+            let rem = if max_bytes > idx_prefix.len() { max_bytes - idx_prefix.len() } else { 2u64 }
+            final_out.push("$idx_prefix${truncate_middle_label(out[i], rem)}")
+        } else {
+            final_out.push(out[i].clone())
+        }
+    }
+    move final_out
+}
+
+priv fn format_active_target_label(
+    is_k8s: bool,
+    on_logs_tab: bool,
+    w: domain.Workload,
+    selected_container: str,
+) -> str {
+    if !is_k8s {
+        return truncate_middle_label("${w.name} (${w.short_id})", 42u64)
+    }
+    let active_c = if !selected_container.is_empty() { selected_container.clone() } else { w.primary_container.clone() }
+    if !on_logs_tab || active_c.is_empty() {
+        return truncate_middle_label(w.id, 42u64)
+    }
+    let ctr_lbl = if w.containers.len() > 1u64 {
+        let dis = disambiguate_container_labels(w.containers, 22u64)
+        let matched = truncate_middle_label(active_c, 22u64)
+        for i in 0..w.containers.len() {
+            if w.containers[i] == active_c {
+                matched = dis[i].clone()
+                break
+            }
+        }
+        matched
+    } else {
+        truncate_middle_label(active_c, 22u64)
+    }
+    "${truncate_middle_label(w.id, 22u64)} [$ctr_lbl]"
+}
+
 priv fn status_dot_color(p: Palette, w: domain.Workload) -> ui.Color {
     if domain.is_workload_unhealthy(w) {
         return p.danger
@@ -305,7 +439,7 @@ priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
                 })
                 v.row_at("stack", i, ui.Box { h: .Hug, align: .Center, gap: 6.0, style: row_st }) { mut v =>
                     v.on_click(.SelectStack(i))
-                    v.text("name", st.name, lbl_st)
+                    v.text("name", truncate_middle_label(st.name, 16u64), lbl_st)
                     v.space()
                     v.text("ratio", "${st.running_count}/${st.workloads.len()}", mono_muted)
                     if st.unhealthy_count > 0 {
@@ -516,7 +650,7 @@ priv fn draw_topbar(s: State, p: Palette, visible_count: u64, mut v: ui.View<Msg
     v.row("topbar", ui.Box { h: .Hug, align: .Center, gap: 6.0, style: bar_st }) { mut v =>
         v.col("head", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
             v.row("line", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                v.text("title", heading, title_st)
+                v.text("title", truncate_middle_label(heading, 20u64), title_st)
                 ui.kit.badge(mut v, "mode", mode_lbl, mode_tone, .Dark)
                 if s.in_flight_ops > 0u64 && !s.busy_label.is_empty() {
                     ui.kit.badge(mut v, "busy", s.busy_label, .Neutral, .Dark)
@@ -662,8 +796,8 @@ priv fn draw_table(s: State, p: Palette, visible: [domain.Workload], mut v: ui.V
                             } else {
                                 w.short_id.clone()
                             }
-                            v.text("name", w.name, name_st)
-                            v.text("id", sub_id, mono_sub)
+                            v.text("name", truncate_middle_label(w.name, 30u64), name_st)
+                            v.text("id", truncate_middle_label(sub_id, 28u64), mono_sub)
                         }
                         v.row("st_wrap", ui.Box { w: .Fixed { pt: 102.0 }, h: .Hug, align: .Center }) { mut v =>
                             draw_status_badge(p, mut v, "badge", badge_txt, badge_tone)
@@ -682,10 +816,10 @@ priv fn draw_table(s: State, p: Palette, visible: [domain.Workload], mut v: ui.V
                             }
                         }
                         v.row("p_wrap", ui.Box { w: .Fixed { pt: 155.0 }, h: .Hug, align: .Center }) { mut v =>
-                            v.text("ports", domain.format_ports_compact(w.ports), mono_val)
+                            v.text("ports", truncate_middle_label(domain.format_ports_compact(w.ports), 22u64), mono_val)
                         }
                         v.space()
-                        v.text("image", w.image, img_st)
+                        v.text("image", truncate_middle_label(w.image, 36u64), img_st)
                     }
                 }
             }
@@ -742,13 +876,19 @@ priv fn draw_bottom_pane(s: State, p: Palette, mut v: ui.View<Msg>) {
         focus_for: log_search_field_id(),
     })
     let log_search_spec = ui.FieldSpec {
-        w: ui.Sizing.Fixed { pt: 118.0 },
+        w: ui.Sizing.Fixed { pt: 170.0 },
         h: ui.Sizing.Fixed { pt: 26.0 },
         style: log_search_st,
     }
+    let logbar_st = v.style(ui.Style {
+        bg: .Some(p.bg),
+        border: .Some(p.border),
+        border_w: 1.0,
+        pad: ui.Insets.xy(14.0, 5.0),
+    })
 
     v.col("bottom", ui.Box { h: .Fixed { pt: 300.0 }, style: pane_st }) { mut v =>
-        v.row("tabbar", ui.Box { h: .Hug, gap: 6.0, align: .Center, style: tabbar_st }) { mut v =>
+        v.row("tabbar", ui.Box { h: .Hug, gap: 8.0, align: .Center, style: tabbar_st }) { mut v =>
             v.row("seg_tabs", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: seg_st }) { mut v =>
                 draw_seg_item(p, mut v, "tab_logs", "Logs (${shown_logs.len()})", s.bottom_tab == BottomTab.Logs, .SetBottomTab(.Logs))
                 draw_seg_item(p, mut v, "tab_inspect", "Inspect", s.bottom_tab == BottomTab.Inspect, .SetBottomTab(.Inspect))
@@ -758,7 +898,20 @@ priv fn draw_bottom_pane(s: State, p: Palette, mut v: ui.View<Msg>) {
                 draw_seg_item(p, mut v, "tab_explain", explain_lbl, s.bottom_tab == BottomTab.Explain, .SetBottomTab(.Explain))
             }
 
-            if s.bottom_tab == BottomTab.Logs {
+            v.space()
+            if selected_workload(s) is .Some(w) {
+                let tag = format_active_target_label(
+                    s.provider == ProviderKind.Kubernetes,
+                    s.bottom_tab == BottomTab.Logs,
+                    w,
+                    s.selected_container,
+                )
+                v.text("active_name", tag, sel_mono)
+            }
+        }
+
+        if s.bottom_tab == BottomTab.Logs {
+            v.row("logbar", ui.Box { h: .Hug, gap: 6.0, align: .Center, style: logbar_st }) { mut v =>
                 let err_btn_kind = if s.errors_only { BtnKind.Danger } else { BtnKind.Secondary }
                 draw_btn(p, mut v, "btn_err_only", if s.errors_only { "Errors only: ON" } else { "Errors only" }, err_btn_kind, false, .ToggleErrorsOnly)
                 draw_btn(p, mut v, "btn_order", if s.logs_newest_first { "Newest first" } else { "Oldest first" }, .Secondary, false, .ToggleLogOrder)
@@ -786,46 +939,33 @@ priv fn draw_bottom_pane(s: State, p: Palette, mut v: ui.View<Msg>) {
                 if !s.log_query.is_empty() {
                     draw_btn(p, mut v, "btn_clear_log_q", "Clear", .Ghost, false, .ClearLogSearch)
                 }
-            }
 
-            if s.provider == ProviderKind.Kubernetes && s.bottom_tab == BottomTab.Logs {
-                if selected_workload(s) is .Some(w) && w.containers.len() > 1u64 {
-                    let max_pills = if w.containers.len() > 3u64 { 3u64 } else { w.containers.len() }
-                    let active_ix: u64 = 0u64
-                    for ci in 0..w.containers.len() {
-                        if w.containers[ci] == s.selected_container {
-                            active_ix = ci
-                            break
+                if s.provider == ProviderKind.Kubernetes {
+                    if selected_workload(s) is .Some(w) && w.containers.len() > 1u64 {
+                        let max_pills = if w.containers.len() > 3u64 { 3u64 } else { w.containers.len() }
+                        let active_ix: u64 = 0u64
+                        for ci in 0..w.containers.len() {
+                            if w.containers[ci] == s.selected_container {
+                                active_ix = ci
+                                break
+                            }
                         }
-                    }
-                    let next_ix = (active_ix + 1u64) % w.containers.len()
-                    v.row("seg_containers", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: seg_st }) { mut v =>
-                        for ci in 0..max_pills {
-                            let cname = w.containers[ci]
-                            let active = cname == s.selected_container
-                            draw_seg_item(p, mut v, "ctr_$ci", cname, active, .SelectContainer(ci))
-                        }
-                        if w.containers.len() > max_pills {
-                            let more_n = w.containers.len() - max_pills
-                            draw_seg_item(p, mut v, "ctr_next", "+$more_n", active_ix >= max_pills, .SelectContainer(next_ix))
+                        let next_ix = (active_ix + 1u64) % w.containers.len()
+                        let pill_labels = disambiguate_container_labels(w.containers, 16u64)
+                        v.space()
+                        v.row("seg_containers", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: seg_st }) { mut v =>
+                            for ci in 0..max_pills {
+                                let cname = w.containers[ci]
+                                let active = cname == s.selected_container
+                                draw_seg_item(p, mut v, "ctr_$ci", pill_labels[ci], active, .SelectContainer(ci))
+                            }
+                            if w.containers.len() > max_pills {
+                                let more_n = w.containers.len() - max_pills
+                                draw_seg_item(p, mut v, "ctr_next", "+$more_n", active_ix >= max_pills, .SelectContainer(next_ix))
+                            }
                         }
                     }
                 }
-            }
-
-            v.space()
-            if selected_workload(s) is .Some(w) {
-                let active_c = if !s.selected_container.is_empty() { s.selected_container.clone() } else { w.primary_container.clone() }
-                let tag = if s.provider == ProviderKind.Kubernetes {
-                    if s.bottom_tab == BottomTab.Logs && !active_c.is_empty() {
-                        "${w.id} [$active_c]"
-                    } else {
-                        w.id.clone()
-                    }
-                } else {
-                    "${w.name} (${w.short_id})"
-                }
-                v.text("active_name", truncate_middle_label(tag, 32u64), sel_mono)
             }
         }
 
@@ -1455,11 +1595,11 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             draw_kube_alerts_bar(s, p, mut v)
             match s.main_view {
                 .List => draw_table(s, p, visible, mut v),
-                .Topology => draw_topology(s, p, mut v),
+                .Topology => draw_topology(s, p, visible, mut v),
             }
             draw_bottom_pane(s, p, mut v)
             v.row("statusbar", ui.Box { h: .Hug, align: .Center, style: footer_st }) { mut v =>
-                v.text("status", s.status_banner, footer_txt)
+                v.text("status", truncate_middle_label(s.status_banner, 84u64), footer_txt)
                 v.space()
                 v.text("mcp", "MCP: read-only, env keys only (harpoon mcp)", footer_txt)
             }

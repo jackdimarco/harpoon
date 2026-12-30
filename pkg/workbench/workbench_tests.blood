@@ -179,7 +179,7 @@ test "Kubernetes Events tab, multi-container switcher, log order, and generation
             assert w.name == "checkout-api-7f9b8c-xk2p9"
             assert w.containers.len() == 2u64
         }
-        let init_btn = ui.key("root").child("main").child("bottom").child("tabbar").child("seg_containers").child("ctr_0")
+        let init_btn = ui.key("root").child("main").child("bottom").child("logbar").child("seg_containers").child("ctr_0")
         scene.input_with(mut s, .Activate { id: init_btn }, draw, update)
         assert s.selected_container == "db-migrate"
         assert !s.logs.is_empty()
@@ -975,4 +975,91 @@ test "async IoWorker keeps pod DetailsLoaded alive on SelectKubeAlert, preserves
             }
         }
     }
+}
+
+test "O(N + E) topology wire precomputation scales to 500 nodes and keeps port offsets bounded" {
+    let layout_map: Map<str, NodeLayout> = std.Map.new()
+    let edges: Vec<domain.TopoEdge> = []
+    layout_map.insert("ns/db-0", NodeLayout { node_ix: 0u64, col: 2u64, row: 0u64, x: 740.0, y: 80.0 })
+    for i in 0u64..500u64 {
+        let id = "ns/app-$i"
+        layout_map.insert(id.clone(), NodeLayout {
+            node_ix: i + 1u64,
+            col: 1u64,
+            row: i,
+            x: 380.0,
+            y: 80.0 + i.to_f32() * 98.0,
+        })
+        edges.push(domain.TopoEdge {
+            from_id: move id,
+            to_id: "ns/db-0",
+            kind: .Dependency,
+            label: "DB_HOST",
+            unhealthy: i % 10u64 == 0u64,
+        })
+    }
+    let wires = build_wire_specs("ns/db-0", edges, layout_map)
+    assert wires.len() == 500u64
+    for w in wires {
+        assert w.touches_sel
+        assert w.src_off == 0.0
+        assert w.dst_off >= -26.5 && w.dst_off <= 26.5
+    }
+    // Symmetric ordering: first incoming edge has smallest y (topmost), last has largest y (bottommost).
+    assert wires[0].dst_off < wires[499].dst_off
+
+    // Verify narrow (1040x720) and wide (1600x960) responsive layout steps cleanly with long names.
+    let clip = std.sync.Shared.new_mutex<str>("")
+    defer std.sync.Shared.release_mutex(move clip)
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip) } {
+        let s = State.load_scoped(true, .Kubernetes, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL, "")
+        let narrow = ui.Scene.open<Msg>(128, 1040.0, 720.0)
+        let sh1 = ui.FakeShell {}
+        let _ = narrow.step_with(s, mut sh1, ui.OutlineText {}, draw)
+        let wide = ui.Scene.open<Msg>(128, 1600.0, 960.0)
+        let sh2 = ui.FakeShell {}
+        let _ = wide.step_with(s, mut sh2, ui.OutlineText {}, draw)
+    }
+
+    // Colliding long container names with identical prefix & suffix must stay visually distinct in both pills and active target label.
+    let ctrs: Vec<str> = [
+        "otel-traces-opentelemetry-collector-sidecar",
+        "otel-metrics-opentelemetry-collector-sidecar",
+    ]
+    let pills = disambiguate_container_labels(ctrs, 16u64)
+    assert pills.len() == 2u64
+    assert pills[0] != pills[1]
+    assert pills[0].contains("traces")
+    assert pills[1].contains("metrics")
+
+    let dummy_pod = domain.Workload {
+        id: "observability/collector-daemonset-7f9b8c-xk2p9",
+        short_id: "collector",
+        name: "collector-daemonset-7f9b8c-xk2p9",
+        image: "otel/collector:1",
+        stack: .Some("observability"),
+        service_name: .None,
+        state: .Running,
+        health: .Healthy,
+        status_text: "Running",
+        created_unix: 0i64,
+        ports: [],
+        networks: [],
+        containers: ctrs,
+        primary_container: "otel-traces-opentelemetry-collector-sidecar",
+        ready_containers: 2u64,
+        total_containers: 2u64,
+        restart_count: .Some(0u64),
+        managed_by: .None,
+        uid: "",
+        exit_code: .None,
+        oom_killed: false,
+        endpoint_ready: true,
+        labels: [],
+    }
+    let lbl_a = format_active_target_label(true, true, dummy_pod, "otel-traces-opentelemetry-collector-sidecar")
+    let lbl_b = format_active_target_label(true, true, dummy_pod, "otel-metrics-opentelemetry-collector-sidecar")
+    assert lbl_a != lbl_b
+    assert lbl_a.contains("otel-t")
+    assert lbl_b.contains("otel-m")
 }

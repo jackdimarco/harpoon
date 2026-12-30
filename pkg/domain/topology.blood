@@ -29,6 +29,8 @@ pub struct TopoNode {
     pub total_containers: u64,
     pub restart_count: Option<u64>,
     pub is_unhealthy: bool,
+    pub rollout_label: str = "",
+    pub service_names: Vec<str> = [],
 }
 
 @derive(Eq, Show, std.Json)
@@ -38,12 +40,15 @@ pub struct TopoEdge {
     pub kind: TopoEdgeKind,
     pub label: str,
     pub unhealthy: bool,
+    pub via_service: bool = false,
 }
 
 @derive(Eq, Show, std.Json)
 pub struct TopologyGraph {
     pub nodes: Vec<TopoNode>,
     pub edges: Vec<TopoEdge>,
+    pub broken_services: Vec<ServiceSummary> = [],
+    pub deployments: Vec<DeploymentSummary> = [],
 }
 
 priv fn ascii_lower(s: str) -> str {
@@ -222,20 +227,80 @@ priv fn extract_host_from_env(key: str, raw_val: str) -> Option<str> {
     .None
 }
 
+priv const MAX_TOPO_EDGES: u64 = 2000u64
+
+priv fn split_dot_labels(host: str) -> Vec<str> {
+    let trimmed = if host.ends_with(".") && host.len() > 1u64 {
+        host[0..host.len() - 1u64].clone()
+    } else {
+        host.clone()
+    }
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) == '.' {
+            out.push(trimmed[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    out.push(trimmed[start..trimmed.len()].clone())
+    move out
+}
+
 priv fn split_kube_dns_host(host: str) -> Option<(str, str)> {
-    let svc_idx = try host.find(".svc")
-    match svc_idx {
-        .Ok(pos) if pos > 0 => {
-            let prefix = host[0..pos].clone()
-            let dot = try prefix.find(".")
-            match dot {
-                .Ok(d) if d > 0 && d + 1 < prefix.len() => {
-                    .Some((prefix[0..d].clone(), prefix[d + 1..prefix.len()].clone()))
-                },
-                _ => .None,
+    let parts = split_dot_labels(host)
+    if parts.len() >= 3u64 && parts[2] == "svc" && !parts[0].is_empty() && !parts[1].is_empty() {
+        return .Some((parts[0].clone(), parts[1].clone()))
+    }
+    .None
+}
+
+priv fn split_short_kube_dns(host: str) -> Option<(str, str)> {
+    let parts = split_dot_labels(host)
+    if parts.len() == 2u64 && !parts[0].is_empty() && !parts[1].is_empty() {
+        return .Some((parts[0].clone(), parts[1].clone()))
+    }
+    .None
+}
+
+priv fn record_topo_edge(
+    mut edges: Vec<TopoEdge>,
+    mut edge_idx_by_pair: Map<str, u64>,
+    from_id: str,
+    to_id: str,
+    label: str,
+    unhealthy: bool,
+    via_service: bool,
+) {
+    let edge_key = "$from_id->$to_id"
+    match edge_idx_by_pair.lookup(edge_key) {
+        .Some(eix) => {
+            if via_service && !edges[eix].via_service {
+                edges[eix] = TopoEdge {
+                    from_id: from_id.clone(),
+                    to_id: to_id.clone(),
+                    kind: .Dependency,
+                    label: label.clone(),
+                    unhealthy,
+                    via_service: true,
+                }
             }
         },
-        _ => .None,
+        .None => {
+            if edges.len() >= MAX_TOPO_EDGES {
+                return
+            }
+            let eix = edges.len()
+            edge_idx_by_pair.insert(edge_key, eix)
+            edges.push(TopoEdge {
+                from_id: from_id.clone(),
+                to_id: to_id.clone(),
+                kind: .Dependency,
+                label: label.clone(),
+                unhealthy,
+                via_service,
+            })
+        },
     }
 }
 
@@ -309,6 +374,73 @@ pub fn topo_lane_order(g: TopologyGraph) -> Vec<str> {
 }
 
 pub fn build_topology(details: [WorkloadDetail]) -> TopologyGraph {
+    build_kube_topology(details, [], [])
+}
+
+pub fn build_kube_topology(
+    details: [WorkloadDetail],
+    services: [ServiceSummary],
+    deployments: [DeploymentSummary],
+) -> TopologyGraph {
+    let workloads: Vec<Workload> = []
+    for d in details {
+        workloads.push(d.workload.clone())
+    }
+    let resolved_services = resolve_services_against_pods_and_deployments(services, workloads, deployments)
+    let label_index = build_pod_label_index(workloads)
+
+    // Ground-truth Service lookup: "ns_low|svc_name_low" -> matched pod indices.
+    // Every Service (including selectorless / ExternalName) is registered so known Services never fall through to unrelated local pods.
+    let svc_target_map: Map<str, u64> = std.Map.new()
+    let svc_target_buckets: Vec<Vec<u64>> = []
+    let svc_names_by_pod: Vec<Vec<str>> = []
+    let rollout_by_pod: Vec<str> = []
+    for _ in 0..details.len() {
+        svc_names_by_pod.push([])
+        rollout_by_pod.push("")
+    }
+
+    let broken_services: Vec<ServiceSummary> = []
+    for svc in resolved_services {
+        if svc.is_broken {
+            broken_services.push(svc.clone())
+        }
+        let skey = "${ascii_lower(svc.ns)}|${ascii_lower(svc.name)}"
+        if !svc.has_selector {
+            let empty_bucket: Vec<u64> = []
+            let bix = svc_target_buckets.len()
+            svc_target_buckets.push(move empty_bucket)
+            svc_target_map.insert(skey, bix)
+            continue
+        }
+        let matched = match_selector_indices(label_index, workloads, svc.ns, svc.selector)
+        let bix = svc_target_buckets.len()
+        svc_target_buckets.push(matched.clone())
+        svc_target_map.insert(skey, bix)
+        for pidx in matched {
+            if !svc_names_by_pod[pidx].contains(svc.name) {
+                svc_names_by_pod[pidx].push(svc.name.clone())
+            }
+        }
+    }
+
+    for dep in deployments {
+        if dep.selector.is_empty() || dep.has_match_expressions {
+            continue
+        }
+        let matched = match_selector_indices(label_index, workloads, dep.ns, dep.selector)
+        let lbl = if dep.rollout_status == "Stalled" {
+            "${dep.ready_replicas}/${dep.desired_replicas} stalled"
+        } else {
+            "${dep.ready_replicas}/${dep.desired_replicas} ready"
+        }
+        for pidx in matched {
+            if rollout_by_pod[pidx].is_empty() {
+                rollout_by_pod[pidx] = lbl.clone()
+            }
+        }
+    }
+
     let nodes: Vec<TopoNode> = []
     let stack_map: Map<str, u64> = std.Map.new()
     let stack_buckets: Vec<Vec<u64>> = []
@@ -360,12 +492,14 @@ pub fn build_topology(details: [WorkloadDetail]) -> TopologyGraph {
                 .None => .Some(d.restart_count),
             },
             is_unhealthy: is_workload_unhealthy(w),
+            rollout_label: rollout_by_pod[idx].clone(),
+            service_names: svc_names_by_pod[idx].clone(),
         })
     }
     nodes.sort_by { a, b => a.name.cmp(b.name) }
 
     let edges: Vec<TopoEdge> = []
-    let seen_edges: Map<str, bool> = std.Map.new()
+    let edge_idx_by_pair: Map<str, u64> = std.Map.new()
 
     for src in details {
         let src_w = src.workload
@@ -376,70 +510,122 @@ pub fn build_topology(details: [WorkloadDetail]) -> TopologyGraph {
                 match kube_target {
                     .Some((svc_name, target_ns)) => {
                         let skey = "$target_ns|$svc_name"
-                        if stack_map.lookup(skey) is .Some(bix) {
+                        // Prefer ground-truth Kubernetes Service selector match before heuristic pod name lookup.
+                        if svc_target_map.lookup(skey) is .Some(sbix) {
+                            for dst_idx in svc_target_buckets[sbix] {
+                                let dst_w = details[dst_idx].workload
+                                if src_w.id == dst_w.id {
+                                    continue
+                                }
+                                record_topo_edge(
+                                    mut edges,
+                                    mut edge_idx_by_pair,
+                                    src_w.id,
+                                    dst_w.id,
+                                    "svc:$svc_name ($key)",
+                                    is_workload_unhealthy(dst_w) || !dst_w.endpoint_ready,
+                                    true,
+                                )
+                            }
+                        } else if stack_map.lookup(skey) is .Some(bix) {
                             for dst_idx in stack_buckets[bix] {
                                 let dst_w = details[dst_idx].workload
                                 if src_w.id == dst_w.id {
                                     continue
                                 }
-                                let edge_key = "${src_w.id}->${dst_w.id}"
-                                if seen_edges.lookup(edge_key) is .None {
-                                    seen_edges.insert(edge_key, true)
-                                    edges.push(TopoEdge {
-                                        from_id: src_w.id.clone(),
-                                        to_id: dst_w.id.clone(),
-                                        kind: .Dependency,
-                                        label: key.clone(),
-                                        unhealthy: is_workload_unhealthy(dst_w),
-                                    })
-                                }
+                                record_topo_edge(
+                                    mut edges,
+                                    mut edge_idx_by_pair,
+                                    src_w.id,
+                                    dst_w.id,
+                                    key,
+                                    is_workload_unhealthy(dst_w) || !dst_w.endpoint_ready,
+                                    false,
+                                )
                             }
                         }
                     },
                     .None => {
-                        if src_w.stack is .Some(st) && !st.is_empty() {
+                        let matched_via_svc = false
+                        if split_short_kube_dns(host) is .Some((short_svc, short_ns)) {
+                            let skey = "$short_ns|$short_svc"
+                            if svc_target_map.lookup(skey) is .Some(sbix) {
+                                matched_via_svc = true
+                                for dst_idx in svc_target_buckets[sbix] {
+                                    let dst_w = details[dst_idx].workload
+                                    if src_w.id == dst_w.id {
+                                        continue
+                                    }
+                                    record_topo_edge(
+                                        mut edges,
+                                        mut edge_idx_by_pair,
+                                        src_w.id,
+                                        dst_w.id,
+                                        "svc:$short_svc ($key)",
+                                        is_workload_unhealthy(dst_w) || !dst_w.endpoint_ready,
+                                        true,
+                                    )
+                                }
+                            }
+                        }
+                        if !matched_via_svc && src_w.stack is .Some(st) && !st.is_empty() {
                             let skey = "${ascii_lower(st)}|$host"
-                            if stack_map.lookup(skey) is .Some(bix) {
+                            if svc_target_map.lookup(skey) is .Some(sbix) {
+                                matched_via_svc = true
+                                for dst_idx in svc_target_buckets[sbix] {
+                                    let dst_w = details[dst_idx].workload
+                                    if src_w.id == dst_w.id {
+                                        continue
+                                    }
+                                    record_topo_edge(
+                                        mut edges,
+                                        mut edge_idx_by_pair,
+                                        src_w.id,
+                                        dst_w.id,
+                                        "svc:$host ($key)",
+                                        is_workload_unhealthy(dst_w) || !dst_w.endpoint_ready,
+                                        true,
+                                    )
+                                }
+                            } else if stack_map.lookup(skey) is .Some(bix) {
                                 for dst_idx in stack_buckets[bix] {
                                     let dst_w = details[dst_idx].workload
                                     if src_w.id == dst_w.id {
                                         continue
                                     }
-                                    let edge_key = "${src_w.id}->${dst_w.id}"
-                                    if seen_edges.lookup(edge_key) is .None {
-                                        seen_edges.insert(edge_key, true)
-                                        edges.push(TopoEdge {
-                                            from_id: src_w.id.clone(),
-                                            to_id: dst_w.id.clone(),
-                                            kind: .Dependency,
-                                            label: key.clone(),
-                                            unhealthy: is_workload_unhealthy(dst_w),
-                                        })
-                                    }
+                                    record_topo_edge(
+                                        mut edges,
+                                        mut edge_idx_by_pair,
+                                        src_w.id,
+                                        dst_w.id,
+                                        key,
+                                        is_workload_unhealthy(dst_w) || !dst_w.endpoint_ready,
+                                        false,
+                                    )
                                 }
                             }
                         }
-                        for net in src_w.networks {
-                            if net.is_node_placement || net.network_name.is_empty() || net.network_name == "bridge" {
-                                continue
-                            }
-                            let nkey = "${ascii_lower(net.network_name)}|$host"
-                            if net_map.lookup(nkey) is .Some(bix) {
-                                for dst_idx in net_buckets[bix] {
-                                    let dst_w = details[dst_idx].workload
-                                    if src_w.id == dst_w.id {
-                                        continue
-                                    }
-                                    let edge_key = "${src_w.id}->${dst_w.id}"
-                                    if seen_edges.lookup(edge_key) is .None {
-                                        seen_edges.insert(edge_key, true)
-                                        edges.push(TopoEdge {
-                                            from_id: src_w.id.clone(),
-                                            to_id: dst_w.id.clone(),
-                                            kind: .Dependency,
-                                            label: key.clone(),
-                                            unhealthy: is_workload_unhealthy(dst_w),
-                                        })
+                        if !matched_via_svc {
+                            for net in src_w.networks {
+                                if net.is_node_placement || net.network_name.is_empty() || net.network_name == "bridge" {
+                                    continue
+                                }
+                                let nkey = "${ascii_lower(net.network_name)}|$host"
+                                if net_map.lookup(nkey) is .Some(bix) {
+                                    for dst_idx in net_buckets[bix] {
+                                        let dst_w = details[dst_idx].workload
+                                        if src_w.id == dst_w.id {
+                                            continue
+                                        }
+                                        record_topo_edge(
+                                            mut edges,
+                                            mut edge_idx_by_pair,
+                                            src_w.id,
+                                            dst_w.id,
+                                            key,
+                                            is_workload_unhealthy(dst_w) || !dst_w.endpoint_ready,
+                                            false,
+                                        )
                                     }
                                 }
                             }
@@ -450,8 +636,17 @@ pub fn build_topology(details: [WorkloadDetail]) -> TopologyGraph {
         }
     }
 
+    let sorted_deployments: Vec<DeploymentSummary> = []
+    for dep in deployments {
+        sorted_deployments.push(dep.clone())
+    }
+    sorted_deployments.sort_by { a, b => a.id.cmp(b.id) }
+    broken_services.sort_by { a, b => a.id.cmp(b.id) }
+
     TopologyGraph {
         nodes: move nodes,
         edges: move edges,
+        broken_services: move broken_services,
+        deployments: move sorted_deployments,
     }
 }

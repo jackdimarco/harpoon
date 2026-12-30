@@ -17,6 +17,7 @@ priv struct RawMetadata {
     pub name: str = "",
     @std.Json(rename: "namespace") pub ns: str = "default",
     pub uid: str = "",
+    @std.Json(rename: "deletionTimestamp") pub deletion_timestamp: Option<str> = .None,
     pub labels: Option<Map<str, str>> = .None,
     @std.Json(rename: "ownerReferences") pub owner_references: Option<Vec<RawOwnerRef>> = .None,
 }
@@ -113,10 +114,17 @@ priv struct RawContainerStatus {
 }
 
 @derive(std.Json)
+priv struct RawPodCondition {
+    @std.Json(rename: "type") pub cond_type: Option<str> = .None,
+    pub status: Option<str> = .None,
+}
+
+@derive(std.Json)
 priv struct RawPodStatus {
     pub phase: str = "",
     @std.Json(rename: "podIP") pub pod_ip: str = "",
     @std.Json(rename: "startTime") pub start_time: str = "",
+    pub conditions: Option<Vec<RawPodCondition>> = .None,
     @std.Json(rename: "initContainerStatuses") pub init_container_statuses: Option<Vec<RawContainerStatus>> = .None,
     @std.Json(rename: "containerStatuses") pub container_statuses: Option<Vec<RawContainerStatus>> = .None,
 }
@@ -376,6 +384,26 @@ priv fn pod_managed_by(meta: RawMetadata) -> Option<str> {
     .None
 }
 
+priv fn pod_is_endpoint_ready(pod: RawPod, eval: PodSummaryEval) -> bool {
+    if pod.metadata.deletion_timestamp is .Some(ts) && !ts.is_empty() {
+        return false
+    }
+    if pod.status.phase != "Running" || eval.state != domain.WorkloadState.Running {
+        return false
+    }
+    if eval.total_count == 0u64 || eval.ready_count < eval.total_count {
+        return false
+    }
+    if pod.status.conditions is .Some(conds) {
+        for c in conds {
+            if (c.cond_type.clone() ?? "") == "Ready" {
+                return (c.status.clone() ?? "") == "True"
+            }
+        }
+    }
+    true
+}
+
 priv fn pod_to_workload(pod: RawPod) -> domain.Workload {
     let ns = if pod.metadata.ns.is_empty() { "default" } else { pod.metadata.ns.clone() }
     let name = pod.metadata.name.clone()
@@ -410,6 +438,19 @@ priv fn pod_to_workload(pod: RawPod) -> domain.Workload {
             .None => lbls.lookup("app.kubernetes.io/name"),
         },
         .None => .None,
+    }
+    let labels: Vec<domain.LabelEntry> = []
+    if pod.metadata.labels is .Some(lbls) {
+        let lkeys: Vec<str> = []
+        for k in lbls.keys_view() {
+            lkeys.push(k.clone())
+        }
+        lkeys.sort_by { a, b => a.cmp(b) }
+        for k in lkeys {
+            if lbls.lookup(k) is .Some(v) {
+                labels.push(domain.LabelEntry { key: k.clone(), value: v })
+            }
+        }
     }
     let eval = evaluate_pod_status(pod)
     let ports: Vec<domain.PortMapping> = []
@@ -459,6 +500,8 @@ priv fn pod_to_workload(pod: RawPod) -> domain.Workload {
         containers: move container_names,
         exit_code: if eval.has_exit_code { .Some(eval.exit_code) } else { .None },
         oom_killed: eval.oom_killed,
+        endpoint_ready: pod_is_endpoint_ready(pod, eval),
+        labels: move labels,
     }
 }
 
@@ -664,11 +707,13 @@ pub fn decode_pod_list(raw: [u8]) -> Vec<domain.Workload> fails { Error } {
         .Ok(l) => move l,
         .Err(bad) => fail Error.Decode { detail: bad.format() },
     }
+    let items = match move list.items {
+        .Some(it) => move it,
+        .None => fail Error.Decode { detail: "missing or null pod list items" },
+    }
     let out: Vec<domain.Workload> = []
-    if list.items is .Some(items) {
-        for pod in items {
-            out.push(pod_to_workload(pod))
-        }
+    for pod in items {
+        out.push(pod_to_workload(pod))
     }
     move out
 }
@@ -679,11 +724,13 @@ pub fn decode_pod_list_details(raw: [u8], redact_secrets: bool) -> Vec<domain.Wo
         .Ok(l) => move l,
         .Err(bad) => fail Error.Decode { detail: bad.format() },
     }
+    let items = match move list.items {
+        .Some(it) => move it,
+        .None => fail Error.Decode { detail: "missing or null pod list items" },
+    }
     let out: Vec<domain.WorkloadDetail> = []
-    if list.items is .Some(items) {
-        for pod in items {
-            out.push(pod_to_detail(pod, redact_secrets))
-        }
+    for pod in items {
+        out.push(pod_to_detail(pod, redact_secrets))
     }
     move out
 }

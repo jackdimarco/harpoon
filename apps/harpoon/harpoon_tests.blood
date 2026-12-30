@@ -351,3 +351,68 @@ test "cli context flags, HARPOON_KUBE_URL conflict checks, and mcp list_contexts
         assert f_body.contains(r#""managed_proxy":false"#)
     }
 }
+
+test "mcp list_services and list_deployments enforce provider binding, strict args, and pagination" {
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east") } {
+        let (s_err, s_body) = dispatch_mcp_tool_text("list_services", "{}", "kubernetes", false)
+        assert !s_err
+        assert s_body.contains("payments/fraud-scoring")
+        assert s_body.contains(r#""is_broken":true"#)
+
+        let (sl_err, sl_body) = dispatch_mcp_tool_text("list_services", r#"{"limit":1}"#, "kubernetes", false)
+        assert !sl_err
+        assert sl_body.contains(r#""truncated":true"#)
+        assert sl_body.contains(r#""total_matched":4"#)
+
+        let (d_err, d_body) = dispatch_mcp_tool_text("list_deployments", r#"{"namespace":"production"}"#, "kubernetes", false)
+        assert !d_err
+        assert d_body.contains("production/checkout-api")
+        assert d_body.contains("ProgressDeadlineExceeded")
+
+        // Docker rejection, unknown keys, null, empty namespace, and path injection must all fail cleanly.
+        assert dispatch_mcp_tool_text("list_services", "{}", "docker", false).0
+        assert dispatch_mcp_tool_text("list_deployments", "{}", "docker", false).0
+        assert dispatch_mcp_tool_text("list_services", r#"{"namesapce":"production"}"#, "kubernetes", false).0
+        assert dispatch_mcp_tool_text("list_services", r#"{"namespace":null}"#, "kubernetes", false).0
+        assert dispatch_mcp_tool_text("list_services", r#"{"namespace":""}"#, "kubernetes", false).0
+        assert dispatch_mcp_tool_text("list_deployments", r#"{"namespace":"prod%2Fsecrets"}"#, "kubernetes", false).0
+
+        let svcs = kube.list_services("")?
+        let fmt_s = format_services(svcs)
+        assert fmt_s.contains("BROKEN")
+        let deps = kube.list_deployments("")?
+        let fmt_d = format_deployments(deps)
+        assert fmt_d.contains("ProgressDeadlineExceeded")
+        let topo = kube.build_topology()?
+        let fmt_t = format_topology(topo)
+        assert fmt_t.contains("Broken Services (2):")
+        assert fmt_t.contains("svc:postgres (DB_HOST)")
+
+        // explain_failure given a svc/ or deploy/ ID returns an actionable tool guidance error (never HTTP 400).
+        let (svc_err, svc_msg) = dispatch_mcp_tool_text(
+            "explain_failure",
+            r#"{"id":"svc/payments/fraud-scoring"}"#,
+            "kubernetes",
+            false,
+        )
+        assert svc_err
+        assert svc_msg.contains("list_services")
+        assert !svc_msg.contains("HTTP 400")
+
+        let (dep_err, dep_msg) = dispatch_mcp_tool_text(
+            "explain_failure",
+            r#"{"id":"deploy/production/checkout-api"}"#,
+            "kubernetes",
+            false,
+        )
+        assert dep_err
+        assert dep_msg.contains("list_deployments")
+        assert !dep_msg.contains("HTTP 400")
+
+        // Pod labels must be stripped from MCP workload/stack/inspect/explain responses so label secrets never leak.
+        let (lw_err, lw_out) = dispatch_mcp_tool_text("list_workloads", "{}", "kubernetes", false)
+        assert !lw_err
+        assert lw_out.contains(r#""labels":[]"#)
+        assert !lw_out.contains(r#""key":"app""#)
+    }
+}

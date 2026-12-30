@@ -1,0 +1,426 @@
+namespace kube
+
+@derive(std.Json)
+priv struct RawResourceMeta {
+    pub name: Option<str> = .None,
+    @std.Json(rename: "namespace") pub ns: Option<str> = .None,
+    pub generation: Option<i64> = .None,
+}
+
+@derive(std.Json)
+priv struct RawServicePort {
+    pub name: Option<str> = .None,
+    pub port: Option<i64> = .None,
+    @std.Json(rename: "targetPort") pub target_port: Option<std.json.Value> = .None,
+    pub protocol: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct RawServiceSpec {
+    @std.Json(rename: "type") pub svc_type: Option<str> = .None,
+    @std.Json(rename: "clusterIP") pub cluster_ip: Option<str> = .None,
+    @std.Json(rename: "publishNotReadyAddresses") pub publish_not_ready_addresses: Option<bool> = .None,
+    pub selector: Option<Map<str, str>> = .None,
+    pub ports: Option<Vec<RawServicePort>> = .None,
+}
+
+@derive(std.Json)
+priv struct RawService {
+    pub metadata: Option<RawResourceMeta> = .None,
+    pub spec: Option<RawServiceSpec> = .None,
+}
+
+@derive(std.Json)
+priv struct RawServiceList {
+    pub items: Option<Vec<RawService>> = .None,
+}
+
+@derive(std.Json)
+priv struct RawLabelSelector {
+    @std.Json(rename: "matchLabels") pub match_labels: Option<Map<str, str>> = .None,
+    @std.Json(rename: "matchExpressions") pub match_expressions: Option<Vec<std.json.Value>> = .None,
+}
+
+@derive(std.Json)
+priv struct RawDeploymentSpec {
+    pub replicas: Option<i64> = .None,
+    pub paused: Option<bool> = .None,
+    pub selector: Option<RawLabelSelector> = .None,
+}
+
+@derive(std.Json)
+priv struct RawDeploymentCondition {
+    @std.Json(rename: "type") pub cond_type: Option<str> = .None,
+    pub status: Option<str> = .None,
+    pub reason: Option<str> = .None,
+    pub message: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct RawDeploymentStatus {
+    @std.Json(rename: "observedGeneration") pub observed_generation: Option<i64> = .None,
+    @std.Json(rename: "readyReplicas") pub ready_replicas: Option<i64> = .None,
+    @std.Json(rename: "availableReplicas") pub available_replicas: Option<i64> = .None,
+    @std.Json(rename: "updatedReplicas") pub updated_replicas: Option<i64> = .None,
+    @std.Json(rename: "unavailableReplicas") pub unavailable_replicas: Option<i64> = .None,
+    pub conditions: Option<Vec<RawDeploymentCondition>> = .None,
+}
+
+@derive(std.Json)
+priv struct RawDeployment {
+    pub metadata: Option<RawResourceMeta> = .None,
+    pub spec: Option<RawDeploymentSpec> = .None,
+    pub status: Option<RawDeploymentStatus> = .None,
+}
+
+@derive(std.Json)
+priv struct RawDeploymentList {
+    pub items: Option<Vec<RawDeployment>> = .None,
+}
+
+priv fn clamp_nonneg_i64(opt: Option<i64>, default_val: u64) -> u64 {
+    match opt {
+        .Some(v) if v <= 0i64 => 0u64,
+        .Some(v) => v.to_u64(),
+        .None => default_val,
+    }
+}
+
+priv fn sanitize_capped(raw: str, max_bytes: u64) -> str {
+    let clean = domain.sanitize_inline_text(raw.trim())
+    if clean.len() <= max_bytes {
+        return clean
+    }
+    let cut = max_bytes
+    while cut > 0u64 && (clean.byte(cut) & 0xc0u8) == 0x80u8 {
+        cut -= 1u64
+    }
+    clean[0..cut].clone()
+}
+
+priv fn format_target_port(val_opt: Option<std.json.Value>, fallback_port: u16) -> str {
+    match val_opt {
+        .Some(std.json.Value.Str { value }) => {
+            let clean = sanitize_capped(value, 64u64)
+            if clean.is_empty() { "$fallback_port" } else { clean }
+        },
+        .Some(std.json.Value.Number { value }) => {
+            let parsed: Option<u64> = try std.num.parse_u64(value.text)
+            match parsed {
+                .Some(p) if p >= 1u64 && p <= 65535u64 => "$p",
+                _ => "invalid",
+            }
+        },
+        _ => "$fallback_port",
+    }
+}
+
+priv fn map_to_label_entries(map_opt: Option<Map<str, str>>) -> Vec<domain.LabelEntry> {
+    let out: Vec<domain.LabelEntry> = []
+    if map_opt is .Some(m) {
+        let keys: Vec<str> = []
+        for k in m.keys_view() {
+            keys.push(k.clone())
+        }
+        keys.sort_by { a, b => a.cmp(b) }
+        for k in keys {
+            if m.lookup(k) is .Some(v) {
+                let ck = sanitize_capped(k, 253u64)
+                let cv = sanitize_capped(v, 253u64)
+                if !ck.is_empty() {
+                    out.push(domain.LabelEntry { key: ck, value: cv })
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv fn check_resource_status(resp: RawResponse, kind: str, ns: str) fails { Error } {
+    if resp.status == 404u16 {
+        let scope = if ns.is_empty() { "cluster" } else { "namespace '$ns'" }
+        fail Error.Api { status: 404u16, message: "$kind not found in $scope" }
+    }
+    if resp.status >= 400u16 {
+        fail Error.Api { status: resp.status, message: decode_api_error_message(resp.body) }
+    }
+}
+
+pub fn decode_service_list(raw: [u8]) -> Vec<domain.ServiceSummary> fails { Error } {
+    let parsed = try std.json.decode_bytes<RawServiceList>(raw)
+    let list = match move parsed {
+        .Ok(v) => move v,
+        .Err(bad) => fail Error.Decode { detail: bad.format() },
+    }
+    let out: Vec<domain.ServiceSummary> = []
+    if list.items is .Some(items) {
+        for item in items {
+            let (ns, name) = match item.metadata {
+                .Some(m) => {
+                    let ns_v = sanitize_capped(m.ns.clone() ?? "default", 63u64)
+                    let n_v = sanitize_capped(m.name.clone() ?? "", 253u64)
+                    (if ns_v.is_empty() { "default" } else { ns_v }, n_v)
+                },
+                .None => ("default", ""),
+            }
+            if name.is_empty() {
+                continue
+            }
+            let (svc_type, cluster_ip, pub_not_ready, selector, ports): (str, str, bool, Vec<domain.LabelEntry>, Vec<domain.ServicePort>) = match item.spec {
+                .Some(sp) => {
+                    let st = sanitize_capped(sp.svc_type.clone() ?? "ClusterIP", 32u64)
+                    let resolved_type = if st.is_empty() { "ClusterIP" } else { st }
+                    let cip = sanitize_capped(sp.cluster_ip.clone() ?? "", 64u64)
+                    let pnr = sp.publish_not_ready_addresses ?? false
+                    // Per Kubernetes Service v1 spec, ExternalName ignores spec.selector.
+                    let sel: Vec<domain.LabelEntry> = if resolved_type == "ExternalName" {
+                        []
+                    } else {
+                        map_to_label_entries(sp.selector.clone())
+                    }
+                    let ps: Vec<domain.ServicePort> = []
+                    if sp.ports is .Some(raw_ports) {
+                        for rp in raw_ports {
+                            let port_i = rp.port ?? 0i64
+                            if port_i < 1i64 || port_i > 65535i64 {
+                                continue
+                            }
+                            let port_u = port_i.to_u16()
+                            let proto = sanitize_capped(rp.protocol.clone() ?? "TCP", 16u64)
+                            ps.push(domain.ServicePort {
+                                name: sanitize_capped(rp.name.clone() ?? "", 63u64),
+                                port: port_u,
+                                target_port: format_target_port(rp.target_port.clone(), port_u),
+                                protocol: if proto.is_empty() { "TCP" } else { proto },
+                            })
+                        }
+                    }
+                    (resolved_type, cip, pnr, move sel, move ps)
+                },
+                .None => ("ClusterIP", "", false, [], []),
+            }
+            let has_selector = !selector.is_empty()
+            out.push(domain.ServiceSummary {
+                id: "$ns/$name",
+                ns,
+                name,
+                service_type: svc_type,
+                cluster_ip,
+                ports: move ports,
+                selector: move selector,
+                has_selector,
+                publish_not_ready_addresses: pub_not_ready,
+                matched_pods: 0u64,
+                ready_pods: 0u64,
+                endpoints_known: true,
+                endpoints_note: "",
+                is_broken: false,
+                issue_summary: "",
+            })
+        }
+    }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    move out
+}
+
+pub fn decode_deployment_list(raw: [u8]) -> Vec<domain.DeploymentSummary> fails { Error } {
+    let parsed = try std.json.decode_bytes<RawDeploymentList>(raw)
+    let list = match move parsed {
+        .Ok(v) => move v,
+        .Err(bad) => fail Error.Decode { detail: bad.format() },
+    }
+    let out: Vec<domain.DeploymentSummary> = []
+    if list.items is .Some(items) {
+        for item in items {
+            let (ns, name, generation) = match item.metadata {
+                .Some(m) => {
+                    let ns_v = sanitize_capped(m.ns.clone() ?? "default", 63u64)
+                    let n_v = sanitize_capped(m.name.clone() ?? "", 253u64)
+                    let gen_v = clamp_nonneg_i64(m.generation, 0u64)
+                    (if ns_v.is_empty() { "default" } else { ns_v }, n_v, gen_v)
+                },
+                .None => ("default", "", 0u64),
+            }
+            if name.is_empty() {
+                continue
+            }
+            // Per Kubernetes API defaults, omitted spec.replicas means 1 replica; negative values are invalid.
+            let (desired, paused, selector, has_exprs): (u64, bool, Vec<domain.LabelEntry>, bool) = match item.spec {
+                .Some(sp) => {
+                    if sp.replicas is .Some(raw_rep) && raw_rep < 0i64 {
+                        fail Error.Decode { detail: "negative spec.replicas on deployment '$ns/$name'" }
+                    }
+                    let des = clamp_nonneg_i64(sp.replicas, 1u64)
+                    let p = sp.paused ?? false
+                    let (sel, exprs): (Vec<domain.LabelEntry>, bool) = match sp.selector {
+                        .Some(ls) => {
+                            let has_me = match ls.match_expressions {
+                                .Some(me) => !me.is_empty(),
+                                .None => false,
+                            }
+                            (map_to_label_entries(ls.match_labels.clone()), has_me)
+                        },
+                        .None => ([], false),
+                    }
+                    (des, p, move sel, exprs)
+                },
+                .None => (1u64, false, [], false),
+            }
+            let (obs_gen, ready, available, updated, unavailable, stalled, not_avail, rep_fail, cond_msg) = match item.status {
+                .Some(st) => {
+                    let og = clamp_nonneg_i64(st.observed_generation, 0u64)
+                    let r = clamp_nonneg_i64(st.ready_replicas, 0u64)
+                    let a = clamp_nonneg_i64(st.available_replicas, 0u64)
+                    let u = clamp_nonneg_i64(st.updated_replicas, 0u64)
+                    let un = clamp_nonneg_i64(st.unavailable_replicas, 0u64)
+                    let is_stalled = false
+                    let is_not_avail = false
+                    let is_rep_fail = false
+                    let msg = ""
+                    if st.conditions is .Some(conds) {
+                        for c in conds {
+                            let ctype = c.cond_type.clone() ?? ""
+                            let cstat = c.status.clone() ?? ""
+                            // Only forward structured condition reason (never free-form message) so secrets never leak.
+                            let creason = sanitize_capped(c.reason.clone() ?? "", 64u64)
+                            if ctype == "ReplicaFailure" && cstat == "True" {
+                                is_rep_fail = true
+                                msg = if !creason.is_empty() { creason } else { "ReplicaFailure" }
+                            } else if ctype == "Progressing" && cstat == "False" {
+                                is_stalled = true
+                                if !is_rep_fail {
+                                    msg = if !creason.is_empty() { creason } else { "Progressing=False" }
+                                }
+                            } else if ctype == "Available" && cstat == "False" {
+                                is_not_avail = true
+                                if msg.is_empty() {
+                                    msg = if !creason.is_empty() { creason } else { "Available=False" }
+                                }
+                            }
+                        }
+                    }
+                    (og, r, a, u, un, is_stalled, is_not_avail, is_rep_fail, msg)
+                },
+                .None => (0u64, 0u64, 0u64, 0u64, 0u64, false, false, false, ""),
+            }
+
+            let stale_gen = generation > 0u64 && obs_gen < generation
+            let (rollout_status, is_unhealthy) = if desired == 0u64 {
+                ("ScaledToZero", false)
+            } else if rep_fail {
+                ("Degraded", true)
+            } else if stalled {
+                ("Stalled", true)
+            } else if paused {
+                ("Paused", ready < desired || available < desired || not_avail)
+            } else if ready < desired || available < desired || not_avail {
+                if updated < desired && !not_avail {
+                    ("Progressing", true)
+                } else {
+                    ("Degraded", true)
+                }
+            } else if stale_gen || updated < desired || unavailable > 0u64 {
+                ("Progressing", false)
+            } else {
+                ("Healthy", false)
+            }
+
+            out.push(domain.DeploymentSummary {
+                id: "$ns/$name",
+                ns,
+                name,
+                desired_replicas: desired,
+                ready_replicas: ready,
+                available_replicas: available,
+                updated_replicas: updated,
+                unavailable_replicas: unavailable,
+                paused,
+                selector: move selector,
+                has_match_expressions: has_exprs,
+                rollout_status,
+                condition_message: cond_msg,
+                is_unhealthy,
+            })
+        }
+    }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    move out
+}
+
+pub fn list_services_raw(ns: str) -> Vec<domain.ServiceSummary>
+    needs { Transport }
+    fails { Error }
+{
+    let path = if ns.is_empty() {
+        "/api/v1/services"
+    } else {
+        if !validate_dns_label(ns, 63u64) {
+            fail Error.Api { status: 400u16, message: "invalid namespace: '$ns'" }
+        }
+        "/api/v1/namespaces/$ns/services"
+    }
+    let resp = Transport.request(http.Method.Get, path)?
+    check_resource_status(resp, "services", ns)?
+    decode_service_list(resp.body)?
+}
+
+priv fn mark_endpoints_unknown(svcs: [domain.ServiceSummary], note: str) -> Vec<domain.ServiceSummary> {
+    let out: Vec<domain.ServiceSummary> = []
+    for svc in svcs {
+        if svc.has_selector {
+            out.push(domain.ServiceSummary {
+                endpoints_known: false,
+                endpoints_note: note.clone(),
+                is_broken: false,
+                issue_summary: "",
+                ..svc.clone()
+            })
+        } else {
+            out.push(svc.clone())
+        }
+    }
+    move out
+}
+
+pub fn list_services(ns: str) -> Vec<domain.ServiceSummary>
+    needs { Transport }
+    fails { Error }
+{
+    let raw_svcs = list_services_raw(ns)?
+    let pods_path = if ns.is_empty() {
+        "/api/v1/pods"
+    } else {
+        "/api/v1/namespaces/$ns/pods"
+    }
+    match try Transport.request(http.Method.Get, pods_path) {
+        .Ok(resp) if resp.status >= 200u16 && resp.status < 300u16 => match try decode_pod_list(resp.body) {
+            .Ok(ws) => {
+                let deps: Vec<domain.DeploymentSummary> = match try list_deployments(ns) {
+                    .Ok(ds) => move ds,
+                    .Err(_) => [],
+                }
+                domain.resolve_services_against_pods_and_deployments(raw_svcs, ws, deps)
+            },
+            .Err(_) => mark_endpoints_unknown(raw_svcs, "pods unreadable: decode error"),
+        },
+        .Ok(resp) => mark_endpoints_unknown(raw_svcs, "pods unreadable: HTTP ${resp.status}"),
+        .Err(_) => mark_endpoints_unknown(raw_svcs, "pods unreadable: transport error"),
+    }
+}
+
+pub fn list_deployments(ns: str) -> Vec<domain.DeploymentSummary>
+    needs { Transport }
+    fails { Error }
+{
+    let path = if ns.is_empty() {
+        "/apis/apps/v1/deployments"
+    } else {
+        if !validate_dns_label(ns, 63u64) {
+            fail Error.Api { status: 400u16, message: "invalid namespace: '$ns'" }
+        }
+        "/apis/apps/v1/namespaces/$ns/deployments"
+    }
+    let resp = Transport.request(http.Method.Get, path)?
+    check_resource_status(resp, "deployments", ns)?
+    decode_deployment_list(resp.body)?
+}

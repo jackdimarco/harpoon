@@ -271,6 +271,14 @@ pub fn decode_container_detail(raw: [u8], redact_secrets: bool) -> domain.Worklo
         .Some(lbls) => lbls.lookup("com.docker.compose.service"),
         .None => .None,
     }
+    let compose_working_dir = match c.config.labels {
+        .Some(lbls) => sanitize_capped_detail(lbls.lookup("com.docker.compose.project.working_dir") ?? "", 256u64),
+        .None => "",
+    }
+    let compose_config_files = match c.config.labels {
+        .Some(lbls) => sanitize_capped_detail(lbls.lookup("com.docker.compose.project.config_files") ?? "", 320u64),
+        .None => "",
+    }
     let state = domain.parse_state(c.state.status)
     let ready: u64 = if state == domain.WorkloadState.Running && health != domain.HealthStatus.Unhealthy {
         1u64
@@ -361,6 +369,8 @@ pub fn decode_container_detail(raw: [u8], redact_secrets: bool) -> domain.Worklo
         error_message: final_err,
         health_failing_streak,
         health_output: final_health,
+        compose_working_dir,
+        compose_config_files,
         started_at: c.state.started_at.clone(),
         finished_at: c.state.finished_at.clone(),
     }

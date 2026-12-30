@@ -17,6 +17,7 @@ pub enum BottomTab {
     Logs,
     Inspect,
     Events,
+    Explain,
 }
 
 @derive(Copy, Eq, Show)
@@ -51,6 +52,11 @@ pub enum Msg {
     FocusSearch,
     ClearSearch,
     SetBottomTab(BottomTab),
+    SetLogQuery(str),
+    FocusLogSearch,
+    ClearLogSearch,
+    CopyIncidentBrief,
+    CopyShellCmd,
     ToggleErrorsOnly,
     ToggleLogOrder,
     ToggleLogFollow,
@@ -68,6 +74,10 @@ pub enum Msg {
 
 pub fn search_field_id() -> ui.Id {
     ui.key("root").child("main").child("topbar").child("search_input")
+}
+
+pub fn log_search_field_id() -> ui.Id {
+    ui.key("root").child("main").child("bottom").child("tabbar").child("log_search_input")
 }
 
 pub struct State {
@@ -99,12 +109,14 @@ pub struct State {
     pub stats_note: str,
     pub logs: Vec<domain.LogLine>,
     pub logs_error: str,
+    pub log_query: str,
     pub logs_newest_first: bool,
     pub logs_follow: bool,
     pub logs_follow_gen: u64,
     pub logs_follow_in_flight: bool,
     pub events: Vec<domain.RuntimeEvent>,
     pub events_error: str,
+    pub findings: Vec<domain.RootCauseFinding>,
     pub bottom_tab: BottomTab,
     pub errors_only: bool,
     pub auto_refresh: bool,
@@ -197,16 +209,179 @@ pub fn is_error_log_line(line: domain.LogLine) -> bool {
 }
 
 pub fn filtered_logs(s: State) -> Vec<domain.LogLine> {
+    let q = s.log_query.trim()
     let out: Vec<domain.LogLine> = []
     for line in s.logs {
-        if !s.errors_only || is_error_log_line(line) {
-            out.push(line.clone())
+        if s.errors_only && !is_error_log_line(line) {
+            continue
         }
+        if !q.is_empty() && !domain.contains_ci(line.text, q) {
+            continue
+        }
+        out.push(line.clone())
     }
     if s.logs_newest_first {
         out.reverse()
     }
     move out
+}
+
+pub fn recompute_findings(mut s: State) {
+    match s.selected_detail {
+        .None => s.findings = [],
+        .Some(d) => {
+            let warn_evs: Vec<domain.RuntimeEvent> = []
+            for ev in s.events {
+                if ev.severity == domain.EventSeverity.Warning {
+                    warn_evs.push(ev.clone())
+                }
+            }
+            let err_logs: Vec<domain.LogLine> = []
+            for line in s.logs {
+                if domain.text_has_error_signal(line.text) || line.stream == domain.LogStreamKind.Stderr {
+                    err_logs.push(line.clone())
+                }
+            }
+            s.findings = domain.analyze_workload_root_causes(
+                d,
+                s.selected_stats,
+                s.all_workloads,
+                s.topology,
+                warn_evs,
+                err_logs,
+                [],
+            )
+        },
+    }
+}
+
+pub fn format_clipboard_brief(s: State) -> str {
+    let out = std.bytes.Bytes.new()
+    let prov = if s.provider == ProviderKind.Kubernetes { "kubernetes" } else { "docker" }
+    match selected_workload(s) {
+        .None => return "Harpoon: no workload selected.\n",
+        .Some(w) => {
+            out.push_str("## Harpoon Incident Brief: ${w.name} (${w.id}) [$prov]\n")
+            out.push_str("- **Status:** ${w.status_text} (ready ${w.ready_containers}/${w.total_containers})\n")
+            out.push_str("- **Image:** `${w.image}`\n")
+            if s.selected_detail is .Some(d) {
+                out.push_str("- **Restarts:** ${d.restart_count} | **ExitCode:** ${d.exit_code} | **OOMKilled:** ${d.oom_killed}\n")
+                if !d.compose_config_files.is_empty() || !d.compose_working_dir.is_empty() {
+                    let loc = if !d.compose_config_files.is_empty() { d.compose_config_files } else { d.compose_working_dir }
+                    out.push_str("- **Compose Source:** `$loc`\n")
+                }
+                if !d.error_message.is_empty() {
+                    out.push_str("- **Runtime Error:** ${domain.scrub_runtime_secrets(d.error_message)}\n")
+                }
+                if !d.health_output.is_empty() {
+                    out.push_str("- **Healthcheck Output:** ${domain.scrub_runtime_secrets(d.health_output)}\n")
+                }
+            }
+            if s.selected_stats is .Some(st) {
+                out.push_str("- **Resources:** cpu=${domain.format_cpu_compact(st)} mem=${domain.format_memory_compact(st)}\n")
+            }
+            if !s.findings.is_empty() {
+                out.push_str("\n### Ranked Root-Cause Findings\n")
+                for f in s.findings {
+                    let tag = match f.confidence {
+                        .High => "HIGH",
+                        .Medium => "MED",
+                        .Low => "LOW",
+                    }
+                    out.push_str("- **[$tag:${f.code}]** ${f.title}\n")
+                    if !f.evidence.is_empty() {
+                        out.push_str("  - Evidence: `${f.evidence}`\n")
+                    }
+                    if !f.next_step.is_empty() {
+                        out.push_str("  - Next: ${f.next_step}\n")
+                    }
+                }
+            }
+            let warns: Vec<domain.RuntimeEvent> = []
+            for ev in s.events {
+                if ev.severity == domain.EventSeverity.Warning && warns.len() < 5u64 {
+                    warns.push(ev.clone())
+                }
+            }
+            if !warns.is_empty() {
+                out.push_str("\n### Warning Events\n")
+                for ev in warns {
+                    out.push_str("- `${ev.reason}` (x${ev.count}): ${domain.scrub_runtime_secrets(ev.message)}\n")
+                }
+            }
+            let err_lines: Vec<domain.LogLine> = []
+            for line in s.logs {
+                if domain.text_has_error_signal(line.text) || line.stream == domain.LogStreamKind.Stderr {
+                    err_lines.push(line.clone())
+                }
+            }
+            if !err_lines.is_empty() {
+                let start = if err_lines.len() > 10u64 { err_lines.len() - 10u64 } else { 0u64 }
+                out.push_str("\n### Recent Error Logs\n```text\n")
+                for i in start..err_lines.len() {
+                    out.push_str("${domain.scrub_runtime_secrets(err_lines[i].text)}\n")
+                }
+                out.push_str("```\n")
+            }
+            if s.selected_detail is .Some(d) {
+                let keys = domain.env_keys_only(d.env)
+                if !keys.is_empty() {
+                    out.push_str("\n### Env Keys (Values Withheld)\n`${std.text.join(keys, ", ")}`\n")
+                }
+            }
+        },
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "Harpoon brief format error\n" }
+}
+
+priv fn is_safe_container_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 63u64 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn format_shell_handoff_cmd(s: State) -> Option<str> {
+    let w = match selected_workload(s) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    match s.provider {
+        .Docker => {
+            if (try docker.validate_container_ref(w.short_id)) is .Err(_) {
+                return .None
+            }
+            .Some("docker exec -it ${w.short_id} sh")
+        },
+        .Kubernetes => {
+            let (ns, pod) = match try kube.parse_pod_ref(w.id) {
+                .Ok(p) => p,
+                .Err(_) => return .None,
+            }
+            let ctx_flag = if !s.active_context.is_empty() {
+                match try kube.validate_context_name(s.active_context) {
+                    .Ok(c) => " --context $c",
+                    .Err(_) => "",
+                }
+            } else {
+                ""
+            }
+            let ctr = if !s.selected_container.is_empty() {
+                s.selected_container.clone()
+            } else {
+                w.primary_container.clone()
+            }
+            let ctr_flag = if is_safe_container_name(ctr) { " -c $ctr" } else { "" }
+            .Some("kubectl$ctx_flag -n $ns exec -it $pod$ctr_flag -- sh")
+        },
+    }
 }
 
 pub fn selected_workload(s: State) -> Option<domain.Workload> {
@@ -356,9 +531,10 @@ pub fn load_selected_details(mut s: State) needs { docker.Transport, kube.Transp
             }
         },
     }
-    if s.bottom_tab == BottomTab.Inspect {
+    if s.bottom_tab == BottomTab.Inspect || s.bottom_tab == BottomTab.Explain {
         ensure_stats_loaded(mut s)
     }
+    recompute_findings(mut s)
 }
 
 priv fn ensure_topology_loaded(mut s: State) needs { docker.Transport, kube.Transport } {
@@ -437,11 +613,12 @@ priv fn apply_loaded_workloads(
         },
         .None => {
             s.topo_loaded = false
-            if s.main_view == MainView.Topology {
+            if s.main_view == MainView.Topology || s.bottom_tab == BottomTab.Explain {
                 ensure_topology_loaded(mut s)
             }
         },
     }
+    recompute_findings(mut s)
     s.status_banner = match s.provider {
         .Docker => "${s.all_workloads.len()} containers across ${s.stacks.len()} stacks",
         .Kubernetes => "${s.all_workloads.len()} pods across ${s.stacks.len()} namespaces",
@@ -465,6 +642,7 @@ priv fn clear_on_disconnect(mut s: State, msg: str) {
     s.logs_error = ""
     s.events = []
     s.events_error = ""
+    s.findings = []
     s.issue_count = 0u64
     disarm_recreate(mut s)
     s.status_banner = msg.clone()
@@ -563,12 +741,14 @@ pub fn State.load(
         stats_note: "",
         logs: [],
         logs_error: "",
+        log_query: "",
         logs_newest_first: false,
         logs_follow: false,
         logs_follow_gen: 0u64,
         logs_follow_in_flight: false,
         events: [],
         events_error: "",
+        findings: [],
         bottom_tab: .Logs,
         errors_only: false,
         auto_refresh: false,
@@ -634,6 +814,7 @@ priv fn dispatch_load_details(mut s: State, mut cmds: ui.Cmds<Msg>)
     s.logs_error = ""
     s.events = []
     s.events_error = ""
+    s.findings = []
     if s.selected_id.is_empty() {
         s.selected_uid = ""
         s.selected_container = ""
@@ -669,7 +850,7 @@ priv fn dispatch_load_details(mut s: State, mut cmds: ui.Cmds<Msg>)
             workload_id: s.selected_id.clone(),
             workload_uid: pod_uid,
             selected_container: container,
-            want_stats: s.bottom_tab == BottomTab.Inspect,
+            want_stats: s.bottom_tab == BottomTab.Inspect || s.bottom_tab == BottomTab.Explain,
             is_running,
         },
         "Loading details...",
@@ -694,6 +875,7 @@ priv fn dispatch_load_topology(mut s: State, mut cmds: ui.Cmds<Msg>)
     }
     if !IoWorker.is_async() {
         ensure_topology_loaded(mut s)
+        recompute_findings(mut s)
         return
     }
     let _ = submit_worker_req(
@@ -715,6 +897,7 @@ priv fn dispatch_load_stats(mut s: State, mut cmds: ui.Cmds<Msg>)
     }
     if !IoWorker.is_async() {
         ensure_stats_loaded(mut s)
+        recompute_findings(mut s)
         return
     }
     let is_running = match selected_workload(s) {
@@ -814,8 +997,8 @@ priv fn dispatch_refresh_all(mut s: State, mut cmds: ui.Cmds<Msg>, reload_contex
             selection_gen: s.selection_gen,
             provider: s.provider,
             need_contexts: reload_contexts || !s.kube_contexts_loaded,
-            need_topology: s.main_view == MainView.Topology,
-            need_stats: s.bottom_tab == BottomTab.Inspect,
+            need_topology: s.main_view == MainView.Topology || s.bottom_tab == BottomTab.Explain,
+            need_stats: s.bottom_tab == BottomTab.Inspect || s.bottom_tab == BottomTab.Explain,
             preferred_id: s.selected_id.clone(),
             preferred_uid: s.selected_uid.clone(),
             preferred_container: s.selected_container.clone(),
@@ -874,7 +1057,7 @@ priv fn apply_refresh_snapshot(
         },
         .None => {
             s.topo_loaded = false
-            if s.main_view == MainView.Topology {
+            if s.main_view == MainView.Topology || s.bottom_tab == BottomTab.Explain {
                 dispatch_load_topology(mut s, mut cmds)
             }
         },
@@ -911,6 +1094,7 @@ priv fn apply_refresh_snapshot(
         s.stats_note = snap.stats_note
         s.details_loading = false
         s.details_retry_needed = false
+        recompute_findings(mut s)
     } else if !cur_still_visible {
         s.selected_container = ""
         if !visible.is_empty() {
@@ -982,6 +1166,7 @@ priv fn handle_worker_resp(mut s: State, mut cmds: ui.Cmds<Msg>, move resp: Work
                 s.stats_loaded = stats_loaded
                 s.stats_note = stats_note
                 s.details_loading = false
+                recompute_findings(mut s)
             }
         },
         .TopologyLoaded { session_gen, provider, graph } => {
@@ -995,6 +1180,7 @@ priv fn handle_worker_resp(mut s: State, mut cmds: ui.Cmds<Msg>, move resp: Work
                         s.topology = domain.TopologyGraph { nodes: [], edges: [] }
                     },
                 }
+                recompute_findings(mut s)
             }
         },
         .StatsLoaded { session_gen, selection_gen, stats, loaded, note } => {
@@ -1002,6 +1188,7 @@ priv fn handle_worker_resp(mut s: State, mut cmds: ui.Cmds<Msg>, move resp: Work
                 s.selected_stats = move stats
                 s.stats_loaded = loaded
                 s.stats_note = note
+                recompute_findings(mut s)
             }
         },
         .LogsLoaded { session_gen, selection_gen, workload_id, logs, logs_error } => {
@@ -1010,6 +1197,7 @@ priv fn handle_worker_resp(mut s: State, mut cmds: ui.Cmds<Msg>, move resp: Work
                 if logs_error.is_empty() {
                     s.logs = move logs
                     s.logs_error = ""
+                    recompute_findings(mut s)
                 } else {
                     s.logs_error = logs_error
                 }
@@ -1118,8 +1306,8 @@ priv fn switch_provider_to(mut s: State, mut cmds: ui.Cmds<Msg>, next: ProviderK
                 selection_gen: next_sel,
                 provider: next,
                 need_contexts: next == ProviderKind.Kubernetes && !s.kube_contexts_loaded,
-                need_topology: s.main_view == MainView.Topology,
-                need_stats: next_tab == BottomTab.Inspect,
+                need_topology: s.main_view == MainView.Topology || next_tab == BottomTab.Explain,
+                need_stats: next_tab == BottomTab.Inspect || next_tab == BottomTab.Explain,
                 preferred_id: "",
                 preferred_uid: "",
                 preferred_container: "",
@@ -1149,8 +1337,10 @@ priv fn switch_provider_to(mut s: State, mut cmds: ui.Cmds<Msg>, next: ProviderK
         s.stats_note = ""
         s.logs = []
         s.logs_error = ""
+        s.log_query = ""
         s.events = []
         s.events_error = ""
+        s.findings = []
         s.errors_only = false
         disarm_recreate(mut s)
         s.topo_loaded = false
@@ -1177,7 +1367,7 @@ priv fn switch_provider_to(mut s: State, mut cmds: ui.Cmds<Msg>, next: ProviderK
 }
 
 pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
-    needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession, IoWorker }
+    needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession, IoWorker, Clipboard }
 {
     match msg {
         .PollWorker => {
@@ -1338,9 +1528,47 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                 s.bottom_tab = BottomTab.Logs
             } else {
                 s.bottom_tab = tab
-                if s.bottom_tab == BottomTab.Inspect {
+                if s.bottom_tab == BottomTab.Inspect || s.bottom_tab == BottomTab.Explain {
                     dispatch_load_stats(mut s, mut cmds)
                 }
+                if s.bottom_tab == BottomTab.Explain {
+                    dispatch_load_topology(mut s, mut cmds)
+                    recompute_findings(mut s)
+                }
+            }
+        },
+        .SetLogQuery(query) => {
+            s.log_query = move query
+        },
+        .FocusLogSearch => {
+            if s.bottom_tab != BottomTab.Logs {
+                s.bottom_tab = BottomTab.Logs
+            }
+            cmds.focus(log_search_field_id())
+        },
+        .ClearLogSearch => {
+            s.log_query = ""
+            cmds.focus(ui.Id.none())
+        },
+        .CopyIncidentBrief => {
+            match selected_workload(s) {
+                .None => s.status_banner = "Select a workload to copy its incident brief",
+                .Some(w) => {
+                    let brief = format_clipboard_brief(s)
+                    match Clipboard.write_text(brief) {
+                        .Ok(tool) => s.status_banner = "Copied incident brief for ${w.name} to clipboard ($tool)",
+                        .Err(err) => s.status_banner = "Copy failed: $err",
+                    }
+                },
+            }
+        },
+        .CopyShellCmd => {
+            match format_shell_handoff_cmd(s) {
+                .None => s.status_banner = "Select a valid workload to copy its shell command",
+                .Some(cmd) => match Clipboard.write_text(cmd) {
+                    .Ok(_) => s.status_banner = "Copied shell command: $cmd",
+                    .Err(err) => s.status_banner = "Copy failed: $err",
+                },
             }
         },
         .ToggleErrorsOnly => {
@@ -1396,6 +1624,9 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
             disarm_recreate(mut s)
             s.context_picker_open = false
             cmds.focus(ui.Id.none())
+            if !s.log_query.is_empty() {
+                s.log_query = ""
+            }
             if !s.search_query.is_empty() {
                 s.search_query = ""
                 ensure_visible_selection(mut s, mut cmds)

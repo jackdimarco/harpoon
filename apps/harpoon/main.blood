@@ -7,7 +7,8 @@ Usage:
   harpoon [--demo] [--k8s] [--context NAME] [-n|--namespace NS] [--socket PATH] [--k8s-url URL] [--json] <command> [args...]
 
 Commands:
-  ui [--topology] [--inspect|--events]  Open the native GPU workstation (default)
+  ui [--topology] [--inspect|--events|--explain]
+                                        Open the native GPU workstation (default)
   ps [-a|--all] [-n|--namespace NS]     List Compose stacks or Kubernetes namespaces
   topology [-a|--all] [-n|--namespace NS]
                                         Show scoped service dependency topology graph
@@ -20,7 +21,9 @@ Commands:
   deployments [--namespace NS]          List Kubernetes Deployments with rollout replica status
   contexts                              List configured Kubernetes contexts (read-only, no credentials)
   stats <id> | --k8s stats [id] [-n NS] Show live CPU and memory usage vs. limits
-  explain [id] [-n|--namespace NS]      Build a single-shot incident triage bundle (safe config, stats, topology, events, logs)
+  explain [id] [-n|--namespace NS]      Build a single-shot incident triage bundle with ranked root-cause findings and source mapping
+  verify [id] [-n NS] [--stack S] [--timeout SEC]
+                                        Bounded closed-loop check (1-60s) proving target settled healthy (exit 0=settled, 1=unsettled)
   diagnose [-n|--namespace NS]          Flag unhealthy, crashing, OOMKilled, pending, or failing workloads
   start <id>                            Start a stopped Docker container
   stop <id>                             Stop a running Docker container
@@ -219,7 +222,7 @@ priv fn write_log_batch(batch: [domain.LogLine], as_json: bool) -> bool
 }
 
 priv fn run_command(cfg: CliConfig, stop_flag: std.sync.Shared<std.sync.Atomic<bool>>) -> u8
-    needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession, std.sys.Stdio, ui.WindowHost, std.tasks.Tasks, std.sys.Clock }
+    needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession, std.sys.Stdio, ui.WindowHost, std.tasks.Tasks, std.sys.Clock, std.sys.Process }
 {
     if !cfg.cli_error.is_empty() {
         std.sys.Stdio.eprintln(cfg.cli_error)
@@ -238,6 +241,8 @@ priv fn run_command(cfg: CliConfig, stop_flag: std.sync.Shared<std.sync.Atomic<b
         }
         let initial_tab = if cfg.rest.contains("--events") {
             workbench.BottomTab.Events
+        } else if cfg.rest.contains("--explain") {
+            workbench.BottomTab.Explain
         } else if cfg.rest.contains("--inspect") {
             workbench.BottomTab.Inspect
         } else {
@@ -246,7 +251,7 @@ priv fn run_command(cfg: CliConfig, stop_flag: std.sync.Shared<std.sync.Atomic<b
         return workbench.launch(cfg.demo, initial_provider, initial_view, initial_tab, cfg.socket_path, cfg.kube_url)
     }
     if cfg.command == "mcp" {
-        return run_mcp_stdio(if cfg.k8s { "kubernetes" } else { "docker" }, cfg.allow_all_providers)
+        return run_mcp_stdio(if cfg.k8s { "kubernetes" } else { "docker" }, cfg.allow_all_providers, stop_flag)
     }
     if cfg.command == "help" || cfg.command == "--help" || cfg.command == "-h" {
         return try {
@@ -658,6 +663,83 @@ priv fn run_command(cfg: CliConfig, stop_flag: std.sync.Shared<std.sync.Atomic<b
                     }
                     std.sys.Stdio.write_out(body)?
                     0u8
+                }
+            },
+            "verify" => {
+                let (ns, rem) = match extract_ns_arg("verify", cfg.kube_namespace, cfg.rest) {
+                    .Ok(v) => v,
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln(msg)
+                        return 2u8
+                    },
+                }
+                if !ns.is_empty() && !cfg.k8s {
+                    std.sys.Stdio.eprintln("harpoon verify: --namespace requires --k8s")
+                    return 2u8
+                }
+                let stack_filter = ""
+                let timeout_secs: u64 = 20u64
+                let target_id = ""
+                let j: u64 = 0u64
+                while j < rem.len() {
+                    let tok = rem[j]
+                    if tok == "--stack" {
+                        if cfg.k8s {
+                            std.sys.Stdio.eprintln("harpoon verify: --stack is only supported on Docker (use --namespace with --k8s)")
+                            return 2u8
+                        }
+                        if j + 1 >= rem.len() || rem[j + 1].is_empty() {
+                            std.sys.Stdio.eprintln("harpoon verify: --stack requires a non-empty value")
+                            return 2u8
+                        }
+                        stack_filter = rem[j + 1].clone()
+                        j += 2
+                    } else if tok == "--timeout" {
+                        if j + 1 >= rem.len() {
+                            std.sys.Stdio.eprintln("harpoon verify: --timeout requires an integer (1-60)")
+                            return 2u8
+                        }
+                        let parsed_t: Option<u64> = try std.num.parse_u64(rem[j + 1])
+                        match parsed_t {
+                            .Some(v) if v >= 1u64 && v <= 60u64 => timeout_secs = v,
+                            _ => {
+                                std.sys.Stdio.eprintln("harpoon verify: invalid --timeout value '${rem[j + 1]}' (expected 1-60)")
+                                return 2u8
+                            },
+                        }
+                        j += 2
+                    } else if !tok.starts_with("-") && target_id.is_empty() {
+                        if tok.is_empty() {
+                            std.sys.Stdio.eprintln("harpoon verify: target id cannot be empty")
+                            return 2u8
+                        }
+                        target_id = tok.clone()
+                        j += 1
+                    } else {
+                        std.sys.Stdio.eprintln("harpoon verify: unknown argument '$tok'")
+                        return 2u8
+                    }
+                }
+                let id_opt: Option<str> = if target_id.is_empty() { .None } else { .Some(target_id) }
+                let scope_filter = if cfg.k8s { ns } else { stack_filter }
+                let (is_err, res_opt, err_msg) = provide { VerifyWaiter.Live(stop_flag) } {
+                    run_verify_fix(id_opt, scope_filter, cfg.k8s, timeout_secs)
+                }
+                if is_err {
+                    std.sys.Stdio.eprintln("harpoon verify: $err_msg")
+                    return 1u8
+                }
+                match move res_opt {
+                    .Some(res) => {
+                        let body = if cfg.json {
+                            "${std.json.encode(res)}\n"
+                        } else {
+                            format_verify_result(res)
+                        }
+                        std.sys.Stdio.write_out(body)?
+                        if res.settled { 0u8 } else { 1u8 }
+                    },
+                    .None => 1u8,
                 }
             },
             "explain" => {

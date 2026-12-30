@@ -199,12 +199,38 @@ pub fn format_stats(stats: [domain.ResourceStats]) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => "<format error>\n" }
 }
 
+priv fn confidence_tag(c: domain.FindingConfidence) -> str {
+    match c {
+        .High => "HIGH",
+        .Medium => "MED",
+        .Low => "LOW",
+    }
+}
+
 pub fn format_incident_bundle(b: IncidentBundle) -> str {
     let out = std.bytes.Bytes.new()
     let w = b.workload
     out.push_str("Workload:   ${w.name} (${w.id}) [${b.provider}]\n")
     out.push_str("Status:     ${state_badge(w.state, w.health)} | ${w.status_text}\n")
     out.push_str("Image:      ${w.image}\n")
+    if b.source_location is .Some(src) {
+        let cfgs = if !src.config_files.is_empty() { src.config_files } else { src.working_dir }
+        let svc_s = if !src.service_name.is_empty() { " (service: ${src.service_name})" } else { "" }
+        out.push_str("Source:     $cfgs$svc_s\n")
+    }
+    if !b.findings.is_empty() {
+        out.push_str("\nRoot-Cause Findings (${b.findings.len()}):\n")
+        for f in b.findings {
+            out.push_str("  [${confidence_tag(f.confidence)}:${f.code}] ${f.title}\n")
+            if !f.evidence.is_empty() {
+                out.push_str("    evidence: ${f.evidence}\n")
+            }
+            if !f.next_step.is_empty() {
+                out.push_str("    next:     ${f.next_step}\n")
+            }
+        }
+        out.push_str("\n")
+    }
     out.push_str("Restarts:   ${b.safe_config.restart_count}  ExitCode: ${b.safe_config.exit_code}  OOMKilled: ${b.safe_config.oom_killed}\n")
     if !b.safe_config.error_message.is_empty() {
         out.push_str("Error:      ${b.safe_config.error_message}\n")
@@ -312,6 +338,25 @@ pub fn format_services(services: [domain.ServiceSummary]) -> str {
         }
         let ip = if svc.cluster_ip.is_empty() { "-" } else { svc.cluster_ip }
         out.push_str("  ${svc.id}  type=${svc.service_type}  ip=$ip  ports=$ports_s  endpoints=$status\n")
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "<format error>\n" }
+}
+
+pub fn format_verify_result(r: VerifyResult) -> str {
+    let out = std.bytes.Bytes.new()
+    let badge = if r.settled { "SETTLED" } else { "UNSETTLED" }
+    out.push_str("[$badge] ${r.target} [${r.provider}]  elapsed=${r.elapsed_ms}ms  polls=${r.polls}\n")
+    out.push_str("Summary:    ${r.summary}\n")
+    if r.restart_delta > 0u64 {
+        out.push_str("Restarts:   +${r.restart_delta} during verification window\n")
+    }
+    if !r.remaining_issues.is_empty() {
+        out.push_str("\nRemaining Issues (${r.remaining_issues.len()}):\n")
+        out.push_str(format_issues(r.remaining_issues))
+    }
+    if !r.new_error_logs.is_empty() {
+        out.push_str("\nNew Error Logs (${r.new_error_logs.len()}):\n")
+        out.push_str(format_logs(r.new_error_logs, false))
     }
     try { out.to_str()? } catch { std.Malformed { .. } => "<format error>\n" }
 }

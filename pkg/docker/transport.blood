@@ -211,7 +211,9 @@ priv fn sim_containers_json() -> str {
     "Status": "Up 3 hours (unhealthy)",
     "Labels": {
       "com.docker.compose.project": "shop",
-      "com.docker.compose.service": "api"
+      "com.docker.compose.service": "api",
+      "com.docker.compose.project.working_dir": "/workspace/shop",
+      "com.docker.compose.project.config_files": "/workspace/shop/compose.yaml"
     },
     "Ports": [
       {"IP": "0.0.0.0", "PrivatePort": 8080, "PublicPort": 8080, "Type": "tcp"}
@@ -251,7 +253,9 @@ priv fn sim_containers_json() -> str {
     "Status": "Restarting (1) 4 seconds ago",
     "Labels": {
       "com.docker.compose.project": "shop",
-      "com.docker.compose.service": "worker"
+      "com.docker.compose.service": "worker",
+      "com.docker.compose.project.working_dir": "/workspace/shop",
+      "com.docker.compose.project.config_files": "/workspace/shop/compose.yaml"
     },
     "Ports": [],
     "NetworkSettings": {
@@ -376,7 +380,9 @@ priv fn sim_inspect_json(path: str) -> str {
     ],
     "Labels": {
       "com.docker.compose.project": "shop",
-      "com.docker.compose.service": "worker"
+      "com.docker.compose.service": "worker",
+      "com.docker.compose.project.working_dir": "/workspace/shop",
+      "com.docker.compose.project.config_files": "/workspace/shop/compose.yaml"
     }
   },
   "Mounts": [],
@@ -446,7 +452,9 @@ priv fn sim_inspect_json(path: str) -> str {
     ],
     "Labels": {
       "com.docker.compose.project": "shop",
-      "com.docker.compose.service": "api"
+      "com.docker.compose.service": "api",
+      "com.docker.compose.project.working_dir": "/workspace/shop",
+      "com.docker.compose.project.config_files": "/workspace/shop/compose.yaml"
     }
   },
   "Mounts": [

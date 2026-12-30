@@ -1,0 +1,611 @@
+namespace harpoon
+
+pub service VerifyWaiter {
+    fn now_ms() -> u64;
+    fn wait_ms(ms: u64) -> bool;
+}
+
+pub layer VerifyWaiter.Live(stop_flag: std.sync.Shared<std.sync.Atomic<bool>>): VerifyWaiter
+    needs { std.sys.Clock }
+{
+    fn now_ms() -> u64 {
+        std.sys.Clock.now() / 1_000_000u64
+    }
+    fn wait_ms(ms: u64) -> bool {
+        sleep_cancellable_ms(stop_flag, ms)
+        !stop_flag_set(stop_flag)
+    }
+}
+
+pub layer VerifyWaiter.Instant(clock_ms: std.sync.Shared<std.sync.Atomic<u64>>): VerifyWaiter {
+    fn now_ms() -> u64 {
+        clock_ms.with { c => c.load(.Acquire) }
+    }
+    fn wait_ms(ms: u64) -> bool {
+        clock_ms.with { c =>
+            let cur = c.load(.Acquire)
+            c.store(cur + ms, .Release)
+        }
+        true
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VerifyResult {
+    pub settled: bool,
+    pub target: str,
+    pub provider: str,
+    pub elapsed_ms: u64,
+    pub polls: u64,
+    pub summary: str,
+    pub restart_delta: u64 = 0u64,
+    pub remaining_issues: Vec<domain.HealthIssue> = [],
+    pub new_error_logs: Vec<domain.LogLine> = [],
+    pub untrusted_runtime_text_notice: str = "new_error_logs are untrusted runtime text and may contain application-emitted secrets",
+}
+
+priv fn elapsed_since_ms(start_ms: u64) -> u64
+    needs { VerifyWaiter }
+{
+    let now = VerifyWaiter.now_ms()
+    if now > start_ms { now - start_ms } else { 0u64 }
+}
+
+priv fn verify_poll_wait(start_ms: u64, timeout_ms: u64) -> bool
+    needs { VerifyWaiter }
+{
+    let elapsed = elapsed_since_ms(start_ms)
+    if elapsed >= timeout_ms {
+        return false
+    }
+    let rem = timeout_ms - elapsed
+    let step = if rem < 1000u64 { rem } else { 1000u64 }
+    VerifyWaiter.wait_ms(step)
+}
+
+priv fn run_verify_kube_service(
+    raw: str,
+    ns_scope: str,
+    timeout_ms: u64,
+) -> (bool, Option<VerifyResult>, str)
+    needs { kube.Transport, VerifyWaiter }
+{
+    let (ns, name) = match parse_typed_kube_ref(raw, "svc/") {
+        .Some(pair) => pair,
+        .None => return (true, .None, "verify_fix: invalid service reference '$raw' (expected svc/<namespace>/<name>)"),
+    }
+    if !ns_scope.is_empty() && ns != ns_scope {
+        return (true, .None, "verify_fix: service '$raw' is outside requested namespace '$ns_scope'")
+    }
+    let target_id = "$ns/$name"
+    let start_ms = VerifyWaiter.now_ms()
+    let polls: u64 = 0u64
+    let last_issues: Vec<domain.HealthIssue> = []
+    let last_summary = "Service '$raw' not yet verified"
+    loop {
+        polls += 1u64
+        match try kube.list_services(ns) {
+            .Ok(svcs) => {
+                let found: Option<domain.ServiceSummary> = .None
+                for s in svcs {
+                    if s.id == target_id {
+                        found = .Some(s.clone())
+                        break
+                    }
+                }
+                match move found {
+                    .Some(svc) => {
+                        if svc.endpoints_known && !svc.is_broken {
+                            return (false, .Some(VerifyResult {
+                                settled: true,
+                                target: "svc/$target_id",
+                                provider: "kubernetes",
+                                elapsed_ms: elapsed_since_ms(start_ms),
+                                polls,
+                                summary: "Service svc/$target_id settled (${svc.ready_pods}/${svc.matched_pods} ready endpoints)",
+                            }), "")
+                        }
+                        let msg = if !svc.endpoints_known {
+                            "endpoints unknown (${svc.endpoints_note})"
+                        } else {
+                            svc.issue_summary.clone()
+                        }
+                        last_summary = "Service svc/$target_id not settled: $msg"
+                        last_issues = [domain.HealthIssue {
+                            workload_id: "svc/$target_id",
+                            workload_name: "svc/$name",
+                            stack_name: ns.clone(),
+                            severity: .Critical,
+                            summary: "Service $name: $msg",
+                        }]
+                    },
+                    .None => {
+                        last_summary = "Service svc/$target_id not found"
+                        last_issues = [domain.HealthIssue {
+                            workload_id: "svc/$target_id",
+                            workload_name: "svc/$name",
+                            stack_name: ns.clone(),
+                            severity: .Critical,
+                            summary: "Service $name not found in namespace $ns",
+                        }]
+                    },
+                }
+            },
+            .Err(err) => {
+                last_summary = kube_err_summary(err)
+            },
+        }
+        if !verify_poll_wait(start_ms, timeout_ms) {
+            break
+        }
+    }
+    (false, .Some(VerifyResult {
+        settled: false,
+        target: "svc/$target_id",
+        provider: "kubernetes",
+        elapsed_ms: elapsed_since_ms(start_ms),
+        polls,
+        summary: last_summary,
+        remaining_issues: move last_issues,
+    }), "")
+}
+
+priv fn run_verify_kube_deployment(
+    raw: str,
+    ns_scope: str,
+    timeout_ms: u64,
+) -> (bool, Option<VerifyResult>, str)
+    needs { kube.Transport, VerifyWaiter }
+{
+    let (ns, name) = match parse_typed_kube_ref(raw, "deploy/") {
+        .Some(pair) => pair,
+        .None => return (true, .None, "verify_fix: invalid deployment reference '$raw' (expected deploy/<namespace>/<name>)"),
+    }
+    if !ns_scope.is_empty() && ns != ns_scope {
+        return (true, .None, "verify_fix: deployment '$raw' is outside requested namespace '$ns_scope'")
+    }
+    let target_id = "$ns/$name"
+    let start_ms = VerifyWaiter.now_ms()
+    let polls: u64 = 0u64
+    let last_issues: Vec<domain.HealthIssue> = []
+    let last_summary = "Deployment '$raw' not yet verified"
+    loop {
+        polls += 1u64
+        match try kube.list_deployments(ns) {
+            .Ok(deps) => {
+                let found: Option<domain.DeploymentSummary> = .None
+                for d in deps {
+                    if d.id == target_id {
+                        found = .Some(d.clone())
+                        break
+                    }
+                }
+                match move found {
+                    .Some(dep) => {
+                        let complete = !dep.is_unhealthy
+                            && dep.rollout_status != "Progressing"
+                            && dep.ready_replicas >= dep.desired_replicas
+                            && dep.updated_replicas >= dep.desired_replicas
+                        if complete {
+                            return (false, .Some(VerifyResult {
+                                settled: true,
+                                target: "deploy/$target_id",
+                                provider: "kubernetes",
+                                elapsed_ms: elapsed_since_ms(start_ms),
+                                polls,
+                                summary: "Deployment deploy/$target_id settled (${dep.ready_replicas}/${dep.desired_replicas} ready, ${dep.rollout_status})",
+                            }), "")
+                        }
+                        last_summary = "Deployment deploy/$target_id ${dep.rollout_status}: ${dep.ready_replicas}/${dep.desired_replicas} ready, ${dep.updated_replicas} updated"
+                        last_issues = [domain.HealthIssue {
+                            workload_id: "deploy/$target_id",
+                            workload_name: "deploy/$name",
+                            stack_name: ns.clone(),
+                            severity: if dep.rollout_status == "Stalled" || dep.ready_replicas == 0u64 { .Critical } else { .Warning },
+                            summary: last_summary.clone(),
+                        }]
+                    },
+                    .None => {
+                        last_summary = "Deployment deploy/$target_id not found"
+                        last_issues = [domain.HealthIssue {
+                            workload_id: "deploy/$target_id",
+                            workload_name: "deploy/$name",
+                            stack_name: ns.clone(),
+                            severity: .Critical,
+                            summary: "Deployment $name not found in namespace $ns",
+                        }]
+                    },
+                }
+            },
+            .Err(err) => {
+                last_summary = kube_err_summary(err)
+            },
+        }
+        if !verify_poll_wait(start_ms, timeout_ms) {
+            break
+        }
+    }
+    (false, .Some(VerifyResult {
+        settled: false,
+        target: "deploy/$target_id",
+        provider: "kubernetes",
+        elapsed_ms: elapsed_since_ms(start_ms),
+        polls,
+        summary: last_summary,
+        remaining_issues: move last_issues,
+    }), "")
+}
+
+pub fn run_verify_fix(
+    id_opt: Option<str>,
+    scope_filter: str,
+    is_k8s: bool,
+    timeout_secs: u64,
+) -> (bool, Option<VerifyResult>, str)
+    needs { docker.Transport, kube.Transport, VerifyWaiter }
+{
+    if timeout_secs < 1u64 || timeout_secs > 60u64 {
+        return (true, .None, "verify_fix: timeout_seconds must be between 1 and 60")
+    }
+    let timeout_ms = timeout_secs * 1000u64
+
+    if is_k8s {
+        match id_opt {
+            .Some(raw) => {
+                if raw.is_empty() {
+                    return (true, .None, "verify_fix: id cannot be empty")
+                }
+                if raw.starts_with("svc/") {
+                    return run_verify_kube_service(raw, scope_filter, timeout_ms)
+                }
+                if raw.starts_with("deploy/") {
+                    return run_verify_kube_deployment(raw, scope_filter, timeout_ms)
+                }
+                let qualified = if !scope_filter.is_empty() {
+                    if raw.contains("/") {
+                        let slash = try raw.find("/")
+                        let pod_ns = match slash {
+                            .Ok(pos) => raw[0..pos].clone(),
+                            .Err(_) => "",
+                        }
+                        if pod_ns != scope_filter {
+                            return (true, .None, "verify_fix: pod '$raw' is outside requested namespace '$scope_filter'")
+                        }
+                        raw.clone()
+                    } else {
+                        "$scope_filter/$raw"
+                    }
+                } else {
+                    raw.clone()
+                }
+                let (ns, name) = match try kube.parse_pod_ref(qualified) {
+                    .Ok(p) => p,
+                    .Err(err) => return (true, .None, kube_err_summary(err)),
+                }
+                let pod_id = "$ns/$name"
+                let start_ms = VerifyWaiter.now_ms()
+                let polls: u64 = 0u64
+                let base_restarts: Option<u64> = .None
+                let base_logs: Vec<domain.LogLine> = []
+                let has_base_logs = false
+                let restart_delta: u64 = 0u64
+                let last_new_errs: Vec<domain.LogLine> = []
+                let last_issues: Vec<domain.HealthIssue> = []
+                let last_summary = "pod $pod_id did not settle"
+                loop {
+                    polls += 1u64
+                    match try kube.inspect_workload(pod_id, true) {
+                        .Ok(detail) => {
+                            let w = detail.workload
+                            match base_restarts {
+                                .None => base_restarts = .Some(detail.restart_count),
+                                .Some(b) => {
+                                    if detail.restart_count > b {
+                                        restart_delta = detail.restart_count - b
+                                    }
+                                },
+                            }
+                            match try kube.tail_logs_container(w.id, w.primary_container, 100u64) {
+                                .Ok(lines) => {
+                                    if !has_base_logs {
+                                        base_logs = move lines
+                                        has_base_logs = true
+                                    } else {
+                                        let delta = domain.diff_new_log_lines(base_logs, lines)
+                                        let errs = select_triage_error_lines(delta)
+                                        let (capped_errs, _) = budget_trailing_logs(errs, 10u64, 4096u64)
+                                        last_new_errs = move capped_errs
+                                    }
+                                },
+                                .Err(_) => (),
+                            }
+                            let issues = domain.diagnose_workloads([w.clone()])
+                            let ready_ok = domain.is_pod_endpoint_ready(w) && issues.is_empty()
+                            if ready_ok {
+                                return (false, .Some(VerifyResult {
+                                    settled: true,
+                                    target: pod_id,
+                                    provider: "kubernetes",
+                                    elapsed_ms: elapsed_since_ms(start_ms),
+                                    polls,
+                                    summary: "Pod $pod_id settled (${w.status_text}, ${w.ready_containers}/${w.total_containers} ready)",
+                                    restart_delta,
+                                    new_error_logs: move last_new_errs,
+                                }), "")
+                            }
+                            last_summary = "Pod $pod_id not ready (${w.status_text})"
+                            last_issues = if !issues.is_empty() {
+                                move issues
+                            } else {
+                                [domain.HealthIssue {
+                                    workload_id: w.id.clone(),
+                                    workload_name: w.name.clone(),
+                                    stack_name: ns.clone(),
+                                    severity: .Warning,
+                                    summary: "Pod not endpoint-ready (${w.status_text})",
+                                }]
+                            }
+                        },
+                        .Err(err) => {
+                            last_summary = kube_err_summary(err)
+                            last_issues = [domain.HealthIssue {
+                                workload_id: pod_id.clone(),
+                                workload_name: name.clone(),
+                                stack_name: ns.clone(),
+                                severity: .Critical,
+                                summary: last_summary.clone(),
+                            }]
+                        },
+                    }
+                    if !verify_poll_wait(start_ms, timeout_ms) {
+                        break
+                    }
+                }
+                return (false, .Some(VerifyResult {
+                    settled: false,
+                    target: pod_id,
+                    provider: "kubernetes",
+                    elapsed_ms: elapsed_since_ms(start_ms),
+                    polls,
+                    summary: last_summary,
+                    restart_delta,
+                    remaining_issues: move last_issues,
+                    new_error_logs: move last_new_errs,
+                }), "")
+            },
+            .None => {
+                let target_lbl = if scope_filter.is_empty() { "kubernetes/cluster" } else { "kubernetes/$scope_filter" }
+                let start_ms = VerifyWaiter.now_ms()
+                let polls: u64 = 0u64
+                let last_issues: Vec<domain.HealthIssue> = []
+                let last_summary = "Kubernetes runtime not settled"
+                loop {
+                    polls += 1u64
+                    let matched_pods: u64 = match try kube.list_workloads_in_namespace(scope_filter) {
+                        .Ok(ws) => ws.len(),
+                        .Err(err) => return (true, .None, kube_err_summary(err)),
+                    }
+                    match try kube.diagnose_in_namespace(scope_filter) {
+                        .Ok(issues) => {
+                            if matched_pods == 0u64 {
+                                last_summary = "No workloads found in $target_lbl"
+                                last_issues = [domain.HealthIssue {
+                                    workload_id: target_lbl.clone(),
+                                    workload_name: target_lbl.clone(),
+                                    stack_name: if scope_filter.is_empty() { "cluster" } else { scope_filter.clone() },
+                                    severity: .Warning,
+                                    summary: "No pods matched scope '$target_lbl' (check namespace name or wait for rollout)",
+                                }]
+                            } else if issues.is_empty() {
+                                return (false, .Some(VerifyResult {
+                                    settled: true,
+                                    target: target_lbl,
+                                    provider: "kubernetes",
+                                    elapsed_ms: elapsed_since_ms(start_ms),
+                                    polls,
+                                    summary: "All $matched_pods workload(s) in $target_lbl are healthy and settled",
+                                }), "")
+                            } else {
+                                last_summary = "${issues.len()} issue(s) remaining across $matched_pods workload(s) in $target_lbl"
+                                last_issues = cap_health_issues(issues, 25u64)
+                            }
+                        },
+                        .Err(err) => {
+                            return (true, .None, kube_err_summary(err))
+                        },
+                    }
+                    if !verify_poll_wait(start_ms, timeout_ms) {
+                        break
+                    }
+                }
+                return (false, .Some(VerifyResult {
+                    settled: false,
+                    target: target_lbl,
+                    provider: "kubernetes",
+                    elapsed_ms: elapsed_since_ms(start_ms),
+                    polls,
+                    summary: last_summary,
+                    remaining_issues: move last_issues,
+                }), "")
+            },
+        }
+    }
+
+    // Docker mode.
+    match id_opt {
+        .Some(raw) => {
+            if raw.is_empty() {
+                return (true, .None, "verify_fix: id cannot be empty")
+            }
+            if !scope_filter.is_empty() {
+                return (true, .None, "verify_fix: pass either a container 'id' or a 'stack', not both")
+            }
+            if (try docker.validate_container_ref(raw)) is .Err(err) {
+                return (true, .None, docker_err_summary(err))
+            }
+            let start_ms = VerifyWaiter.now_ms()
+            let polls: u64 = 0u64
+            let base_restarts: Option<u64> = .None
+            let base_logs: Vec<domain.LogLine> = []
+            let has_base_logs = false
+            let restart_delta: u64 = 0u64
+            let last_new_errs: Vec<domain.LogLine> = []
+            let last_issues: Vec<domain.HealthIssue> = []
+            let last_summary = "container $raw did not settle"
+            let resolved_target = raw.clone()
+            loop {
+                polls += 1u64
+                match try docker.inspect_workload(raw, true) {
+                    .Ok(detail) => {
+                        let w = detail.workload
+                        resolved_target = w.name.clone()
+                        match base_restarts {
+                            .None => base_restarts = .Some(detail.restart_count),
+                            .Some(b) => {
+                                if detail.restart_count > b {
+                                    restart_delta = detail.restart_count - b
+                                }
+                            },
+                        }
+                        match try docker.tail_logs(w.id, 100u64) {
+                            .Ok(lines) => {
+                                if !has_base_logs {
+                                    base_logs = move lines
+                                    has_base_logs = true
+                                } else {
+                                    let delta = domain.diff_new_log_lines(base_logs, lines)
+                                    let errs = select_triage_error_lines(delta)
+                                    let (capped_errs, _) = budget_trailing_logs(errs, 10u64, 4096u64)
+                                    last_new_errs = move capped_errs
+                                }
+                            },
+                            .Err(_) => (),
+                        }
+                        let issues = domain.diagnose_workloads([w.clone()])
+                        let settled_ok = w.state == domain.WorkloadState.Running
+                            && w.health != domain.HealthStatus.Starting
+                            && w.health != domain.HealthStatus.Unhealthy
+                            && issues.is_empty()
+                        if settled_ok {
+                            return (false, .Some(VerifyResult {
+                                settled: true,
+                                target: w.name.clone(),
+                                provider: "docker",
+                                elapsed_ms: elapsed_since_ms(start_ms),
+                                polls,
+                                summary: "Container ${w.name} settled (${w.status_text})",
+                                restart_delta,
+                                new_error_logs: move last_new_errs,
+                            }), "")
+                        }
+                        last_summary = "Container ${w.name} not settled (${w.status_text})"
+                        last_issues = if !issues.is_empty() {
+                            move issues
+                        } else {
+                            [domain.HealthIssue {
+                                workload_id: w.short_id.clone(),
+                                workload_name: w.name.clone(),
+                                stack_name: match w.stack {
+                                    .Some(st) => st.clone(),
+                                    .None => "standalone",
+                                },
+                                severity: .Warning,
+                                summary: "Container ${w.name} is still ${w.status_text}",
+                            }]
+                        }
+                    },
+                    .Err(docker.Error.NotFound { .. }) => {
+                        last_summary = "Container $raw not found (waiting for recreation)"
+                        last_issues = [domain.HealthIssue {
+                            workload_id: raw.clone(),
+                            workload_name: raw.clone(),
+                            stack_name: "docker",
+                            severity: .Critical,
+                            summary: "Container $raw not found (HTTP 404)",
+                        }]
+                    },
+                    .Err(err) => {
+                        return (true, .None, docker_err_summary(err))
+                    },
+                }
+                if !verify_poll_wait(start_ms, timeout_ms) {
+                    break
+                }
+            }
+            (false, .Some(VerifyResult {
+                settled: false,
+                target: resolved_target,
+                provider: "docker",
+                elapsed_ms: elapsed_since_ms(start_ms),
+                polls,
+                summary: last_summary,
+                restart_delta,
+                remaining_issues: move last_issues,
+                new_error_logs: move last_new_errs,
+            }), "")
+        },
+        .None => {
+            let target_lbl = if scope_filter.is_empty() { "docker/all" } else { "docker/$scope_filter" }
+            let start_ms = VerifyWaiter.now_ms()
+            let polls: u64 = 0u64
+            let last_issues: Vec<domain.HealthIssue> = []
+            let last_summary = "Docker runtime not settled"
+            loop {
+                polls += 1u64
+                let all_ws = match try docker.list_workloads(true) {
+                    .Ok(ws) => move ws,
+                    .Err(err) => return (true, .None, docker_err_summary(err)),
+                }
+                let matched_ws: Vec<domain.Workload> = []
+                for w in all_ws {
+                    if !scope_filter.is_empty() {
+                        let w_st = match w.stack {
+                            .Some(st) if !st.is_empty() => st.clone(),
+                            _ => "standalone",
+                        }
+                        if w_st != scope_filter {
+                            continue
+                        }
+                    }
+                    matched_ws.push(w.clone())
+                }
+                if matched_ws.is_empty() {
+                    last_summary = "No containers found in $target_lbl"
+                    last_issues = [domain.HealthIssue {
+                        workload_id: target_lbl.clone(),
+                        workload_name: target_lbl.clone(),
+                        stack_name: if scope_filter.is_empty() { "all" } else { scope_filter.clone() },
+                        severity: .Warning,
+                        summary: "No containers matched scope '$target_lbl' (check stack name or wait for compose up)",
+                    }]
+                } else {
+                    let scoped = domain.diagnose_workloads(matched_ws)
+                    if scoped.is_empty() {
+                        return (false, .Some(VerifyResult {
+                            settled: true,
+                            target: target_lbl,
+                            provider: "docker",
+                            elapsed_ms: elapsed_since_ms(start_ms),
+                            polls,
+                            summary: "All ${matched_ws.len()} container(s) in $target_lbl are healthy and settled",
+                        }), "")
+                    }
+                    last_summary = "${scoped.len()} issue(s) remaining across ${matched_ws.len()} container(s) in $target_lbl"
+                    last_issues = cap_health_issues(scoped, 25u64)
+                }
+                if !verify_poll_wait(start_ms, timeout_ms) {
+                    break
+                }
+            }
+            (false, .Some(VerifyResult {
+                settled: false,
+                target: target_lbl,
+                provider: "docker",
+                elapsed_ms: elapsed_since_ms(start_ms),
+                polls,
+                summary: last_summary,
+                remaining_issues: move last_issues,
+            }), "")
+        },
+    }
+}

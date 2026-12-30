@@ -639,3 +639,254 @@ test "diff_new_log_lines deduplicates overlapping polls and preserves disjoint b
     assert delta.len() == 1u64
     assert delta[0] == r3
 }
+
+test "root-cause engine correlates IP-in-error to unhealthy peer, localhost misconfig, OOM, healthcheck, services, and deployments" {
+    let ips = extract_ipv4_addresses("dial tcp 172.22.0.5:8080 refused (ignore 127.0.0.1 and 999.1.2.3 and 10.244.1.9)")
+    assert ips.len() == 2u64
+    assert ips[0] == "172.22.0.5"
+    assert ips[1] == "10.244.1.9"
+
+    let api_w = Workload {
+        id: "api-1",
+        short_id: "api-1",
+        name: "shop-api-1",
+        image: "demo/api:1",
+        stack: .Some("shop"),
+        service_name: .Some("api"),
+        state: .Running,
+        health: .Unhealthy,
+        status_text: "Up (unhealthy)",
+        created_unix: 0i64,
+        ports: [],
+        networks: [NetworkEndpoint { network_name: "shop_default", ip_address: "172.22.0.5", aliases: ["api"] }],
+        endpoint_ready: false,
+    }
+    let worker_detail = WorkloadDetail {
+        workload: Workload {
+            id: "worker-1",
+            short_id: "worker-1",
+            name: "shop-worker-1",
+            image: "demo/worker:1",
+            stack: .Some("shop"),
+            service_name: .Some("worker"),
+            state: .Restarting,
+            health: .Unhealthy,
+            status_text: "Restarting (1)",
+            created_unix: 0i64,
+            ports: [],
+            networks: [NetworkEndpoint { network_name: "shop_default", ip_address: "172.22.0.7", aliases: ["worker"] }],
+        },
+        command: ["worker"],
+        env: ["REDIS_URL=redis://user:SECRET_CANARY@localhost:6379/0"],
+        mounts: [],
+        restart_count: 5u64,
+        exit_code: 137i64,
+        oom_killed: true,
+        error_message: "",
+        health_failing_streak: 3u64,
+        health_output: "curl: 503 https://u:HC_SECRET@api/health",
+        started_at: "",
+        finished_at: "",
+    }
+    let err_logs = [
+        LogLine { stream: .Stderr, timestamp: .None, text: "ERROR dial tcp 172.22.0.5:8080: connect: connection refused" },
+    ]
+    let prev_logs = [
+        LogLine { stream: .Stderr, timestamp: .None, text: "panic: nil pointer dereference" },
+    ]
+    let graph = TopologyGraph { nodes: [], edges: [] }
+    let findings = analyze_workload_root_causes(
+        worker_detail,
+        .None,
+        [api_w, worker_detail.workload.clone()],
+        graph,
+        [],
+        err_logs,
+        prev_logs,
+    )
+    let has_ip_peer = false
+    let has_oom = false
+    let has_hc = false
+    let has_localhost = false
+    let has_prev = false
+    for f in findings {
+        assert !f.evidence.contains("SECRET_CANARY")
+        assert !f.evidence.contains("HC_SECRET")
+        if f.code == "IP_TO_UNHEALTHY_PEER" && f.title.contains("shop-api-1") {
+            has_ip_peer = true
+        }
+        if f.code == "OOM_KILLED" { has_oom = true }
+        if f.code == "DOCKER_HEALTHCHECK_FAILING" { has_hc = true }
+        if f.code == "LOCALHOST_IN_CONTAINER" { has_localhost = true }
+        if f.code == "KUBE_PREVIOUS_CRASH" { has_prev = true }
+    }
+    assert has_ip_peer
+    assert has_oom
+    assert has_hc
+    assert has_localhost
+    assert has_prev
+
+    let broken_svc = ServiceSummary {
+        id: "payments/fraud",
+        ns: "payments",
+        name: "fraud",
+        service_type: "ClusterIP",
+        cluster_ip: "10.96.0.5",
+        ports: [],
+        selector: [LabelEntry { key: "app", value: "typo" }],
+        has_selector: true,
+        matched_pods: 0u64,
+        ready_pods: 0u64,
+        is_broken: true,
+        issue_summary: "selector matches 0 pods",
+    }
+    let svc_findings = analyze_service_root_causes(broken_svc, [])
+    assert svc_findings.len() == 1u64
+    assert svc_findings[0].code == "BROKEN_SERVICE_SELECTOR"
+
+    let stalled_dep = DeploymentSummary {
+        id: "production/checkout-api",
+        ns: "production",
+        name: "checkout-api",
+        desired_replicas: 3u64,
+        ready_replicas: 1u64,
+        available_replicas: 1u64,
+        updated_replicas: 1u64,
+        unavailable_replicas: 2u64,
+        paused: false,
+        selector: [LabelEntry { key: "app", value: "checkout-api" }],
+        has_match_expressions: false,
+        rollout_status: "Stalled",
+        condition_message: "ProgressDeadlineExceeded",
+        is_unhealthy: true,
+    }
+    let dep_findings = analyze_deployment_root_causes(stalled_dep, [])
+    assert dep_findings.len() == 1u64
+    assert dep_findings[0].code == "DEPLOYMENT_STALLED"
+
+    // Opus 5.6 regressions:
+    // 1. LOCALHOST_IN_CONTAINER must NEVER leak env values of any format (DSN, MSSQL, query sig, webhook path).
+    let secret_env_detail = WorkloadDetail {
+        workload: Workload {
+            id: "envy",
+            short_id: "envy",
+            name: "envy",
+            image: "alpine",
+            stack: .Some("s"),
+            service_name: .Some("envy"),
+            state: .Running,
+            health: .Healthy,
+            status_text: "Up",
+            created_unix: 0i64,
+            ports: [],
+            networks: [],
+        },
+        command: [],
+        env: [
+            "MYSQL_URL=root:hunter2@localhost:3306/db",
+            "DB_SERVER=localhost:1433;User=sa;Pwd=MSSQLPW",
+            "SIGNED_URL=http://localhost/x?sig=SIGSECRET",
+            "HOOK_URL=http://localhost/hooks/T00/B00/HOOKSECRET",
+        ],
+        mounts: [],
+        restart_count: 1u64,
+        exit_code: 0i64,
+        oom_killed: false,
+        error_message: "",
+        started_at: "",
+        finished_at: "",
+    }
+    // 2. Clean previous INFO logs must NOT invent a KUBE_PREVIOUS_CRASH finding.
+    let info_prev = [LogLine { stream: .Stdout, timestamp: .None, text: "INFO graceful shutdown complete" }]
+    // 3. Completed Job pod reusing an IP must NOT be blamed as unhealthy peer.
+    let done_job = Workload {
+        id: "pay/old-job",
+        short_id: "pay/old-job",
+        name: "old-job",
+        image: "alpine",
+        stack: .Some("pay"),
+        service_name: .Some("old-job"),
+        state: .Exited,
+        health: .None,
+        status_text: "Succeeded (0)",
+        created_unix: 0i64,
+        ports: [],
+        networks: [NetworkEndpoint { network_name: "node-a", ip_address: "10.244.1.99", aliases: [], is_node_placement: true }],
+        exit_code: .Some(0i64),
+        endpoint_ready: false,
+    }
+    let live_healthy = Workload {
+        id: "pay/good-pod",
+        short_id: "pay/good-pod",
+        name: "good-pod",
+        image: "alpine",
+        stack: .Some("pay"),
+        service_name: .Some("good-pod"),
+        state: .Running,
+        health: .Healthy,
+        status_text: "Running",
+        created_unix: 0i64,
+        ports: [],
+        networks: [NetworkEndpoint { network_name: "node-a", ip_address: "10.244.1.99", aliases: [], is_node_placement: true }],
+        endpoint_ready: true,
+    }
+    let envy_findings = analyze_workload_root_causes(
+        secret_env_detail,
+        .None,
+        [done_job, live_healthy.clone(), secret_env_detail.workload.clone()],
+        graph,
+        [],
+        [LogLine { stream: .Stderr, timestamp: .None, text: "ERROR timeout dialing 10.244.1.99:8080" }],
+        info_prev,
+    )
+    for f in envy_findings {
+        let j = std.json.encode(f)
+        assert !j.contains("hunter2")
+        assert !j.contains("MSSQLPW")
+        assert !j.contains("SIGSECRET")
+        assert !j.contains("HOOKSECRET")
+        assert f.code != "KUBE_PREVIOUS_CRASH"
+        assert f.code != "IP_TO_UNHEALTHY_PEER"
+    }
+
+    // 4. Deployment next_step must recommend the FAILING pod, not matching_pods[0] when pod 0 is healthy.
+    let bad_dep_pod = Workload {
+        id: "pay/dep-b-crash",
+        short_id: "pay/dep-b-crash",
+        name: "dep-b-crash",
+        image: "alpine",
+        stack: .Some("pay"),
+        service_name: .Some("dep"),
+        state: .Restarting,
+        health: .Unhealthy,
+        status_text: "CrashLoopBackOff",
+        created_unix: 0i64,
+        ports: [],
+        networks: [],
+        endpoint_ready: false,
+    }
+    let dep_next_findings = analyze_deployment_root_causes(stalled_dep, [live_healthy.clone(), bad_dep_pod.clone()])
+    assert dep_next_findings.len() == 1u64
+    assert dep_next_findings[0].next_step.contains("pay/dep-b-crash")
+    assert !dep_next_findings[0].next_step.contains("pay/good-pod")
+
+    // 5. Partially ready Service (1/2 ready) emits SERVICE_PARTIAL_ENDPOINTS naming the unready pod.
+    let partial_svc = ServiceSummary {
+        id: "pay/web",
+        ns: "pay",
+        name: "web",
+        service_type: "ClusterIP",
+        cluster_ip: "10.96.0.9",
+        ports: [],
+        selector: [LabelEntry { key: "app", value: "web" }],
+        has_selector: true,
+        matched_pods: 2u64,
+        ready_pods: 1u64,
+        is_broken: false,
+        issue_summary: "",
+    }
+    let partial_findings = analyze_service_root_causes(partial_svc, [live_healthy, bad_dep_pod])
+    assert partial_findings.len() == 1u64
+    assert partial_findings[0].code == "SERVICE_PARTIAL_ENDPOINTS"
+    assert partial_findings[0].next_step.contains("pay/dep-b-crash")
+}

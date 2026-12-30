@@ -1,0 +1,92 @@
+namespace workbench
+
+pub service Clipboard {
+    fn write_text(text: str) -> Result<str, str>;
+}
+
+priv fn try_clipboard_tool(program: str, args: [str], text: str) -> bool
+    needs { std.sys.Process }
+{
+    let arg_vec: Vec<str> = []
+    for a in args {
+        arg_vec.push(a.clone())
+    }
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: move arg_vec,
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0u64,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => move c,
+        .Err(_) => return false,
+    }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    let raw = std.bytes.Bytes.into_vec(move bytes)
+    match try child.write_all(raw) {
+        .Ok(_) => (),
+        .Err(_) => {
+            std.sys.IoChild.abort(move child)
+            return false
+        },
+    }
+    child.close_stdin()
+    match try child.wait_within(1_500_000_000u64) {
+        .Ok(.Some(exit_info)) => {
+            let ok = match exit_info {
+                .Code { code } => code == 0u8,
+                _ => false,
+            }
+            // Close without abort() so xclip/wl-copy's forked selection holder stays alive after exit 0.
+            match try std.sys.IoChild.close_exit(move child) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            ok
+        },
+        _ => {
+            std.sys.IoChild.abort(move child)
+            false
+        },
+    }
+}
+
+pub layer Clipboard.Live: Clipboard
+    needs { std.sys.Process }
+{
+    fn write_text(text: str) -> Result<str, str> {
+        if try_clipboard_tool("pbcopy", [], text) {
+            return .Ok("pbcopy")
+        }
+        if try_clipboard_tool("wl-copy", [], text) {
+            return .Ok("wl-copy")
+        }
+        if try_clipboard_tool("xclip", ["-selection", "clipboard"], text) {
+            return .Ok("xclip")
+        }
+        if try_clipboard_tool("xsel", ["--clipboard", "--input"], text) {
+            return .Ok("xsel")
+        }
+        if try_clipboard_tool("clip.exe", [], text) {
+            return .Ok("clip.exe")
+        }
+        .Err("no clipboard utility found (install pbcopy, wl-copy, xclip, xsel, or clip.exe)")
+    }
+}
+
+pub layer Clipboard.Memory(buf: std.sync.Shared<std.sync.Mutex<str>>): Clipboard {
+    fn write_text(text: str) -> Result<str, str> {
+        buf.with { m => m.with { mut b => b = text.clone() } }
+        .Ok("memory")
+    }
+}

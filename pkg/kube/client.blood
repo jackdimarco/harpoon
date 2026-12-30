@@ -267,7 +267,7 @@ pub fn list_pod_events(id: str) -> Vec<domain.RuntimeEvent>
     list_pod_events_with_uid(id, "")?
 }
 
-pub fn diagnose() -> Vec<domain.HealthIssue>
+pub fn diagnose_pods() -> Vec<domain.HealthIssue>
     needs { Transport }
     fails { Error }
 {
@@ -275,10 +275,78 @@ pub fn diagnose() -> Vec<domain.HealthIssue>
     domain.diagnose_workloads(workloads)
 }
 
+priv fn is_rbac_or_missing(err: Error) -> Option<u16> {
+    match err {
+        .Api { status: 403u16, .. } => .Some(403u16),
+        .Api { status: 404u16, .. } => .Some(404u16),
+        .NotFound { .. } => .Some(404u16),
+        _ => .None,
+    }
+}
+
+pub fn diagnose() -> Vec<domain.HealthIssue>
+    needs { Transport }
+    fails { Error }
+{
+    let workloads = list_workloads()?
+    let issues = domain.diagnose_workloads(workloads)
+    // Only RBAC/unavailable 403/404 degrades gracefully (with an explicit warning note); 500/decode errors fail loudly.
+    let deployments: Vec<domain.DeploymentSummary> = match try list_deployments("") {
+        .Ok(ds) => move ds,
+        .Err(err) => match is_rbac_or_missing(err) {
+            .Some(code) => {
+                issues.push(domain.HealthIssue {
+                    workload_id: "deploy/cluster",
+                    workload_name: "deploy/cluster",
+                    stack_name: "cluster",
+                    severity: .Warning,
+                    summary: "Deployment checks skipped (Kubernetes API HTTP $code)",
+                })
+                []
+            },
+            .None => fail err,
+        },
+    }
+    let services: Vec<domain.ServiceSummary> = match try list_services_raw("") {
+        .Ok(raw) => domain.resolve_services_against_pods_and_deployments(raw, workloads, deployments),
+        .Err(err) => match is_rbac_or_missing(err) {
+            .Some(code) => {
+                issues.push(domain.HealthIssue {
+                    workload_id: "svc/cluster",
+                    workload_name: "svc/cluster",
+                    stack_name: "cluster",
+                    severity: .Warning,
+                    summary: "Service checks skipped (Kubernetes API HTTP $code)",
+                })
+                []
+            },
+            .None => fail err,
+        },
+    }
+    for res_issue in domain.diagnose_kube_resources(services, deployments) {
+        issues.push(res_issue.clone())
+    }
+    move issues
+}
+
 pub fn build_topology() -> domain.TopologyGraph
     needs { Transport }
     fails { Error }
 {
     let details = list_workload_details(true)?
-    domain.build_topology(details)
+    let services: Vec<domain.ServiceSummary> = match try list_services_raw("") {
+        .Ok(s) => move s,
+        .Err(err) => match is_rbac_or_missing(err) {
+            .Some(_) => [],
+            .None => fail err,
+        },
+    }
+    let deployments: Vec<domain.DeploymentSummary> = match try list_deployments("") {
+        .Ok(d) => move d,
+        .Err(err) => match is_rbac_or_missing(err) {
+            .Some(_) => [],
+            .None => fail err,
+        },
+    }
+    domain.build_kube_topology(details, services, deployments)
 }

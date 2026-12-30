@@ -808,6 +808,57 @@ priv fn sim_metrics_json(path: str) -> Option<str> {
     .None
 }
 
+priv fn sim_services_json(path: str) -> str {
+    let prod_svcs = [
+        r#"{"metadata":{"name":"checkout-api","namespace":"production"},"spec":{"type":"ClusterIP","clusterIP":"10.96.10.20","selector":{"app":"checkout-api"},"ports":[{"name":"http","port":8080,"targetPort":8080,"protocol":"TCP"}]}}"#,
+        r#"{"metadata":{"name":"postgres","namespace":"production"},"spec":{"type":"ClusterIP","clusterIP":"10.96.10.5","selector":{"app":"postgres"},"ports":[{"name":"pg","port":5432,"targetPort":5432,"protocol":"TCP"}]}}"#,
+        r#"{"metadata":{"name":"web-frontend","namespace":"production"},"spec":{"type":"LoadBalancer","clusterIP":"10.96.10.10","selector":{"app":"web-frontend"},"ports":[{"name":"http","port":80,"targetPort":3000,"protocol":"TCP"}]}}"#,
+    ]
+    let pay_svcs = [
+        r#"{"metadata":{"name":"fraud-scoring","namespace":"payments"},"spec":{"type":"ClusterIP","clusterIP":"10.96.20.40","selector":{"app":"fraud-scorer","tier":"ml-v2"},"ports":[{"name":"grpc","port":8000,"targetPort":8000,"protocol":"TCP"}]}}"#,
+    ]
+    let items: Vec<str> = []
+    if path == "/api/v1/services" || path == "/api/v1/namespaces/production/services" {
+        for s in prod_svcs { items.push(s.clone()) }
+    }
+    if path == "/api/v1/services" || path == "/api/v1/namespaces/payments/services" {
+        for s in pay_svcs { items.push(s.clone()) }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"apiVersion":"v1","kind":"ServiceList","items":["#)
+    for i in 0..items.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str(items[i])
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { std.Malformed { .. } => r#"{"items":[]}"# }
+}
+
+priv fn sim_deployments_json(path: str) -> str {
+    let prod_deps = [
+        r#"{"metadata":{"name":"checkout-api","namespace":"production"},"spec":{"replicas":2,"selector":{"matchLabels":{"app":"checkout-api"}}},"status":{"readyReplicas":0,"availableReplicas":0,"updatedReplicas":2,"unavailableReplicas":2,"conditions":[{"type":"Progressing","status":"False","reason":"ProgressDeadlineExceeded","message":"ReplicaSet checkout-api-7f9b8c has timed out progressing."},{"type":"Available","status":"False","reason":"MinimumReplicasUnavailable","message":"Deployment does not have minimum availability."}]}}"#,
+        r#"{"metadata":{"name":"web-frontend","namespace":"production"},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"web-frontend"}}},"status":{"readyReplicas":1,"availableReplicas":1,"updatedReplicas":1,"unavailableReplicas":0,"conditions":[{"type":"Available","status":"True","reason":"MinimumReplicasAvailable"}]}}"#,
+    ]
+    let pay_deps = [
+        r#"{"metadata":{"name":"billing-worker","namespace":"payments"},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"billing-worker"}}},"status":{"readyReplicas":0,"availableReplicas":0,"updatedReplicas":1,"unavailableReplicas":1,"conditions":[{"type":"Available","status":"False","reason":"MinimumReplicasUnavailable","message":"0 of 1 replicas available."}]}}"#,
+    ]
+    let items: Vec<str> = []
+    if path == "/apis/apps/v1/deployments" || path == "/apis/apps/v1/namespaces/production/deployments" {
+        for d in prod_deps { items.push(d.clone()) }
+    }
+    if path == "/apis/apps/v1/deployments" || path == "/apis/apps/v1/namespaces/payments/deployments" {
+        for d in pay_deps { items.push(d.clone()) }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"apiVersion":"apps/v1","kind":"DeploymentList","items":["#)
+    for i in 0..items.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str(items[i])
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { std.Malformed { .. } => r#"{"items":[]}"# }
+}
+
 priv fn sim_dispatch(method: http.Method, path: str, _body_json: str) -> RawResponse {
     if method == http.Method.Get && path.starts_with("/apis/metrics.k8s.io/v1beta1/") {
         if sim_metrics_json(path) is .Some(body) {
@@ -821,7 +872,19 @@ priv fn sim_dispatch(method: http.Method, path: str, _body_json: str) -> RawResp
             body: std.bytes.of_str(r#"{"message":"pod metrics not found"}"#),
         }
     }
-    if method == http.Method.Get && path == "/api/v1/pods" {
+    if method == http.Method.Get && (path == "/api/v1/services" || (path.starts_with("/api/v1/namespaces/") && path.ends_with("/services"))) {
+        return RawResponse {
+            status: 200u16,
+            body: std.bytes.of_str(sim_services_json(path)),
+        }
+    }
+    if method == http.Method.Get && (path == "/apis/apps/v1/deployments" || (path.starts_with("/apis/apps/v1/namespaces/") && path.ends_with("/deployments"))) {
+        return RawResponse {
+            status: 200u16,
+            body: std.bytes.of_str(sim_deployments_json(path)),
+        }
+    }
+    if method == http.Method.Get && (path == "/api/v1/pods" || (path.starts_with("/api/v1/namespaces/") && path.ends_with("/pods"))) {
         return RawResponse {
             status: 200u16,
             body: std.bytes.of_str(sim_pods_json()),

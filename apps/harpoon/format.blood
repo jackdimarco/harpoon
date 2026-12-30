@@ -130,7 +130,8 @@ pub fn format_topology(graph: domain.TopologyGraph) -> str {
     out.push_str("Nodes (${graph.nodes.len()}):\n")
     for n in graph.nodes {
         let flag = if n.is_unhealthy { "UNHEALTHY" } else { "ok" }
-        out.push_str("  [${tier_name(n.tier)}] ${n.name} (${n.stack})  status=$flag  net=${n.network_label}\n")
+        let roll = if !n.rollout_label.is_empty() { "  deploy=${n.rollout_label}" } else { "" }
+        out.push_str("  [${tier_name(n.tier)}] ${n.name} (${n.stack})  status=$flag  net=${n.network_label}$roll\n")
     }
     out.push_str("\nEdges (${graph.edges.len()}):\n")
     if graph.edges.is_empty() {
@@ -149,6 +150,12 @@ pub fn format_topology(graph: domain.TopologyGraph) -> str {
             }
             let health_lbl = if e.unhealthy { " [TARGET UNHEALTHY]" } else { "" }
             out.push_str("  $from_name -> $to_name  ($kind_lbl: ${e.label})$health_lbl\n")
+        }
+    }
+    if !graph.broken_services.is_empty() {
+        out.push_str("\nBroken Services (${graph.broken_services.len()}):\n")
+        for svc in graph.broken_services {
+            out.push_str("  [BROKEN] ${svc.id} (${svc.service_type}): ${svc.issue_summary}\n")
         }
     }
     try { out.to_str()? } catch { std.Malformed { .. } => "<format error>\n" }
@@ -254,6 +261,52 @@ pub fn format_contexts(
         let mark = if is_active { "*" } else { " " }
         let cluster = if ctx.cluster.is_empty() { "-" } else { ctx.cluster }
         out.push_str("$mark ${ctx.name}  cluster=$cluster  namespace=${ctx.default_namespace}\n")
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "<format error>\n" }
+}
+
+pub fn format_services(services: [domain.ServiceSummary]) -> str {
+    if services.is_empty() {
+        return "No Kubernetes services found.\n"
+    }
+    let out = std.bytes.Bytes.new()
+    for svc in services {
+        let status = if !svc.endpoints_known {
+            "unknown (${svc.endpoints_note})"
+        } else if svc.is_broken {
+            "BROKEN (${svc.issue_summary})"
+        } else if !svc.has_selector {
+            "selectorless"
+        } else if !svc.issue_summary.is_empty() {
+            "${svc.ready_pods}/${svc.matched_pods} (${svc.issue_summary})"
+        } else {
+            "${svc.ready_pods}/${svc.matched_pods} ready"
+        }
+        let ports_s = if svc.ports.is_empty() {
+            "-"
+        } else {
+            let pb = std.bytes.Bytes.new()
+            for i in 0..svc.ports.len() {
+                if i > 0u64 { pb.push_str(",") }
+                let p = svc.ports[i]
+                pb.push_str("${p.port}->${p.target_port}/${p.protocol}")
+            }
+            try { pb.to_str()? } catch { std.Malformed { .. } => "-" }
+        }
+        let ip = if svc.cluster_ip.is_empty() { "-" } else { svc.cluster_ip }
+        out.push_str("  ${svc.id}  type=${svc.service_type}  ip=$ip  ports=$ports_s  endpoints=$status\n")
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "<format error>\n" }
+}
+
+pub fn format_deployments(deployments: [domain.DeploymentSummary]) -> str {
+    if deployments.is_empty() {
+        return "No Kubernetes deployments found.\n"
+    }
+    let out = std.bytes.Bytes.new()
+    for dep in deployments {
+        let cond = if !dep.condition_message.is_empty() { "  note=${dep.condition_message}" } else { "" }
+        out.push_str("  ${dep.id}  status=${dep.rollout_status}  ready=${dep.ready_replicas}/${dep.desired_replicas}  updated=${dep.updated_replicas}  unavailable=${dep.unavailable_replicas}$cond\n")
     }
     try { out.to_str()? } catch { std.Malformed { .. } => "<format error>\n" }
 }

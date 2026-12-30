@@ -37,6 +37,8 @@ echo "==> smoke run (demo Docker mode)"
 
 echo "==> smoke run (demo Kubernetes mode)"
 /tmp/harpoon-build/harpoon --demo --k8s contexts
+/tmp/harpoon-build/harpoon --demo --k8s services
+/tmp/harpoon-build/harpoon --demo --k8s deployments
 /tmp/harpoon-build/harpoon --demo --k8s ps
 /tmp/harpoon-build/harpoon --demo --k8s diagnose
 /tmp/harpoon-build/harpoon --demo --k8s topology

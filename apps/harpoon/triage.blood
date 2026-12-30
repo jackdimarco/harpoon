@@ -227,11 +227,17 @@ pub fn build_incident_bundle(
             if raw.is_empty() {
                 return (true, .None, "explain_failure: id cannot be empty")
             }
+            if is_k8s && raw.starts_with("svc/") {
+                return (true, .None, "explain_failure only supports pod/container workloads; '$raw' is a Kubernetes Service (use list_services / 'harpoon --k8s services' instead)")
+            }
+            if is_k8s && raw.starts_with("deploy/") {
+                return (true, .None, "explain_failure only supports pod/container workloads; '$raw' is a Kubernetes Deployment (use list_deployments / 'harpoon --k8s deployments' instead)")
+            }
             raw
         },
         .None => {
             let issues = if is_k8s {
-                match try kube.diagnose() {
+                match try kube.diagnose_pods() {
                     .Ok(v) => v,
                     .Err(err) => return (true, .None, kube_err_summary(err)),
                 }
@@ -243,7 +249,14 @@ pub fn build_incident_bundle(
             }
             match pick_worst_issue(issues) {
                 .Some(worst) => worst.workload_id,
-                .None => return (true, .None, "all workloads look healthy; pass an explicit workload id to explain a healthy workload"),
+                .None => {
+                    let healthy_msg = if is_k8s {
+                        "all pods look healthy (use list_services or list_deployments to check cluster services and rollouts); pass an explicit namespace/pod id to explain a healthy pod"
+                    } else {
+                        "all workloads look healthy; pass an explicit workload id to explain a healthy workload"
+                    }
+                    return (true, .None, healthy_msg)
+                },
             }
         },
     }
@@ -311,7 +324,7 @@ pub fn build_incident_bundle(
             false,
             .Some(IncidentBundle {
                 provider: "kubernetes",
-                workload: w,
+                workload: domain.strip_workload_labels(w),
                 safe_config,
                 stats,
                 stats_note,
@@ -379,7 +392,7 @@ pub fn build_incident_bundle(
         false,
         .Some(IncidentBundle {
             provider: "docker",
-            workload: w,
+            workload: domain.strip_workload_labels(w),
             safe_config,
             stats,
             stats_note,

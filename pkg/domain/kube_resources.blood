@@ -1,0 +1,316 @@
+namespace domain
+
+@derive(Eq, Show, std.Json)
+pub struct LabelEntry {
+    pub key: str,
+    pub value: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ServicePort {
+    pub name: str,
+    pub port: u16,
+    pub target_port: str,
+    pub protocol: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ServiceSummary {
+    pub id: str,
+    @std.Json(rename: "namespace") pub ns: str,
+    pub name: str,
+    pub service_type: str,
+    pub cluster_ip: str,
+    pub ports: Vec<ServicePort>,
+    pub selector: Vec<LabelEntry>,
+    pub has_selector: bool,
+    pub publish_not_ready_addresses: bool = false,
+    pub matched_pods: u64,
+    pub ready_pods: u64,
+    pub endpoints_known: bool = true,
+    pub endpoints_note: str = "",
+    pub is_broken: bool,
+    pub issue_summary: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DeploymentSummary {
+    pub id: str,
+    @std.Json(rename: "namespace") pub ns: str,
+    pub name: str,
+    pub desired_replicas: u64,
+    pub ready_replicas: u64,
+    pub available_replicas: u64,
+    pub updated_replicas: u64,
+    pub unavailable_replicas: u64,
+    pub paused: bool,
+    pub selector: Vec<LabelEntry>,
+    pub has_match_expressions: bool,
+    pub rollout_status: str,
+    pub condition_message: str,
+    pub is_unhealthy: bool,
+}
+
+pub fn workload_has_label(w: Workload, key: str, value: str) -> bool {
+    for lbl in w.labels {
+        if lbl.key == key && lbl.value == value {
+            return true
+        }
+    }
+    false
+}
+
+pub fn workload_matches_selector(w: Workload, ns: str, selector: [LabelEntry]) -> bool {
+    if selector.is_empty() {
+        return false
+    }
+    let w_ns = match w.stack {
+        .Some(s) => s,
+        .None => "",
+    }
+    if w_ns != ns {
+        return false
+    }
+    for sel in selector {
+        if !workload_has_label(w, sel.key, sel.value) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_pod_endpoint_ready(w: Workload) -> bool {
+    w.endpoint_ready
+        && w.state == WorkloadState.Running
+        && w.total_containers > 0u64
+        && w.ready_containers == w.total_containers
+}
+
+priv fn is_completed_job_pod(w: Workload) -> bool {
+    w.state == WorkloadState.Exited
+        && w.exit_code == .Some(0i64)
+        && !w.oom_killed
+}
+
+priv fn deployment_covers_selector(dep: DeploymentSummary, svc_sel: [LabelEntry]) -> bool {
+    if dep.has_match_expressions || dep.selector.is_empty() || svc_sel.is_empty() {
+        return false
+    }
+    for req in svc_sel {
+        let found = for d in dep.selector {
+            if d.key == req.key && d.value == req.value {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+priv fn push_label_bucket(
+    mut map: Map<str, u64>,
+    mut buckets: Vec<Vec<u64>>,
+    key: str,
+    idx: u64,
+) {
+    match map.lookup(key) {
+        .Some(bix) => buckets[bix].push(idx),
+        .None => {
+            let bix = buckets.len()
+            let b: Vec<u64> = [idx]
+            buckets.push(move b)
+            map.insert(key.clone(), bix)
+        },
+    }
+}
+
+priv fn label_index_key(ns: str, k: str, v: str) -> str {
+    "$ns\x1f$k\x1f$v"
+}
+
+pub struct PodLabelIndex {
+    pub map: Map<str, u64>,
+    pub buckets: Vec<Vec<u64>>,
+}
+
+pub fn build_pod_label_index(workloads: [Workload]) -> PodLabelIndex {
+    let map: Map<str, u64> = std.Map.new()
+    let buckets: Vec<Vec<u64>> = []
+    for idx in 0..workloads.len() {
+        let w = workloads[idx]
+        let ns = match w.stack {
+            .Some(s) => s,
+            .None => "",
+        }
+        if ns.is_empty() {
+            continue
+        }
+        for lbl in w.labels {
+            push_label_bucket(mut map, mut buckets, label_index_key(ns, lbl.key, lbl.value), idx)
+        }
+    }
+    PodLabelIndex {
+        map: move map,
+        buckets: move buckets,
+    }
+}
+
+pub fn match_selector_indices(
+    index: PodLabelIndex,
+    workloads: [Workload],
+    ns: str,
+    selector: [LabelEntry],
+) -> Vec<u64> {
+    if selector.is_empty() || ns.is_empty() {
+        return []
+    }
+    // Pick the smallest inverted bucket among all selector pairs for fast intersection.
+    let best_bix: Option<u64> = .None
+    let best_len: u64 = 0u64
+    for sel in selector {
+        let key = label_index_key(ns, sel.key, sel.value)
+        match index.map.lookup(key) {
+            .None => return [],
+            .Some(bix) => {
+                let blen = index.buckets[bix].len()
+                if best_bix is .None || blen < best_len {
+                    best_bix = .Some(bix)
+                    best_len = blen
+                }
+            },
+        }
+    }
+    let start_bix = match best_bix {
+        .Some(b) => b,
+        .None => return [],
+    }
+    let out: Vec<u64> = []
+    for idx in index.buckets[start_bix] {
+        if workload_matches_selector(workloads[idx], ns, selector) {
+            out.push(idx)
+        }
+    }
+    move out
+}
+
+pub fn resolve_services_against_pods(
+    services: [ServiceSummary],
+    workloads: [Workload],
+) -> Vec<ServiceSummary> {
+    resolve_services_against_pods_and_deployments(services, workloads, [])
+}
+
+pub fn resolve_services_against_pods_and_deployments(
+    services: [ServiceSummary],
+    workloads: [Workload],
+    deployments: [DeploymentSummary],
+) -> Vec<ServiceSummary> {
+    let index = build_pod_label_index(workloads)
+    let out: Vec<ServiceSummary> = []
+    for svc in services {
+        if !svc.has_selector {
+            out.push(ServiceSummary {
+                matched_pods: 0u64,
+                ready_pods: 0u64,
+                endpoints_known: true,
+                endpoints_note: "",
+                is_broken: false,
+                issue_summary: "",
+                ..svc.clone()
+            })
+            continue
+        }
+        let raw_matched = match_selector_indices(index, workloads, svc.ns, svc.selector)
+        let active_matched: u64 = 0u64
+        let ready: u64 = 0u64
+        for idx in raw_matched {
+            let w = workloads[idx]
+            if is_completed_job_pod(w) {
+                continue
+            }
+            active_matched += 1u64
+            if is_pod_endpoint_ready(w) {
+                ready += 1u64
+            }
+        }
+        let (broken, summary) = if active_matched == 0u64 {
+            let scaled_zero = for dep in deployments {
+                if dep.ns == svc.ns
+                    && dep.rollout_status == "ScaledToZero"
+                    && deployment_covers_selector(dep, svc.selector)
+                {
+                    break true
+                }
+            } else {
+                false
+            }
+            if scaled_zero {
+                (false, "scaled to zero (0/0)")
+            } else {
+                (true, "selector matches 0 pods (0 endpoints)")
+            }
+        } else if ready == 0u64 {
+            if svc.publish_not_ready_addresses {
+                (false, "publishNotReadyAddresses")
+            } else {
+                (true, "0/${active_matched} matching pods ready")
+            }
+        } else {
+            (false, "")
+        }
+        out.push(ServiceSummary {
+            matched_pods: active_matched,
+            ready_pods: ready,
+            endpoints_known: true,
+            endpoints_note: "",
+            is_broken: broken,
+            issue_summary: summary,
+            ..svc.clone()
+        })
+    }
+    move out
+}
+
+pub fn diagnose_kube_resources(
+    services: [ServiceSummary],
+    deployments: [DeploymentSummary],
+) -> Vec<HealthIssue> {
+    let issues: Vec<HealthIssue> = []
+    for svc in services {
+        if svc.is_broken {
+            issues.push(HealthIssue {
+                workload_id: "svc/${svc.id}",
+                workload_name: "svc/${svc.name}",
+                stack_name: svc.ns.clone(),
+                severity: .Critical,
+                summary: "Service ${svc.name}: ${svc.issue_summary}",
+            })
+        }
+    }
+    for dep in deployments {
+        if dep.is_unhealthy {
+            let sev = if dep.rollout_status == "Stalled" || dep.ready_replicas == 0u64 {
+                IssueSeverity.Critical
+            } else {
+                IssueSeverity.Warning
+            }
+            let detail = if !dep.condition_message.is_empty() {
+                " (${dep.condition_message})"
+            } else {
+                ""
+            }
+            issues.push(HealthIssue {
+                workload_id: "deploy/${dep.id}",
+                workload_name: "deploy/${dep.name}",
+                stack_name: dep.ns.clone(),
+                severity: sev,
+                summary: "Deployment ${dep.name} ${dep.rollout_status}: ${dep.ready_replicas}/${dep.desired_replicas} ready$detail",
+            })
+        }
+    }
+    move issues
+}

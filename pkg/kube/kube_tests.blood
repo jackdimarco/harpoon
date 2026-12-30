@@ -25,14 +25,18 @@ test "sim cluster groups namespaces and flags CrashLoopBackOff, OOMKilled, and I
         assert stacks[1].running_count == 2
         assert stacks[1].unhealthy_count == 1
 
-        let issues = diagnose()?
-        assert issues.len() == 3
-        assert issues[0].workload_name == "billing-worker-5d2a1b-9v7lp"
-        assert issues[0].workload_id == "payments/billing-worker-5d2a1b-9v7lp"
-        assert issues[1].workload_name == "checkout-api-7f9b8c-xk2p9"
-        assert issues[1].workload_id == "production/checkout-api-7f9b8c-xk2p9"
-        assert issues[2].workload_name == "fraud-scorer-8b3e1a-p4k8n"
-        assert issues[2].workload_id == "payments/fraud-scorer-8b3e1a-p4k8n"
+        let pod_issues = diagnose_pods()?
+        assert pod_issues.len() == 3
+        assert pod_issues[0].workload_name == "billing-worker-5d2a1b-9v7lp"
+        assert pod_issues[0].workload_id == "payments/billing-worker-5d2a1b-9v7lp"
+        assert pod_issues[1].workload_name == "checkout-api-7f9b8c-xk2p9"
+        assert pod_issues[1].workload_id == "production/checkout-api-7f9b8c-xk2p9"
+        assert pod_issues[2].workload_name == "fraud-scorer-8b3e1a-p4k8n"
+        assert pod_issues[2].workload_id == "payments/fraud-scorer-8b3e1a-p4k8n"
+
+        // diagnose() combines unhealthy pods + broken Services + degraded Deployments.
+        let all_issues = diagnose()?
+        assert all_issues.len() > 3u64
     }
 }
 
@@ -495,4 +499,239 @@ test "kube context validation, credential-free decoding, proxy URL parsing, and 
         assert !ContextSession.can_switch_context()
         assert (try ContextSession.switch_context("prod-us-east")) is .Err(Error.Api { status: 400u16, .. })
     }
+}
+
+priv layer RbacDeniedResourcesTransport: Transport {
+    fn request(method: http.Method, path: str) -> RawResponse fails { Error } {
+        if path.contains("/services") || path.contains("/deployments") {
+            return RawResponse { status: 403u16, body: std.bytes.of_str(r#"{"message":"forbidden"}"#) }
+        }
+        provide { Transport.Sim } {
+            Transport.request(method, path)?
+        }
+    }
+
+    fn request_json(method: http.Method, path: str, body_json: str) -> RawResponse fails { Error } {
+        provide { Transport.Sim } {
+            Transport.request_json(method, path, body_json)?
+        }
+    }
+}
+
+priv layer ServerErrorResourcesTransport: Transport {
+    fn request(method: http.Method, path: str) -> RawResponse fails { Error } {
+        if path.contains("/services") {
+            return RawResponse { status: 500u16, body: std.bytes.of_str(r#"{"message":"etcd timeout"}"#) }
+        }
+        provide { Transport.Sim } {
+            Transport.request(method, path)?
+        }
+    }
+
+    fn request_json(method: http.Method, path: str, body_json: str) -> RawResponse fails { Error } {
+        provide { Transport.Sim } {
+            Transport.request_json(method, path, body_json)?
+        }
+    }
+}
+
+priv layer PodsForbiddenTransport: Transport {
+    fn request(method: http.Method, path: str) -> RawResponse fails { Error } {
+        if path.contains("/pods") {
+            return RawResponse { status: 403u16, body: std.bytes.of_str(r#"{"message":"forbidden"}"#) }
+        }
+        provide { Transport.Sim } {
+            Transport.request(method, path)?
+        }
+    }
+
+    fn request_json(method: http.Method, path: str, body_json: str) -> RawResponse fails { Error } {
+        provide { Transport.Sim } {
+            Transport.request_json(method, path, body_json)?
+        }
+    }
+}
+
+test "kube Services and Deployments decode nullable payloads, detect broken endpoints, and degrade cleanly on 403 RBAC" {
+    let raw_svcs = r#"{
+  "items": [
+    {
+      "metadata": {"name": "api", "namespace": "prod"},
+      "spec": {
+        "type": "ClusterIP",
+        "clusterIP": "10.96.0.9",
+        "selector": {"app": "api"},
+        "ports": [
+          {"name": "http", "port": 80, "targetPort": "http-web", "protocol": "TCP"},
+          {"name": "bad", "port": 99999, "targetPort": 8080}
+        ]
+      }
+    },
+    {
+      "metadata": {"name": "ext", "namespace": "prod"},
+      "spec": {"type": "ExternalName", "clusterIP": null, "selector": null, "ports": null}
+    }
+  ]
+}"#
+    let svcs = decode_service_list(std.bytes.of_str(raw_svcs))?
+    assert svcs.len() == 2u64
+    assert svcs[0].id == "prod/api"
+    assert svcs[0].ports.len() == 1u64
+    assert svcs[0].ports[0].target_port == "http-web"
+    assert svcs[0].has_selector
+    assert svcs[1].id == "prod/ext"
+    assert !svcs[1].has_selector
+
+    let raw_deps = r#"{
+  "items": [
+    {
+      "metadata": {"name": "scaled-zero", "namespace": "prod"},
+      "spec": {"replicas": 0, "selector": null},
+      "status": {"readyReplicas": null, "availableReplicas": null, "conditions": null}
+    },
+    {
+      "metadata": {"name": "default-one", "namespace": "prod"},
+      "spec": {"replicas": null, "selector": {"matchLabels": {"app": "one"}}},
+      "status": {"readyReplicas": 1, "availableReplicas": 1, "updatedReplicas": 1}
+    },
+    {
+      "metadata": {"name": "stalled", "namespace": "prod"},
+      "spec": {"replicas": 3, "selector": {"matchLabels": {"app": "stalled"}}},
+      "status": {
+        "readyReplicas": 1,
+        "availableReplicas": 1,
+        "unavailableReplicas": 2,
+        "conditions": [{"type": "Progressing", "status": "False", "reason": "\u001b[31mProgressDeadlineExceeded\u001b[0m"}]
+      }
+    }
+  ]
+}"#
+    let deps = decode_deployment_list(std.bytes.of_str(raw_deps))?
+    assert deps.len() == 3u64
+    assert deps[0].name == "default-one"
+    assert deps[0].desired_replicas == 1u64
+    assert !deps[0].is_unhealthy
+    assert deps[1].name == "scaled-zero"
+    assert deps[1].rollout_status == "ScaledToZero"
+    assert !deps[1].is_unhealthy
+    assert deps[2].name == "stalled"
+    assert deps[2].rollout_status == "Stalled"
+    assert deps[2].condition_message == "ProgressDeadlineExceeded"
+    assert deps[2].is_unhealthy
+
+    provide { Transport.Sim } {
+        let sim_svcs = list_services("")?
+        assert sim_svcs.len() == 4u64
+        let pay_svcs = list_services("payments")?
+        assert pay_svcs.len() == 1u64
+        assert pay_svcs[0].id == "payments/fraud-scoring"
+        assert pay_svcs[0].is_broken
+        assert pay_svcs[0].matched_pods == 0u64
+
+        let sim_deps = list_deployments("")?
+        assert sim_deps.len() == 3u64
+        let topo = build_topology()?
+        assert topo.broken_services.len() == 2u64
+        assert topo.edges.len() == 3u64
+        assert topo.edges[0].via_service
+
+        assert (try list_services("prod%2Fsecrets")) is .Err(_)
+        assert (try list_deployments("prod%2Fsecrets")) is .Err(_)
+    }
+
+    // Pods-only RBAC (403 on services & deployments) degrades gracefully with explicit Warning notes.
+    provide { RbacDeniedResourcesTransport } {
+        let g = build_topology()?
+        assert g.nodes.len() == 5u64
+        assert g.broken_services.is_empty()
+        let iss = diagnose()?
+        // 3 unhealthy pods + 2 explicit RBAC skipped warnings (services + deployments).
+        assert iss.len() == 5u64
+        assert iss[3].severity == domain.IssueSeverity.Warning
+        assert iss[3].summary.contains("HTTP 403")
+        assert iss[4].severity == domain.IssueSeverity.Warning
+        assert iss[4].summary.contains("HTTP 403")
+    }
+
+    // Unexpected 500 on /api/v1/services must fail diagnose() and build_topology() loudly (never report healthy).
+    provide { ServerErrorResourcesTransport } {
+        assert (try diagnose()) is .Err(Error.Api { status: 500u16, .. })
+        assert (try build_topology()) is .Err(Error.Api { status: 500u16, .. })
+    }
+
+    // Unreadable /api/v1/pods must mark selector-backed Services endpoints_known=false instead of 0/0 ready.
+    provide { PodsForbiddenTransport } {
+        let svcs = list_services("")?
+        assert svcs.len() == 4u64
+        for s in svcs {
+            assert !s.endpoints_known
+            assert !s.is_broken
+            assert s.endpoints_note.contains("HTTP 403")
+        }
+    }
+
+    // Pod Ready=False readiness gate and deletionTimestamp must mark endpoint_ready=false.
+    let gated_pods = r#"{
+  "items": [
+    {
+      "metadata": {"name": "gated-0", "namespace": "prod", "labels": {"app": "gated"}},
+      "spec": {"containers": [{"name": "app", "image": "app:1"}]},
+      "status": {
+        "phase": "Running",
+        "conditions": [{"type": "Ready", "status": "False"}],
+        "containerStatuses": [{"name": "app", "ready": true}]
+      }
+    },
+    {
+      "metadata": {"name": "term-0", "namespace": "prod", "deletionTimestamp": "2026-12-29T18:00:00Z", "labels": {"app": "term"}},
+      "spec": {"containers": [{"name": "app", "image": "app:1"}]},
+      "status": {
+        "phase": "Running",
+        "conditions": [{"type": "Ready", "status": "True"}],
+        "containerStatuses": [{"name": "app", "ready": true}]
+      }
+    }
+  ]
+}"#
+    let g_ws = decode_pod_list(std.bytes.of_str(gated_pods))?
+    assert g_ws.len() == 2u64
+    assert !g_ws[0].endpoint_ready
+    assert !g_ws[1].endpoint_ready
+    assert !domain.is_pod_endpoint_ready(g_ws[0])
+    assert !domain.is_pod_endpoint_ready(g_ws[1])
+
+    // Missing or null pod list items must fail decode instead of silently returning empty.
+    assert (try decode_pod_list(std.bytes.of_str("{}"))) is .Err(Error.Decode { .. })
+    assert (try decode_pod_list(std.bytes.of_str(r#"{"items":null}"#))) is .Err(Error.Decode { .. })
+
+    // ExternalName ignores spec.selector; negative replicas fail decode; surge/incomplete/paused/stale/ReplicaFailure classify cleanly; condition message secrets never leak.
+    let ext_with_sel = r#"{"items":[{"metadata":{"name":"ext","namespace":"prod"},"spec":{"type":"ExternalName","selector":{"app":"sneaky"}}}]}"#
+    let ext_svcs = decode_service_list(std.bytes.of_str(ext_with_sel))?
+    assert !ext_svcs[0].has_selector
+    assert ext_svcs[0].selector.is_empty()
+
+    let neg_rep = r#"{"items":[{"metadata":{"name":"bad","namespace":"prod"},"spec":{"replicas":-3}}]}"#
+    assert (try decode_deployment_list(std.bytes.of_str(neg_rep))) is .Err(Error.Decode { .. })
+
+    let rollout_cases = r#"{
+  "items": [
+    {"metadata":{"name":"a-surge","namespace":"prod","generation":2},"spec":{"replicas":3},"status":{"observedGeneration":2,"readyReplicas":3,"availableReplicas":3,"updatedReplicas":2,"unavailableReplicas":1}},
+    {"metadata":{"name":"b-incomplete","namespace":"prod","generation":2},"spec":{"replicas":2},"status":{"observedGeneration":2,"readyReplicas":2,"availableReplicas":2,"updatedReplicas":1}},
+    {"metadata":{"name":"c-paused","namespace":"prod","generation":2},"spec":{"replicas":3,"paused":true},"status":{"observedGeneration":2,"readyReplicas":3,"availableReplicas":3,"updatedReplicas":1}},
+    {"metadata":{"name":"d-stale","namespace":"prod","generation":5},"spec":{"replicas":2},"status":{"observedGeneration":4,"readyReplicas":2,"availableReplicas":2,"updatedReplicas":2}},
+    {"metadata":{"name":"e-secret-msg","namespace":"prod"},"spec":{"replicas":1},"status":{"readyReplicas":0,"conditions":[{"type":"Progressing","status":"False","reason":"","message":"password=CANARY77 https://joe:KEY@x/a?token=SECRET"}]}},
+    {"metadata":{"name":"f-repfail","namespace":"prod"},"spec":{"replicas":2},"status":{"readyReplicas":2,"availableReplicas":2,"updatedReplicas":2,"conditions":[{"type":"ReplicaFailure","status":"True","reason":"FailedCreate"}]}}
+  ]
+}"#
+    let rdeps = decode_deployment_list(std.bytes.of_str(rollout_cases))?
+    assert rdeps.len() == 6u64
+    assert rdeps[0].rollout_status == "Progressing" && !rdeps[0].is_unhealthy
+    assert rdeps[1].rollout_status == "Progressing" && !rdeps[1].is_unhealthy
+    assert rdeps[2].rollout_status == "Paused" && !rdeps[2].is_unhealthy
+    assert rdeps[3].rollout_status == "Progressing" && !rdeps[3].is_unhealthy
+    assert rdeps[4].rollout_status == "Stalled" && rdeps[4].is_unhealthy
+    assert !rdeps[4].condition_message.contains("CANARY77")
+    assert !rdeps[4].condition_message.contains("SECRET")
+    assert rdeps[5].rollout_status == "Degraded" && rdeps[5].is_unhealthy
+    assert rdeps[5].condition_message == "FailedCreate"
 }

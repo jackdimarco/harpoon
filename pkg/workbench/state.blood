@@ -142,6 +142,24 @@ pub fn scoped_unhealthy_count(s: State) -> u64 {
     count
 }
 
+priv fn workload_matches_topo_service(s: State, workload_id: str, raw_query: str) -> bool {
+    let q = domain.ascii_lower_str(raw_query.trim())
+    if q.is_empty() {
+        return false
+    }
+    for n in s.topology.nodes {
+        if n.workload_id == workload_id {
+            for svc in n.service_names {
+                if domain.ascii_lower_str(svc).contains(q) {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+    false
+}
+
 pub fn visible_workloads(s: State) -> Vec<domain.Workload> {
     let base = scoped_workloads(s)
     let filtered: Vec<domain.Workload> = []
@@ -149,7 +167,9 @@ pub fn visible_workloads(s: State) -> Vec<domain.Workload> {
         if s.filter_mode == FilterMode.Unhealthy && !domain.is_workload_unhealthy(w) {
             continue
         }
-        if !domain.workload_matches_query(w, s.search_query) {
+        if !domain.workload_matches_query(w, s.search_query)
+            && !workload_matches_topo_service(s, w.id, s.search_query)
+        {
             continue
         }
         filtered.push(w.clone())

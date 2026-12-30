@@ -72,6 +72,8 @@ pub struct Workload {
     pub containers: Vec<str> = [],
     pub exit_code: Option<i64> = .None,
     pub oom_killed: bool = false,
+    pub endpoint_ready: bool = true,
+    pub labels: Vec<LabelEntry> = [],
 }
 
 @derive(Eq, Show, std.Json)
@@ -141,6 +143,24 @@ pub fn parse_health(raw: str) -> HealthStatus {
         "unhealthy" => .Unhealthy,
         "starting" => .Starting,
         _ => .None,
+    }
+}
+
+pub fn strip_workload_labels(w: Workload) -> Workload {
+    Workload {
+        labels: [],
+        ..w.clone()
+    }
+}
+
+pub fn strip_stack_labels(s: Stack) -> Stack {
+    let ws: Vec<Workload> = []
+    for w in s.workloads {
+        ws.push(strip_workload_labels(w))
+    }
+    Stack {
+        workloads: move ws,
+        ..s.clone()
     }
 }
 

@@ -15,6 +15,8 @@ Commands:
                                         Show parsed container or pod logs
   events [id] [--namespace NS] [--warnings]
                                         Show Kubernetes cluster, namespace, or pod events
+  services [--namespace NS]             List Kubernetes Services with label-selector endpoint health
+  deployments [--namespace NS]          List Kubernetes Deployments with rollout replica status
   contexts                              List configured Kubernetes contexts (read-only, no credentials)
   stats <id> | --k8s stats [id]         Show live CPU and memory usage vs. limits
   explain [id]                          Build a single-shot incident triage bundle (safe config, stats, topology, events, logs)
@@ -318,6 +320,74 @@ priv fn run_command(cfg: CliConfig) -> u8
                     "${std.json.encode(filtered)}\n"
                 } else {
                     format_events(filtered)
+                }
+                std.sys.Stdio.write_out(body)?
+                0u8
+            },
+            "services" => {
+                if !cfg.k8s {
+                    std.sys.Stdio.eprintln("harpoon services: Kubernetes services require --k8s")
+                    return 2u8
+                }
+                let ns = ""
+                let j: u64 = 0
+                while j < cfg.rest.len() {
+                    let tok = cfg.rest[j]
+                    if tok == "--namespace" || tok == "-n" {
+                        if !ns.is_empty() {
+                            std.sys.Stdio.eprintln("harpoon services: --namespace specified more than once")
+                            return 2u8
+                        }
+                        if j + 1 >= cfg.rest.len() || cfg.rest[j + 1].is_empty() {
+                            std.sys.Stdio.eprintln("harpoon services: --namespace requires a non-empty value")
+                            return 2u8
+                        }
+                        ns = cfg.rest[j + 1].clone()
+                        j += 2
+                    } else {
+                        std.sys.Stdio.eprintln("harpoon services: unknown argument '$tok'")
+                        return 2u8
+                    }
+                }
+                let svcs = kube.list_services(ns)?
+                let body = if cfg.json {
+                    "${std.json.encode(svcs)}\n"
+                } else {
+                    format_services(svcs)
+                }
+                std.sys.Stdio.write_out(body)?
+                0u8
+            },
+            "deployments" => {
+                if !cfg.k8s {
+                    std.sys.Stdio.eprintln("harpoon deployments: Kubernetes deployments require --k8s")
+                    return 2u8
+                }
+                let ns = ""
+                let j: u64 = 0
+                while j < cfg.rest.len() {
+                    let tok = cfg.rest[j]
+                    if tok == "--namespace" || tok == "-n" {
+                        if !ns.is_empty() {
+                            std.sys.Stdio.eprintln("harpoon deployments: --namespace specified more than once")
+                            return 2u8
+                        }
+                        if j + 1 >= cfg.rest.len() || cfg.rest[j + 1].is_empty() {
+                            std.sys.Stdio.eprintln("harpoon deployments: --namespace requires a non-empty value")
+                            return 2u8
+                        }
+                        ns = cfg.rest[j + 1].clone()
+                        j += 2
+                    } else {
+                        std.sys.Stdio.eprintln("harpoon deployments: unknown argument '$tok'")
+                        return 2u8
+                    }
+                }
+                let deps = kube.list_deployments(ns)?
+                let body = if cfg.json {
+                    "${std.json.encode(deps)}\n"
+                } else {
+                    format_deployments(deps)
                 }
                 std.sys.Stdio.write_out(body)?
                 0u8

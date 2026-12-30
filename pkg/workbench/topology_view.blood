@@ -66,6 +66,28 @@ priv fn format_node_net(raw: str) -> str {
     }
 }
 
+priv fn extract_node_ip(raw: str) -> str {
+    let open = try raw.find(" (")
+    match open {
+        .Ok(pos) if raw.ends_with(")") && pos + 2 < raw.len() - 1 => raw[pos + 2..raw.len() - 1].clone(),
+        _ => "",
+    }
+}
+
+priv fn format_node_bottom(n: domain.TopoNode) -> str {
+    if !n.service_names.is_empty() {
+        let ip = extract_node_ip(n.network_label)
+        let extra = if n.service_names.len() > 1u64 { " +${n.service_names.len() - 1u64}" } else { "" }
+        let svc_cap = if extra.is_empty() { 15u64 } else { 11u64 }
+        let svc_part = "svc:${truncate_middle_label(n.service_names[0], svc_cap)}$extra"
+        if !ip.is_empty() {
+            return truncate_middle_label("$svc_part · $ip", 33u64)
+        }
+        return truncate_middle_label(svc_part, 33u64)
+    }
+    truncate_middle_label(format_node_net(n.network_label), 33u64)
+}
+
 priv fn draw_arrow_h(mut c: ui.canvas.Ctx, tip: ui.canvas.Pt, dir_x: f32, color: ui.Color) {
     let bx = tip.x - dir_x * 7.5
     let a = ui.canvas.Pt.new(bx, tip.y - 4.0)
@@ -352,13 +374,20 @@ priv fn draw_topo_column(
                         .Some(r) => r,
                         .None => 0u64,
                     }
-                    let meta_right = if restart_num > 0u64 {
+                    let meta_right = if !n.rollout_label.is_empty() {
+                        if restart_num > 0u64 {
+                            "${n.rollout_label} · ${restart_num}r"
+                        } else {
+                            n.rollout_label.clone()
+                        }
+                    } else if restart_num > 0u64 {
                         "${n.ready_containers}/${n.total_containers} · ${restart_num}r"
                     } else if n.ready_containers < n.total_containers {
                         "${n.ready_containers}/${n.total_containers} · ${n.ports_summary}"
                     } else {
                         n.ports_summary.clone()
                     }
+                    let bottom_line = format_node_bottom(n)
                     v.col_at("node", node_ix, ui.Box { h: .Fixed { pt: TOPO_CARD_H }, gap: 6.0, style: card_st }) { mut v =>
                         v.on_click(.SelectTopoNode(node_ix))
                         v.row("top", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
@@ -371,7 +400,7 @@ priv fn draw_topo_column(
                             v.space()
                             v.text("ports", meta_right, port_st)
                         }
-                        v.text("net", format_node_net(n.network_label), net_st)
+                        v.text("net", bottom_line, net_st)
                     }
                 }
             }
@@ -474,9 +503,36 @@ pub fn draw_topology(s: State, p: Palette, mut v: ui.View<Msg>) {
     let line_fail = v.style(ui.Style { bg: .Some(p.crimson_text), radius: 1.0 })
     let pass_st = v.style(ui.Style { blocks_input: false })
 
+    let q = domain.ascii_lower_str(s.search_query.trim())
+    let scoped_broken: Vec<domain.ServiceSummary> = []
+    for svc in s.topology.broken_services {
+        let in_scope = match s.selected_stack {
+            .All => true,
+            .Named { name } => svc.ns == name,
+        }
+        let matches_q = q.is_empty()
+            || domain.ascii_lower_str(svc.id).contains(q)
+            || domain.ascii_lower_str(svc.name).contains(q)
+            || domain.ascii_lower_str(svc.ns).contains(q)
+            || domain.ascii_lower_str(svc.issue_summary).contains(q)
+        if in_scope && matches_q {
+            scoped_broken.push(svc.clone())
+        }
+    }
+    let broken_bar_st = v.style(ui.Style {
+        bg: .Some(p.danger_soft),
+        border: .Some(p.crimson.with_alpha(0.6)),
+        border_w: 1.0,
+        pad: ui.Insets.xy(18.0, 6.0),
+    })
+    let broken_txt_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_MONO),
+        color: .Some(p.danger_badge_text),
+    })
+
     v.col("topo_wrap", ui.Box { h: .Fill }) { mut v =>
         v.row("topo_bar", ui.Box { h: .Hug, gap: 12.0, align: .Center, style: bar_st }) { mut v =>
-            v.text("ttl", "CONFIG REFS", lbl_st)
+            v.text("ttl", if s.provider == ProviderKind.Kubernetes { "SERVICE REFS" } else { "CONFIG REFS" }, lbl_st)
             v.text("conn", selected_connections_summary(s, visible_edges), conn_st)
             v.space()
             v.row("l_ok", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
@@ -486,6 +542,27 @@ pub fn draw_topology(s: State, p: Palette, mut v: ui.View<Msg>) {
             v.row("l_fail", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
                 v.rect("d", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 2.0 }, style: line_fail })
                 v.text("t", "Unhealthy target", legend_st)
+            }
+        }
+
+        if !scoped_broken.is_empty() {
+            v.row("broken_svc_bar", ui.Box { h: .Hug, gap: 10.0, align: .Center, style: broken_bar_st }) { mut v =>
+                draw_status_badge(p, mut v, "bs_tag", "BROKEN SVC", .Danger)
+                let summary = std.bytes.Bytes.new()
+                let show_n = if scoped_broken.len() > 2u64 { 2u64 } else { scoped_broken.len() }
+                for i in 0..show_n {
+                    if i > 0u64 { summary.push_str("  |  ") }
+                    let svc = scoped_broken[i]
+                    let sid = truncate_middle_label(svc.id, 26u64)
+                    let sdesc = truncate_middle_label(svc.issue_summary, 38u64)
+                    summary.push_str("$sid ($sdesc)")
+                }
+                let sum_s = try { summary.to_str()? } catch { std.Malformed { .. } => "broken services detected" }
+                v.text("bs_txt", sum_s, broken_txt_st)
+                if scoped_broken.len() > 2u64 {
+                    v.space()
+                    v.text("bs_more", "+${scoped_broken.len() - 2u64} more", broken_txt_st)
+                }
             }
         }
 

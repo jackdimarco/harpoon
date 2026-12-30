@@ -11,8 +11,8 @@ Commands:
   ps [-a|--all]                         List Compose stacks or Kubernetes namespaces
   topology [-a|--all]                   Show scoped service dependency topology graph
   inspect <id> [--show-secrets]         Inspect container or pod config, mounts, networks, and env
-  logs <id> [--container C] [--tail N] [--errors]
-                                        Show parsed container or pod logs
+  logs <id> [--container C] [--tail N] [--errors] [-f|--follow]
+                                        Show or follow parsed container or pod logs (--json -f emits NDJSON)
   events [id] [--namespace NS] [--warnings]
                                         Show Kubernetes cluster, namespace, or pod events
   services [--namespace NS]             List Kubernetes Services with label-selector endpoint health
@@ -139,8 +139,44 @@ priv fn parse_cli(args: [str], env_kube_url: Option<str>) -> CliConfig {
     }
 }
 
-priv fn run_command(cfg: CliConfig) -> u8
-    needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession, std.sys.Stdio, ui.WindowHost }
+priv fn stop_flag_set(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    flag.with { f => f.load(.Acquire) }
+}
+
+priv fn sleep_cancellable_ms(flag: std.sync.Shared<std.sync.Atomic<bool>>, total_ms: u64)
+    needs { std.sys.Clock }
+{
+    let elapsed: u64 = 0u64
+    while elapsed < total_ms && !stop_flag_set(flag) {
+        std.sys.Clock.sleep(std.time.millis(50i64))
+        elapsed += 50u64
+    }
+}
+
+priv fn write_log_batch(batch: [domain.LogLine], as_json: bool) -> bool
+    needs { std.sys.Stdio }
+{
+    if batch.is_empty() {
+        return true
+    }
+    if as_json {
+        for line in batch {
+            match try std.sys.Stdio.write_out("${std.json.encode(line)}\n") {
+                .Ok(_) => (),
+                .Err(_) => return false,
+            }
+        }
+        true
+    } else {
+        match try std.sys.Stdio.write_out(format_logs(batch, false)) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    }
+}
+
+priv fn run_command(cfg: CliConfig, stop_flag: std.sync.Shared<std.sync.Atomic<bool>>) -> u8
+    needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession, std.sys.Stdio, ui.WindowHost, std.tasks.Tasks, std.sys.Clock }
 {
     if !cfg.cli_error.is_empty() {
         std.sys.Stdio.eprintln(cfg.cli_error)
@@ -240,34 +276,127 @@ priv fn run_command(cfg: CliConfig) -> u8
                 let id = cfg.rest[0]
                 let tail: u64 = 100u64
                 let only_errors = false
+                let follow = false
                 let container = ""
                 let j: u64 = 1
                 while j < cfg.rest.len() {
-                    if cfg.rest[j] == "--errors" {
+                    let tok = cfg.rest[j]
+                    if tok == "--errors" {
                         only_errors = true
                         j += 1
-                    } else if cfg.rest[j] == "--tail" && j + 1 < cfg.rest.len() {
-                        tail = std.num.parse_u64(cfg.rest[j + 1]) ?? 100u64
+                    } else if tok == "--follow" || tok == "-f" {
+                        follow = true
+                        j += 1
+                    } else if tok == "--tail" {
+                        if j + 1 >= cfg.rest.len() {
+                            std.sys.Stdio.eprintln("harpoon logs: --tail requires a positive integer")
+                            return 2u8
+                        }
+                        let parsed_tail: Option<u64> = try std.num.parse_u64(cfg.rest[j + 1])
+                        match parsed_tail {
+                            .Some(v) if v >= 1u64 && v <= 5000u64 => tail = v,
+                            _ => {
+                                std.sys.Stdio.eprintln("harpoon logs: invalid --tail value '${cfg.rest[j + 1]}'")
+                                return 2u8
+                            },
+                        }
                         j += 2
-                    } else if cfg.rest[j] == "--container" && j + 1 < cfg.rest.len() {
+                    } else if tok == "--container" {
+                        if j + 1 >= cfg.rest.len() || cfg.rest[j + 1].is_empty() {
+                            std.sys.Stdio.eprintln("harpoon logs: --container requires a non-empty value")
+                            return 2u8
+                        }
                         container = cfg.rest[j + 1].clone()
                         j += 2
                     } else {
-                        j += 1
+                        std.sys.Stdio.eprintln("harpoon logs: unknown argument '$tok'")
+                        return 2u8
                     }
                 }
-                let raw_lines = if cfg.k8s {
-                    kube.tail_logs_container(id, container, tail)?
-                } else {
-                    docker.tail_logs(id, tail)?
+                if !follow {
+                    let raw_lines = if cfg.k8s {
+                        kube.tail_logs_container(id, container, tail)?
+                    } else {
+                        docker.tail_logs(id, tail)?
+                    }
+                    let lines = filter_log_lines(raw_lines, only_errors)
+                    let body = if cfg.json {
+                        "${std.json.encode(lines)}\n"
+                    } else {
+                        format_logs(lines, false)
+                    }
+                    std.sys.Stdio.write_out(body)?
+                    return 0u8
                 }
-                let lines = filter_log_lines(raw_lines, only_errors)
-                let body = if cfg.json {
-                    "${std.json.encode(lines)}\n"
+                // Follow mode: fetch baseline using the same poll window (>= 1000) so smaller --tail never replays older lines.
+                let poll_tail = if tail < 1000u64 { 1000u64 } else if tail > 2000u64 { 2000u64 } else { tail }
+                let baseline_raw = if cfg.k8s {
+                    kube.tail_logs_container(id, container, poll_tail)?
                 } else {
-                    format_logs(lines, false)
+                    docker.tail_logs(id, poll_tail)?
                 }
-                std.sys.Stdio.write_out(body)?
+                let initial_slice: Vec<domain.LogLine> = []
+                let start_ix = if baseline_raw.len() > tail { baseline_raw.len() - tail } else { 0u64 }
+                for idx in start_ix..baseline_raw.len() {
+                    initial_slice.push(baseline_raw[idx].clone())
+                }
+                let initial_filtered = filter_log_lines(initial_slice, only_errors)
+                if !write_log_batch(initial_filtered, cfg.json) {
+                    return 0u8
+                }
+                let prev_raw = move baseline_raw
+                let backoff_ms: u64 = 1000u64
+                let in_transient_err = false
+                while !stop_flag_set(stop_flag) {
+                    sleep_cancellable_ms(stop_flag, backoff_ms)
+                    if stop_flag_set(stop_flag) {
+                        break
+                    }
+                    let poll_res: Result<Vec<domain.LogLine>, (bool, str)> = if cfg.k8s {
+                        match try kube.tail_logs_container(id, container, poll_tail) {
+                            .Ok(ls) => .Ok(move ls),
+                            .Err(kube.Error.Api { status, message }) if status >= 500u16 => .Err((true, "HTTP $status: $message")),
+                            .Err(kube.Error.Transport { detail }) => .Err((true, detail)),
+                            .Err(err) => .Err((false, "$err")),
+                        }
+                    } else {
+                        match try docker.tail_logs(id, poll_tail) {
+                            .Ok(ls) => .Ok(move ls),
+                            .Err(docker.Error.Api { status, message }) if status >= 500u16 => .Err((true, "HTTP $status: $message")),
+                            .Err(docker.Error.Transport { detail }) => .Err((true, detail)),
+                            .Err(err) => .Err((false, "$err")),
+                        }
+                    }
+                    match move poll_res {
+                        .Ok(next_raw) => {
+                            backoff_ms = 1000u64
+                            in_transient_err = false
+                            if next_raw.is_empty() {
+                                continue
+                            }
+                            let (delta, has_gap) = domain.diff_new_log_lines_with_gap(prev_raw, next_raw)
+                            if has_gap {
+                                std.sys.Stdio.eprintln("harpoon logs: output gap detected (burst exceeded $poll_tail-line poll window)")
+                            }
+                            prev_raw = move next_raw
+                            let filtered_delta = filter_log_lines(delta, only_errors)
+                            if !write_log_batch(filtered_delta, cfg.json) {
+                                break
+                            }
+                        },
+                        .Err((true, msg)) => {
+                            if !in_transient_err {
+                                std.sys.Stdio.eprintln("harpoon logs: transient poll error ($msg); retrying...")
+                                in_transient_err = true
+                            }
+                            backoff_ms = if backoff_ms < 4000u64 { backoff_ms * 2u64 } else { 5000u64 }
+                        },
+                        .Err((false, msg)) => {
+                            std.sys.Stdio.eprintln("harpoon logs: $msg")
+                            return 1u8
+                        },
+                    }
+                }
                 0u8
             },
             "events" => {
@@ -569,13 +698,16 @@ pub fn main() -> u8 {
             } else {
                 "prod-us-east"
             }
+            let demo_stop = std.sync.Shared.new_atomic<bool>(false)
+            defer std.sync.Shared.release_atomic(move demo_stop)
             provide {
+                std.tasks.PoolTasks,
                 docker.Transport.Sim,
                 kube.Transport.Sim,
                 kube.Ctl.Sim,
                 kube.ContextSession.Sim(initial_ctx),
             } {
-                run_command(cfg)
+                run_command(cfg, demo_stop)
             }
         } else if !cfg.k8s && cfg.command != "ui" && cfg.command != "contexts" && !cfg.allow_all_providers {
             let sock = cfg.socket_path.clone()
@@ -591,7 +723,7 @@ pub fn main() -> u8 {
                 kube.Ctl.Live(kube.DEFAULT_KUBECTL_BIN, fixed_stop, fixed_caps),
                 kube.ContextSession.Fixed(kurl, ""),
             } {
-                run_command(cfg)
+                run_command(cfg, fixed_stop)
             }
         } else {
             let sock = cfg.socket_path.clone()
@@ -672,7 +804,7 @@ pub fn main() -> u8 {
                             kube.Ctl.Live(kube.DEFAULT_KUBECTL_BIN, stop_flag, active_captures),
                             kube.ContextSession.Fixed(kurl, ""),
                         } {
-                            run_command(cfg)
+                            run_command(cfg, stop_flag)
                         }
                     } else {
                         provide {
@@ -681,7 +813,7 @@ pub fn main() -> u8 {
                             kube.Ctl.Live(kube.DEFAULT_KUBECTL_BIN, stop_flag, active_captures),
                             kube.ContextSession.Managed(rpc_mu, cmd_ch, reply_ch, state_mu),
                         } {
-                            run_command(cfg)
+                            run_command(cfg, stop_flag)
                         }
                     }
                 }

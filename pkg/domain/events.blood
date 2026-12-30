@@ -260,3 +260,44 @@ pub fn count_warning_events(events: [RuntimeEvent]) -> u64 {
     }
     n
 }
+
+pub fn diff_new_log_lines_with_gap(prev: [LogLine], next: [LogLine]) -> (Vec<LogLine>, bool) {
+    if next.is_empty() {
+        return ([], false)
+    }
+    if prev.is_empty() {
+        let all: Vec<LogLine> = []
+        for l in next {
+            all.push(l.clone())
+        }
+        return (move all, false)
+    }
+    let max_k = if prev.len() < next.len() { prev.len() } else { next.len() }
+    let overlap: u64 = 0u64
+    let k = max_k
+    while k > 0u64 {
+        let prev_start = prev.len() - k
+        let matched = for i in 0u64..k {
+            if prev[prev_start + i] != next[i] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            overlap = k
+            break
+        }
+        k -= 1u64
+    }
+    let out: Vec<LogLine> = []
+    for i in overlap..next.len() {
+        out.push(next[i].clone())
+    }
+    (move out, overlap == 0u64)
+}
+
+pub fn diff_new_log_lines(prev: [LogLine], next: [LogLine]) -> Vec<LogLine> {
+    let (lines, _) = diff_new_log_lines_with_gap(prev, next)
+    move lines
+}

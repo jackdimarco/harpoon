@@ -1,0 +1,725 @@
+namespace workbench
+
+@derive(Copy, Eq, Show)
+pub enum MutationKind {
+    Start,
+    Stop,
+    Restart,
+    DeletePod,
+}
+
+pub struct RefreshSnapshot {
+    pub connected: bool,
+    pub error_msg: str,
+    pub workloads: Vec<domain.Workload>,
+    pub topology: Option<domain.TopologyGraph>,
+    pub contexts_loaded: bool,
+    pub contexts: Vec<kube.Context>,
+    pub active_context: str,
+    pub kube_url: str,
+    pub kube_managed_proxy: bool,
+    pub can_switch_context: bool,
+    pub selected_id: str,
+    pub selected_uid: str,
+    pub selected_container: str,
+    pub selected_detail: Option<domain.WorkloadDetail>,
+    pub logs: Vec<domain.LogLine>,
+    pub logs_error: str,
+    pub events: Vec<domain.RuntimeEvent>,
+    pub events_error: str,
+    pub stats: Option<domain.ResourceStats>,
+    pub stats_loaded: bool,
+    pub stats_note: str,
+}
+
+pub enum WorkerReq {
+    RefreshAll {
+        session_gen: u64,
+        selection_gen: u64,
+        provider: ProviderKind,
+        need_contexts: bool,
+        need_topology: bool,
+        need_stats: bool,
+        preferred_id: str,
+        preferred_uid: str,
+        preferred_container: str,
+    },
+    LoadDetails {
+        session_gen: u64,
+        selection_gen: u64,
+        provider: ProviderKind,
+        workload_id: str,
+        workload_uid: str,
+        selected_container: str,
+        want_stats: bool,
+        is_running: bool,
+    },
+    LoadTopology {
+        session_gen: u64,
+        provider: ProviderKind,
+    },
+    LoadStats {
+        session_gen: u64,
+        selection_gen: u64,
+        provider: ProviderKind,
+        workload_id: str,
+        is_running: bool,
+        container_limits: Vec<domain.ContainerResourceLimits>,
+    },
+    TailLogs {
+        session_gen: u64,
+        selection_gen: u64,
+        provider: ProviderKind,
+        workload_id: str,
+        container: str,
+    },
+    MutateWorkload {
+        session_gen: u64,
+        selection_gen: u64,
+        action: MutationKind,
+        provider: ProviderKind,
+        workload_id: str,
+        workload_name: str,
+        expected_uid: str,
+        need_topology: bool,
+        need_stats: bool,
+        preferred_container: str,
+    },
+    SwitchContext {
+        session_gen: u64,
+        selection_gen: u64,
+        target_context: str,
+        need_topology: bool,
+        need_stats: bool,
+    },
+    Shutdown,
+}
+
+pub enum WorkerResp {
+    Refreshed {
+        session_gen: u64,
+        selection_gen: u64,
+        provider: ProviderKind,
+        snapshot: RefreshSnapshot,
+        override_banner: str,
+        was_mutation: bool,
+    },
+    DetailsLoaded {
+        session_gen: u64,
+        selection_gen: u64,
+        workload_id: str,
+        workload_uid: str,
+        selected_container: str,
+        detail: Option<domain.WorkloadDetail>,
+        logs: Vec<domain.LogLine>,
+        logs_error: str,
+        events: Vec<domain.RuntimeEvent>,
+        events_error: str,
+        stats: Option<domain.ResourceStats>,
+        stats_loaded: bool,
+        stats_note: str,
+    },
+    TopologyLoaded {
+        session_gen: u64,
+        provider: ProviderKind,
+        graph: Option<domain.TopologyGraph>,
+    },
+    StatsLoaded {
+        session_gen: u64,
+        selection_gen: u64,
+        stats: Option<domain.ResourceStats>,
+        loaded: bool,
+        note: str,
+    },
+    LogsLoaded {
+        session_gen: u64,
+        selection_gen: u64,
+        workload_id: str,
+        logs: Vec<domain.LogLine>,
+        logs_error: str,
+    },
+    MutationFailed {
+        session_gen: u64,
+        error_banner: str,
+    },
+    ContextSwitchFailed {
+        session_gen: u64,
+        error_banner: str,
+    },
+}
+
+pub service IoWorker {
+    fn is_async() -> bool;
+    fn submit(move req: WorkerReq) -> bool;
+    fn poll() -> Option<WorkerResp>;
+}
+
+pub layer IoWorker.Sync: IoWorker {
+    fn is_async() -> bool {
+        false
+    }
+
+    fn submit(move _req: WorkerReq) -> bool {
+        false
+    }
+
+    fn poll() -> Option<WorkerResp> {
+        .None
+    }
+}
+
+pub layer IoWorker.Async(
+    req_tx: std.sync.Channel<WorkerReq>,
+    resp_rx: std.sync.Channel<WorkerResp>,
+): IoWorker {
+    fn is_async() -> bool {
+        true
+    }
+
+    fn submit(move req: WorkerReq) -> bool {
+        match req_tx.try_send(move req) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    }
+
+    fn poll() -> Option<WorkerResp> {
+        match resp_rx.try_recv() {
+            .Ok(resp) => .Some(move resp),
+            .Err(_) => .None,
+        }
+    }
+}
+
+priv fn worker_stop_requested(stop_flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    stop_flag.with { f => f.load(.Acquire) }
+}
+
+priv fn send_resp_cancellable(
+    resp_tx: std.sync.Channel<WorkerResp>,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    move resp: WorkerResp,
+)
+    needs { std.sys.Clock }
+{
+    let pending: Option<WorkerResp> = .Some(move resp)
+    while !worker_stop_requested(stop_flag) {
+        let item = match move pending {
+            .Some(v) => move v,
+            .None => return,
+        }
+        match resp_tx.try_send(move item) {
+            .Ok(_) => return,
+            .Err(.Full { item: back }) => {
+                pending = .Some(move back)
+                std.sys.Clock.sleep(std.time.millis(10i64))
+            },
+            .Err(.Closed { .. }) => return,
+        }
+    }
+}
+
+priv fn fetch_stats_sync(
+    provider: ProviderKind,
+    workload_id: str,
+    is_running: bool,
+    container_limits: [domain.ContainerResourceLimits],
+) -> (Option<domain.ResourceStats>, bool, str)
+    needs { docker.Transport, kube.Transport }
+{
+    if workload_id.is_empty() {
+        return (.None, true, "")
+    }
+    match provider {
+        .Docker => {
+            if !is_running {
+                return (.None, true, "Container is not running")
+            }
+            match try docker.get_stats(workload_id) {
+                .Ok(st) => (.Some(move st), true, ""),
+                .Err(err) => (.None, false, "Stats unavailable: $err"),
+            }
+        },
+        .Kubernetes => {
+            match try kube.get_pod_stats_with_limits(workload_id, container_limits) {
+                .Ok(.Some(st)) => (.Some(move st), true, ""),
+                .Ok(.None) => (.None, true, "Metrics Server unavailable or pod has no active metrics"),
+                .Err(err) => (.None, false, "Metrics query failed: $err"),
+            }
+        },
+    }
+}
+
+priv fn fetch_details_sync(
+    provider: ProviderKind,
+    workload_id: str,
+    workload_uid: str,
+    selected_container: str,
+    want_stats: bool,
+    is_running: bool,
+) -> (
+    Option<domain.WorkloadDetail>,
+    Vec<domain.LogLine>,
+    str,
+    Vec<domain.RuntimeEvent>,
+    str,
+    Option<domain.ResourceStats>,
+    bool,
+    str,
+)
+    needs { docker.Transport, kube.Transport }
+{
+    if workload_id.is_empty() {
+        return (.None, [], "", [], "", .None, false, "")
+    }
+    match provider {
+        .Docker => {
+            let detail: Option<domain.WorkloadDetail> = match try docker.inspect_workload(workload_id, true) {
+                .Ok(d) => .Some(move d),
+                .Err(_) => .None,
+            }
+            let (logs, logs_err): (Vec<domain.LogLine>, str) = match try docker.tail_logs(workload_id, 500u64) {
+                .Ok(ls) => (move ls, ""),
+                .Err(err) => ([], "Failed to load Docker logs: $err"),
+            }
+            let (stats, stats_loaded, stats_note): (Option<domain.ResourceStats>, bool, str) = if want_stats {
+                fetch_stats_sync(.Docker, workload_id, is_running, [])
+            } else {
+                (.None, false, "")
+            }
+            (move detail, move logs, logs_err, [], "", move stats, stats_loaded, stats_note)
+        },
+        .Kubernetes => {
+            let detail: Option<domain.WorkloadDetail> = match try kube.inspect_workload(workload_id, true) {
+                .Ok(d) => .Some(move d),
+                .Err(_) => .None,
+            }
+            let (logs, logs_err): (Vec<domain.LogLine>, str) = match try kube.tail_logs_container(workload_id, selected_container, 500u64) {
+                .Ok(ls) => (move ls, ""),
+                .Err(err) => ([], "Failed to load pod logs: $err"),
+            }
+            let (events, events_err): (Vec<domain.RuntimeEvent>, str) = match try kube.list_pod_events_with_uid(workload_id, workload_uid) {
+                .Ok(evs) => (move evs, ""),
+                .Err(err) => ([], "Failed to load pod events: $err"),
+            }
+            let limits: Vec<domain.ContainerResourceLimits> = match detail {
+                .Some(d) => d.container_limits.clone(),
+                .None => [],
+            }
+            let (stats, stats_loaded, stats_note): (Option<domain.ResourceStats>, bool, str) = if want_stats {
+                fetch_stats_sync(.Kubernetes, workload_id, is_running, limits)
+            } else {
+                (.None, false, "")
+            }
+            (move detail, move logs, logs_err, move events, events_err, move stats, stats_loaded, stats_note)
+        },
+    }
+}
+
+priv fn fetch_topology_sync(provider: ProviderKind) -> Option<domain.TopologyGraph>
+    needs { docker.Transport, kube.Transport }
+{
+    match provider {
+        .Docker => match try docker.build_topology(true) {
+            .Ok(g) => .Some(move g),
+            .Err(_) => .None,
+        },
+        .Kubernetes => match try kube.build_topology() {
+            .Ok(g) => .Some(move g),
+            .Err(_) => .None,
+        },
+    }
+}
+
+priv fn build_refresh_snapshot(
+    provider: ProviderKind,
+    need_contexts: bool,
+    need_topology: bool,
+    need_stats: bool,
+    preferred_id: str,
+    preferred_uid: str,
+    preferred_container: str,
+) -> RefreshSnapshot
+    needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession }
+{
+    let contexts_loaded = false
+    let contexts: Vec<kube.Context> = []
+    let active_context = ""
+    let kube_url = ""
+    let kube_managed_proxy = false
+    let can_switch_context = false
+
+    if provider == ProviderKind.Kubernetes {
+        // Always populate session metadata before listing workloads so transient API errors never disable context switching.
+        kube_managed_proxy = kube.ContextSession.is_managed()
+        can_switch_context = kube.ContextSession.can_switch_context()
+        active_context = if need_contexts {
+            kube.ContextSession.ensure_pinned_context()
+        } else {
+            kube.ContextSession.active_context()
+        }
+        kube_url = kube.ContextSession.active_url()
+        if need_contexts {
+            contexts_loaded = true
+            match try kube.list_contexts() {
+                .Ok(ctxs) => contexts = move ctxs,
+                .Err(_) => (),
+            }
+        }
+    }
+
+    let workloads_res: Result<Vec<domain.Workload>, str> = match provider {
+        .Docker => match try docker.list_workloads(true) {
+            .Ok(ws) => .Ok(move ws),
+            .Err(err) => .Err("Docker unreachable: $err"),
+        },
+        .Kubernetes => match try kube.list_workloads() {
+            .Ok(ws) => {
+                kube_managed_proxy = kube.ContextSession.is_managed()
+                can_switch_context = kube.ContextSession.can_switch_context()
+                let u = kube.ContextSession.active_url()
+                if !u.is_empty() {
+                    kube_url = u
+                }
+                if active_context.is_empty() {
+                    active_context = kube.ContextSession.active_context()
+                }
+                .Ok(move ws)
+            },
+            .Err(err) => {
+                let u = kube.ContextSession.active_url()
+                if !u.is_empty() {
+                    kube_url = u
+                }
+                .Err("Kubernetes unreachable: $err")
+            },
+        },
+    }
+
+    let workloads = match move workloads_res {
+        .Ok(ws) => move ws,
+        .Err(err_msg) => {
+            return RefreshSnapshot {
+                connected: false,
+                error_msg: err_msg,
+                workloads: [],
+                topology: .None,
+                contexts_loaded,
+                contexts: move contexts,
+                active_context,
+                kube_url,
+                kube_managed_proxy,
+                can_switch_context,
+                selected_id: "",
+                selected_uid: "",
+                selected_container: "",
+                selected_detail: .None,
+                logs: [],
+                logs_error: "",
+                events: [],
+                events_error: "",
+                stats: .None,
+                stats_loaded: false,
+                stats_note: "",
+            }
+        },
+    }
+
+    let chosen_id = ""
+    let chosen_uid = ""
+    let chosen_container = ""
+    let chosen_running = false
+    for w in workloads {
+        if w.id == preferred_id {
+            chosen_id = w.id.clone()
+            chosen_uid = w.uid.clone()
+            let uid_changed = !preferred_uid.is_empty() && !w.uid.is_empty() && preferred_uid != w.uid
+            chosen_container = if provider == ProviderKind.Kubernetes {
+                if !uid_changed && !preferred_container.is_empty() && w.containers.contains(preferred_container) {
+                    preferred_container.clone()
+                } else {
+                    w.primary_container.clone()
+                }
+            } else {
+                ""
+            }
+            chosen_running = w.state == domain.WorkloadState.Running
+            break
+        }
+    }
+    if chosen_id.is_empty() && !workloads.is_empty() {
+        let pick_ix: u64 = 0u64
+        for i in 0..workloads.len() {
+            if domain.is_workload_unhealthy(workloads[i]) {
+                pick_ix = i
+                break
+            }
+        }
+        let w = workloads[pick_ix]
+        chosen_id = w.id.clone()
+        chosen_uid = w.uid.clone()
+        chosen_container = if provider == ProviderKind.Kubernetes { w.primary_container.clone() } else { "" }
+        chosen_running = w.state == domain.WorkloadState.Running
+    }
+
+    let (detail, logs, logs_error, events, events_error, stats, stats_loaded, stats_note) = fetch_details_sync(
+        provider,
+        chosen_id,
+        chosen_uid,
+        chosen_container,
+        need_stats,
+        chosen_running,
+    )
+    let topology: Option<domain.TopologyGraph> = if need_topology { fetch_topology_sync(provider) } else { .None }
+
+    RefreshSnapshot {
+        connected: true,
+        error_msg: "",
+        workloads: move workloads,
+        topology: move topology,
+        contexts_loaded,
+        contexts: move contexts,
+        active_context,
+        kube_url,
+        kube_managed_proxy,
+        can_switch_context,
+        selected_id: chosen_id,
+        selected_uid: chosen_uid,
+        selected_container: chosen_container,
+        selected_detail: move detail,
+        logs: move logs,
+        logs_error,
+        events: move events,
+        events_error,
+        stats: move stats,
+        stats_loaded,
+        stats_note,
+    }
+}
+
+pub fn run_io_worker(
+    req_rx: std.sync.Channel<WorkerReq>,
+    resp_tx: std.sync.Channel<WorkerResp>,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+)
+    needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession, std.sys.Clock }
+{
+    while !worker_stop_requested(stop_flag) {
+        match req_rx.recv_timeout(50_000_000u64) {
+            .Err(std.sync.RecvTimeoutError.Timeout) => continue,
+            .Err(std.sync.RecvTimeoutError.Closed) => break,
+            .Ok(req) => {
+                if worker_stop_requested(stop_flag) {
+                    break
+                }
+                match req {
+                    .Shutdown => break,
+                    .RefreshAll {
+                        session_gen,
+                        selection_gen,
+                        provider,
+                        need_contexts,
+                        need_topology,
+                        need_stats,
+                        preferred_id,
+                        preferred_uid,
+                        preferred_container,
+                    } => {
+                        let snap = build_refresh_snapshot(
+                            provider,
+                            need_contexts,
+                            need_topology,
+                            need_stats,
+                            preferred_id,
+                            preferred_uid,
+                            preferred_container,
+                        )
+                        send_resp_cancellable(resp_tx, stop_flag, .Refreshed {
+                            session_gen,
+                            selection_gen,
+                            provider,
+                            snapshot: move snap,
+                            override_banner: "",
+                            was_mutation: false,
+                        })
+                    },
+                    .LoadDetails {
+                        session_gen,
+                        selection_gen,
+                        provider,
+                        workload_id,
+                        workload_uid,
+                        selected_container,
+                        want_stats,
+                        is_running,
+                    } => {
+                        let (detail, logs, logs_error, events, events_error, stats, stats_loaded, stats_note) = fetch_details_sync(
+                            provider,
+                            workload_id,
+                            workload_uid,
+                            selected_container,
+                            want_stats,
+                            is_running,
+                        )
+                        send_resp_cancellable(resp_tx, stop_flag, .DetailsLoaded {
+                            session_gen,
+                            selection_gen,
+                            workload_id: workload_id.clone(),
+                            workload_uid: workload_uid.clone(),
+                            selected_container: selected_container.clone(),
+                            detail: move detail,
+                            logs: move logs,
+                            logs_error,
+                            events: move events,
+                            events_error,
+                            stats: move stats,
+                            stats_loaded,
+                            stats_note,
+                        })
+                    },
+                    .LoadTopology { session_gen, provider } => {
+                        let g = fetch_topology_sync(provider)
+                        send_resp_cancellable(resp_tx, stop_flag, .TopologyLoaded {
+                            session_gen,
+                            provider,
+                            graph: move g,
+                        })
+                    },
+                    .LoadStats { session_gen, selection_gen, provider, workload_id, is_running, container_limits } => {
+                        let (stats, loaded, note) = fetch_stats_sync(provider, workload_id, is_running, container_limits)
+                        send_resp_cancellable(resp_tx, stop_flag, .StatsLoaded {
+                            session_gen,
+                            selection_gen,
+                            stats: move stats,
+                            loaded,
+                            note,
+                        })
+                    },
+                    .TailLogs { session_gen, selection_gen, provider, workload_id, container } => {
+                        let (logs, logs_error): (Vec<domain.LogLine>, str) = match provider {
+                            .Docker => match try docker.tail_logs(workload_id, 500u64) {
+                                .Ok(ls) => (move ls, ""),
+                                .Err(err) => ([], "Failed to load Docker logs: $err"),
+                            },
+                            .Kubernetes => match try kube.tail_logs_container(workload_id, container, 500u64) {
+                                .Ok(ls) => (move ls, ""),
+                                .Err(err) => ([], "Failed to load pod logs: $err"),
+                            },
+                        }
+                        send_resp_cancellable(resp_tx, stop_flag, .LogsLoaded {
+                            session_gen,
+                            selection_gen,
+                            workload_id: workload_id.clone(),
+                            logs: move logs,
+                            logs_error,
+                        })
+                    },
+                    .MutateWorkload {
+                        session_gen,
+                        selection_gen,
+                        action,
+                        provider,
+                        workload_id,
+                        workload_name,
+                        expected_uid,
+                        need_topology,
+                        need_stats,
+                        preferred_container,
+                    } => {
+                        let res: Result<str, str> = match action {
+                            .Start => match try docker.start_workload(workload_id) {
+                                .Ok(_) => .Ok("Started $workload_name"),
+                                .Err(err) => .Err("Start failed: $err"),
+                            },
+                            .Stop => match try docker.stop_workload(workload_id) {
+                                .Ok(_) => .Ok("Stopped $workload_name"),
+                                .Err(err) => .Err("Stop failed: $err"),
+                            },
+                            .Restart => match try docker.restart_workload(workload_id) {
+                                .Ok(_) => .Ok("Restarted $workload_name"),
+                                .Err(err) => .Err("Restart failed: $err"),
+                            },
+                            .DeletePod => match try kube.restart_workload_with_uid(workload_id, expected_uid) {
+                                .Ok(_) => .Ok("Deleted managed pod $workload_name for controller recreation"),
+                                .Err(err) => .Err("Delete failed: $err"),
+                            },
+                        }
+                        if worker_stop_requested(stop_flag) {
+                            break
+                        }
+                        match move res {
+                            .Ok(banner) => {
+                                let snap = build_refresh_snapshot(
+                                    provider,
+                                    false,
+                                    need_topology,
+                                    need_stats,
+                                    workload_id,
+                                    expected_uid,
+                                    preferred_container,
+                                )
+                                send_resp_cancellable(resp_tx, stop_flag, .Refreshed {
+                                    session_gen,
+                                    selection_gen,
+                                    provider,
+                                    snapshot: move snap,
+                                    override_banner: banner,
+                                    was_mutation: true,
+                                })
+                            },
+                            .Err(err_banner) => {
+                                send_resp_cancellable(resp_tx, stop_flag, .MutationFailed {
+                                    session_gen,
+                                    error_banner: err_banner,
+                                })
+                            },
+                        }
+                    },
+                    .SwitchContext { session_gen, selection_gen, target_context, need_topology, need_stats } => {
+                        match try kube.ContextSession.switch_context(target_context) {
+                            .Ok(new_url) => {
+                                if worker_stop_requested(stop_flag) {
+                                    break
+                                }
+                                let snap = build_refresh_snapshot(
+                                    .Kubernetes,
+                                    true,
+                                    need_topology,
+                                    need_stats,
+                                    "",
+                                    "",
+                                    "",
+                                )
+                                let resolved_url = if snap.kube_url.is_empty() { new_url } else { snap.kube_url.clone() }
+                                let snap_with_ctx = RefreshSnapshot {
+                                    active_context: target_context.clone(),
+                                    kube_url: resolved_url,
+                                    ..move snap
+                                }
+                                let banner = if snap_with_ctx.connected {
+                                    "Switched Kubernetes context to $target_context"
+                                } else {
+                                    ""
+                                }
+                                send_resp_cancellable(resp_tx, stop_flag, .Refreshed {
+                                    session_gen,
+                                    selection_gen,
+                                    provider: .Kubernetes,
+                                    snapshot: move snap_with_ctx,
+                                    override_banner: banner,
+                                    was_mutation: true,
+                                })
+                            },
+                            .Err(err) => {
+                                send_resp_cancellable(resp_tx, stop_flag, .ContextSwitchFailed {
+                                    session_gen,
+                                    error_banner: "Context switch failed: $err",
+                                })
+                            },
+                        }
+                    },
+                }
+            },
+        }
+    }
+}

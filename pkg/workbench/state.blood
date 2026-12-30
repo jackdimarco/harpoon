@@ -53,8 +53,11 @@ pub enum Msg {
     SetBottomTab(BottomTab),
     ToggleErrorsOnly,
     ToggleLogOrder,
+    ToggleLogFollow,
+    LogFollowTick(u64),
     ToggleAutoRefresh,
     AutoRefreshTick(u64),
+    PollWorker,
     StartSelected,
     StopSelected,
     RestartSelected,
@@ -97,12 +100,24 @@ pub struct State {
     pub logs: Vec<domain.LogLine>,
     pub logs_error: str,
     pub logs_newest_first: bool,
+    pub logs_follow: bool,
+    pub logs_follow_gen: u64,
+    pub logs_follow_in_flight: bool,
     pub events: Vec<domain.RuntimeEvent>,
     pub events_error: str,
     pub bottom_tab: BottomTab,
     pub errors_only: bool,
     pub auto_refresh: bool,
     pub auto_refresh_gen: u64,
+    pub session_gen: u64,
+    pub selection_gen: u64,
+    pub in_flight_ops: u64,
+    pub poll_timer_active: bool,
+    pub mutation_in_flight: bool,
+    pub refresh_in_flight: bool,
+    pub details_loading: bool,
+    pub details_retry_needed: bool,
+    pub busy_label: str,
     pub confirm_recreate: bool,
     pub confirm_recreate_id: str,
     pub confirm_recreate_uid: str,
@@ -552,12 +567,24 @@ pub fn State.load(
         logs: [],
         logs_error: "",
         logs_newest_first: false,
+        logs_follow: false,
+        logs_follow_gen: 0u64,
+        logs_follow_in_flight: false,
         events: [],
         events_error: "",
         bottom_tab: .Logs,
         errors_only: false,
         auto_refresh: false,
         auto_refresh_gen: 0u64,
+        session_gen: 0u64,
+        selection_gen: 0u64,
+        in_flight_ops: 0u64,
+        poll_timer_active: false,
+        mutation_in_flight: false,
+        refresh_in_flight: false,
+        details_loading: false,
+        details_retry_needed: false,
+        busy_label: "",
         confirm_recreate: false,
         confirm_recreate_id: "",
         confirm_recreate_uid: "",
@@ -568,12 +595,455 @@ pub fn State.load(
     move s
 }
 
-priv fn ensure_visible_selection(mut s: State) needs { docker.Transport, kube.Transport } {
+priv fn submit_worker_req(
+    mut s: State,
+    mut cmds: ui.Cmds<Msg>,
+    move req: WorkerReq,
+    busy: str,
+) -> bool
+    needs { IoWorker }
+{
+    if IoWorker.submit(move req) {
+        s.in_flight_ops += 1u64
+        if !busy.is_empty() {
+            s.busy_label = busy.clone()
+        }
+        if !s.poll_timer_active {
+            s.poll_timer_active = true
+            cmds.after(std.time.millis(30i64), .PollWorker)
+        }
+        true
+    } else {
+        s.status_banner = "Background worker busy; retry shortly"
+        false
+    }
+}
+
+priv fn dispatch_load_details(mut s: State, mut cmds: ui.Cmds<Msg>)
+    needs { docker.Transport, kube.Transport, IoWorker }
+{
+    s.selection_gen += 1u64
+    s.logs_follow_in_flight = false
+    if !IoWorker.is_async() {
+        load_selected_details(mut s)
+        return
+    }
+    disarm_recreate(mut s)
+    s.selected_detail = .None
+    s.selected_stats = .None
+    s.stats_loaded = false
+    s.stats_note = ""
+    s.logs = []
+    s.logs_error = ""
+    s.events = []
+    s.events_error = ""
+    if s.selected_id.is_empty() {
+        s.selected_uid = ""
+        s.selected_container = ""
+        s.details_loading = false
+        s.details_retry_needed = false
+        return
+    }
+    let (container, pod_uid, is_running) = match selected_workload(s) {
+        .Some(w) => {
+            let uid_changed = !s.selected_uid.is_empty() && !w.uid.is_empty() && s.selected_uid != w.uid
+            let c = if s.provider == ProviderKind.Kubernetes {
+                if !uid_changed && !s.selected_container.is_empty() && w.containers.contains(s.selected_container) {
+                    s.selected_container.clone()
+                } else {
+                    w.primary_container.clone()
+                }
+            } else {
+                ""
+            }
+            (c, w.uid.clone(), w.state == domain.WorkloadState.Running)
+        },
+        .None => ("", "", false),
+    }
+    s.selected_uid = pod_uid.clone()
+    s.selected_container = container.clone()
+    if submit_worker_req(
+        mut s,
+        mut cmds,
+        .LoadDetails {
+            session_gen: s.session_gen,
+            selection_gen: s.selection_gen,
+            provider: s.provider,
+            workload_id: s.selected_id.clone(),
+            workload_uid: pod_uid,
+            selected_container: container,
+            want_stats: s.bottom_tab == BottomTab.Inspect,
+            is_running,
+        },
+        "Loading details...",
+    ) {
+        s.details_loading = true
+        s.details_retry_needed = false
+    } else {
+        s.details_loading = true
+        s.details_retry_needed = true
+        if !s.poll_timer_active {
+            s.poll_timer_active = true
+            cmds.after(std.time.millis(30i64), .PollWorker)
+        }
+    }
+}
+
+priv fn dispatch_load_topology(mut s: State, mut cmds: ui.Cmds<Msg>)
+    needs { docker.Transport, kube.Transport, IoWorker }
+{
+    if s.topo_loaded || !s.connected {
+        return
+    }
+    if !IoWorker.is_async() {
+        ensure_topology_loaded(mut s)
+        return
+    }
+    let _ = submit_worker_req(
+        mut s,
+        mut cmds,
+        .LoadTopology {
+            session_gen: s.session_gen,
+            provider: s.provider,
+        },
+        "Building topology...",
+    )
+}
+
+priv fn dispatch_load_stats(mut s: State, mut cmds: ui.Cmds<Msg>)
+    needs { docker.Transport, kube.Transport, IoWorker }
+{
+    if s.stats_loaded || !s.connected || s.selected_id.is_empty() {
+        return
+    }
+    if !IoWorker.is_async() {
+        ensure_stats_loaded(mut s)
+        return
+    }
+    let is_running = match selected_workload(s) {
+        .Some(w) => w.state == domain.WorkloadState.Running,
+        .None => false,
+    }
+    let limits: Vec<domain.ContainerResourceLimits> = match s.selected_detail {
+        .Some(d) if d.workload.id == s.selected_id => d.container_limits.clone(),
+        _ => [],
+    }
+    let _ = submit_worker_req(
+        mut s,
+        mut cmds,
+        .LoadStats {
+            session_gen: s.session_gen,
+            selection_gen: s.selection_gen,
+            provider: s.provider,
+            workload_id: s.selected_id.clone(),
+            is_running,
+            container_limits: move limits,
+        },
+        "Fetching stats...",
+    )
+}
+
+priv fn dispatch_tail_logs(mut s: State, mut cmds: ui.Cmds<Msg>)
+    needs { docker.Transport, kube.Transport, IoWorker }
+{
+    if s.selected_id.is_empty() || !s.connected {
+        return
+    }
+    let container = if s.provider == ProviderKind.Kubernetes {
+        if !s.selected_container.is_empty() {
+            s.selected_container.clone()
+        } else {
+            match selected_workload(s) {
+                .Some(w) => w.primary_container.clone(),
+                .None => "",
+            }
+        }
+    } else {
+        ""
+    }
+    if !IoWorker.is_async() {
+        match s.provider {
+            .Docker => match try docker.tail_logs(s.selected_id, 500u64) {
+                .Ok(lines) => {
+                    s.logs = move lines
+                    s.logs_error = ""
+                },
+                .Err(err) => s.logs_error = "Failed to load Docker logs: $err",
+            },
+            .Kubernetes => match try kube.tail_logs_container(s.selected_id, container, 500u64) {
+                .Ok(lines) => {
+                    s.logs = move lines
+                    s.logs_error = ""
+                },
+                .Err(err) => s.logs_error = "Failed to load pod logs: $err",
+            },
+        }
+        return
+    }
+    if s.logs_follow_in_flight {
+        return
+    }
+    if submit_worker_req(
+        mut s,
+        mut cmds,
+        .TailLogs {
+            session_gen: s.session_gen,
+            selection_gen: s.selection_gen,
+            provider: s.provider,
+            workload_id: s.selected_id.clone(),
+            container,
+        },
+        "",
+    ) {
+        s.logs_follow_in_flight = true
+    }
+}
+
+priv fn dispatch_refresh_all(mut s: State, mut cmds: ui.Cmds<Msg>, reload_contexts: bool, busy: str) -> bool
+    needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession, IoWorker }
+{
+    if !IoWorker.is_async() {
+        if reload_contexts && s.provider == ProviderKind.Kubernetes {
+            load_kube_contexts(mut s)
+        }
+        refresh_all(mut s)
+        return true
+    }
+    if submit_worker_req(
+        mut s,
+        mut cmds,
+        .RefreshAll {
+            session_gen: s.session_gen,
+            selection_gen: s.selection_gen,
+            provider: s.provider,
+            need_contexts: reload_contexts || !s.kube_contexts_loaded,
+            need_topology: s.main_view == MainView.Topology,
+            need_stats: s.bottom_tab == BottomTab.Inspect,
+            preferred_id: s.selected_id.clone(),
+            preferred_uid: s.selected_uid.clone(),
+            preferred_container: s.selected_container.clone(),
+        },
+        busy,
+    ) {
+        s.refresh_in_flight = true
+        true
+    } else {
+        false
+    }
+}
+
+priv fn apply_refresh_snapshot(
+    mut s: State,
+    mut cmds: ui.Cmds<Msg>,
+    move snap: RefreshSnapshot,
+    snap_sel_gen: u64,
+    override_banner: str,
+    was_mutation: bool,
+)
+    needs { docker.Transport, kube.Transport, IoWorker }
+{
+    if snap.contexts_loaded {
+        s.kube_contexts_loaded = true
+        s.kube_contexts = move snap.contexts
+    }
+    if s.provider == ProviderKind.Kubernetes {
+        s.kube_managed_proxy = snap.kube_managed_proxy
+        s.can_switch_context = snap.can_switch_context
+        if !snap.active_context.is_empty() || !snap.can_switch_context {
+            s.active_context = snap.active_context
+        }
+        if !snap.kube_url.is_empty() {
+            s.kube_url = snap.kube_url
+        }
+    }
+    if !snap.connected {
+        clear_on_disconnect(mut s, snap.error_msg)
+        return
+    }
+    s.connected = true
+    let bad: u64 = 0u64
+    for w in snap.workloads {
+        if domain.is_workload_unhealthy(w) {
+            bad += 1u64
+        }
+    }
+    s.issue_count = bad
+    s.stacks = domain.group_stacks(snap.workloads)
+    s.all_workloads = move snap.workloads
+    match move snap.topology {
+        .Some(g) => {
+            s.topology = move g
+            s.topo_loaded = true
+        },
+        .None => {
+            s.topo_loaded = false
+            if s.main_view == MainView.Topology {
+                dispatch_load_topology(mut s, mut cmds)
+            }
+        },
+    }
+
+    let visible = visible_workloads(s)
+    let cur_still_visible = for w in visible {
+        if w.id == s.selected_id {
+            break true
+        }
+    } else {
+        false
+    }
+    let snap_still_visible = for w in visible {
+        if w.id == snap.selected_id {
+            break true
+        }
+    } else {
+        false
+    }
+    let use_snap_details = snap_sel_gen == s.selection_gen
+        && (snap.selected_id.is_empty() || snap_still_visible)
+    if use_snap_details {
+        s.selected_id = snap.selected_id
+        s.selected_uid = snap.selected_uid
+        s.selected_container = snap.selected_container
+        s.selected_detail = move snap.selected_detail
+        s.logs = move snap.logs
+        s.logs_error = snap.logs_error
+        s.events = move snap.events
+        s.events_error = snap.events_error
+        s.selected_stats = move snap.stats
+        s.stats_loaded = snap.stats_loaded
+        s.stats_note = snap.stats_note
+        s.details_loading = false
+        s.details_retry_needed = false
+    } else if !cur_still_visible {
+        s.selected_container = ""
+        if !visible.is_empty() {
+            let chosen = visible[0].id.clone()
+            for w in visible {
+                if domain.is_workload_unhealthy(w) {
+                    chosen = w.id.clone()
+                    break
+                }
+            }
+            s.selected_id = move chosen
+        } else {
+            s.selected_id = ""
+        }
+        dispatch_load_details(mut s, mut cmds)
+    }
+
+    if !override_banner.is_empty() {
+        s.status_banner = override_banner.clone()
+    } else {
+        s.status_banner = match s.provider {
+            .Docker => "${s.all_workloads.len()} containers across ${s.stacks.len()} stacks",
+            .Kubernetes => "${s.all_workloads.len()} pods across ${s.stacks.len()} namespaces",
+        }
+    }
+}
+
+priv fn handle_worker_resp(mut s: State, mut cmds: ui.Cmds<Msg>, move resp: WorkerResp)
+    needs { docker.Transport, kube.Transport, IoWorker }
+{
+    if s.in_flight_ops > 0u64 {
+        s.in_flight_ops -= 1u64
+    }
+    match move resp {
+        .Refreshed { session_gen, selection_gen, provider, snapshot, override_banner, was_mutation } => {
+            if was_mutation {
+                s.mutation_in_flight = false
+            } else {
+                s.refresh_in_flight = false
+            }
+            if session_gen == s.session_gen && provider == s.provider {
+                apply_refresh_snapshot(mut s, mut cmds, move snapshot, selection_gen, override_banner, was_mutation)
+            }
+        },
+        .DetailsLoaded {
+            session_gen,
+            selection_gen,
+            workload_id,
+            workload_uid,
+            selected_container,
+            detail,
+            logs,
+            logs_error,
+            events,
+            events_error,
+            stats,
+            stats_loaded,
+            stats_note,
+        } => {
+            if session_gen == s.session_gen && selection_gen == s.selection_gen && workload_id == s.selected_id {
+                s.selected_uid = workload_uid
+                s.selected_container = selected_container
+                s.selected_detail = move detail
+                s.logs = move logs
+                s.logs_error = logs_error
+                s.events = move events
+                s.events_error = events_error
+                s.selected_stats = move stats
+                s.stats_loaded = stats_loaded
+                s.stats_note = stats_note
+                s.details_loading = false
+            }
+        },
+        .TopologyLoaded { session_gen, provider, graph } => {
+            if session_gen == s.session_gen && provider == s.provider {
+                match move graph {
+                    .Some(g) => {
+                        s.topology = move g
+                        s.topo_loaded = true
+                    },
+                    .None => {
+                        s.topology = domain.TopologyGraph { nodes: [], edges: [] }
+                    },
+                }
+            }
+        },
+        .StatsLoaded { session_gen, selection_gen, stats, loaded, note } => {
+            if session_gen == s.session_gen && selection_gen == s.selection_gen {
+                s.selected_stats = move stats
+                s.stats_loaded = loaded
+                s.stats_note = note
+            }
+        },
+        .LogsLoaded { session_gen, selection_gen, workload_id, logs, logs_error } => {
+            s.logs_follow_in_flight = false
+            if session_gen == s.session_gen && selection_gen == s.selection_gen && workload_id == s.selected_id {
+                if logs_error.is_empty() {
+                    s.logs = move logs
+                    s.logs_error = ""
+                } else {
+                    s.logs_error = logs_error
+                }
+            }
+        },
+        .MutationFailed { session_gen, error_banner } => {
+            s.mutation_in_flight = false
+            if session_gen == s.session_gen {
+                s.status_banner = error_banner
+            }
+        },
+        .ContextSwitchFailed { session_gen, error_banner } => {
+            s.mutation_in_flight = false
+            if session_gen == s.session_gen {
+                s.status_banner = error_banner
+            }
+        },
+    }
+    if s.in_flight_ops == 0u64 {
+        s.busy_label = ""
+    }
+}
+
+priv fn ensure_visible_selection(mut s: State, mut cmds: ui.Cmds<Msg>)
+    needs { docker.Transport, kube.Transport, IoWorker }
+{
     let visible = visible_workloads(s)
     if visible.is_empty() {
         s.selected_id = ""
         s.selected_container = ""
-        load_selected_details(mut s)
+        dispatch_load_details(mut s, mut cmds)
         return
     }
     for w in visible {
@@ -583,10 +1053,12 @@ priv fn ensure_visible_selection(mut s: State) needs { docker.Transport, kube.Tr
     }
     s.selected_id = visible[0].id.clone()
     s.selected_container = ""
-    load_selected_details(mut s)
+    dispatch_load_details(mut s, mut cmds)
 }
 
-priv fn step_selection(mut s: State, delta: i64) needs { docker.Transport, kube.Transport } {
+priv fn step_selection(mut s: State, mut cmds: ui.Cmds<Msg>, delta: i64)
+    needs { docker.Transport, kube.Transport, IoWorker }
+{
     let visible = visible_workloads(s)
     if visible.is_empty() {
         return
@@ -622,14 +1094,74 @@ priv fn step_selection(mut s: State, delta: i64) needs { docker.Transport, kube.
     if ordered_ids[next_idx] != s.selected_id {
         s.selected_id = ordered_ids[next_idx].clone()
         s.selected_container = ""
-        load_selected_details(mut s)
+        dispatch_load_details(mut s, mut cmds)
     }
 }
 
-priv fn switch_provider_to(mut s: State, next: ProviderKind) needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession } {
-    if s.provider == next {
+priv fn switch_provider_to(mut s: State, mut cmds: ui.Cmds<Msg>, next: ProviderKind)
+    needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession, IoWorker }
+{
+    if s.provider == next || s.mutation_in_flight {
         return
     }
+    let busy = if next == ProviderKind.Kubernetes { "Connecting to Kubernetes..." } else { "Connecting to Docker..." }
+    if IoWorker.is_async() {
+        let next_session = s.session_gen + 1u64
+        let next_sel = s.selection_gen + 1u64
+        let next_tab = if next == ProviderKind.Docker && s.bottom_tab == BottomTab.Events {
+            BottomTab.Logs
+        } else {
+            s.bottom_tab
+        }
+        if !submit_worker_req(
+            mut s,
+            mut cmds,
+            .RefreshAll {
+                session_gen: next_session,
+                selection_gen: next_sel,
+                provider: next,
+                need_contexts: next == ProviderKind.Kubernetes && !s.kube_contexts_loaded,
+                need_topology: s.main_view == MainView.Topology,
+                need_stats: next_tab == BottomTab.Inspect,
+                preferred_id: "",
+                preferred_uid: "",
+                preferred_container: "",
+            },
+            busy,
+        ) {
+            return
+        }
+        s.session_gen = next_session
+        s.selection_gen = next_sel
+        s.refresh_in_flight = true
+        s.logs_follow_in_flight = false
+        s.details_loading = true
+        s.details_retry_needed = false
+        s.provider = next
+        s.bottom_tab = next_tab
+        s.context_picker_open = false
+        s.selected_stack = .All
+        s.filter_mode = .All
+        s.search_query = ""
+        s.selected_id = ""
+        s.selected_uid = ""
+        s.selected_container = ""
+        s.selected_detail = .None
+        s.selected_stats = .None
+        s.stats_loaded = false
+        s.stats_note = ""
+        s.logs = []
+        s.logs_error = ""
+        s.events = []
+        s.events_error = ""
+        s.errors_only = false
+        disarm_recreate(mut s)
+        s.topo_loaded = false
+        return
+    }
+    s.session_gen += 1u64
+    s.selection_gen += 1u64
+    s.logs_follow_in_flight = false
     s.provider = next
     s.context_picker_open = false
     s.selected_stack = .All
@@ -644,52 +1176,93 @@ priv fn switch_provider_to(mut s: State, next: ProviderKind) needs { docker.Tran
     }
     disarm_recreate(mut s)
     s.topo_loaded = false
-    refresh_all(mut s)
+    let _ = dispatch_refresh_all(mut s, mut cmds, false, busy)
 }
 
 pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
-    needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession }
+    needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession, IoWorker }
 {
     match msg {
-        .SwitchProvider(next) => switch_provider_to(mut s, next),
+        .PollWorker => {
+            s.poll_timer_active = false
+            while IoWorker.poll() is .Some(resp) {
+                handle_worker_resp(mut s, mut cmds, move resp)
+            }
+            if s.details_retry_needed && !s.selected_id.is_empty() {
+                dispatch_load_details(mut s, mut cmds)
+            }
+            if (s.in_flight_ops > 0u64 || s.details_retry_needed) && !s.poll_timer_active {
+                s.poll_timer_active = true
+                cmds.after(std.time.millis(30i64), .PollWorker)
+            }
+        },
+        .SwitchProvider(next) => switch_provider_to(mut s, mut cmds, next),
         .ToggleProvider => {
             let next = match s.provider {
                 .Docker => ProviderKind.Kubernetes,
                 .Kubernetes => ProviderKind.Docker,
             }
-            switch_provider_to(mut s, next)
+            switch_provider_to(mut s, mut cmds, next)
         },
         .ToggleContextPicker => {
-            if s.provider == ProviderKind.Kubernetes && s.can_switch_context && s.kube_contexts.len() > 1u64 {
+            if !s.mutation_in_flight && s.provider == ProviderKind.Kubernetes && s.can_switch_context && s.kube_contexts.len() > 1u64 {
                 s.context_picker_open = !s.context_picker_open
             }
         },
         .SwitchContext(ix) => {
             s.context_picker_open = false
-            if s.provider == ProviderKind.Kubernetes && s.can_switch_context && ix < s.kube_contexts.len() {
+            if !s.mutation_in_flight && s.provider == ProviderKind.Kubernetes && s.can_switch_context && ix < s.kube_contexts.len() {
                 let target = s.kube_contexts[ix].name.clone()
                 if target != s.active_context {
-                    match try kube.ContextSession.switch_context(target) {
-                        .Ok(new_url) => {
-                            s.active_context = target.clone()
-                            s.kube_url = new_url
-                            s.kube_managed_proxy = kube.ContextSession.is_managed()
+                    if !IoWorker.is_async() {
+                        match try kube.ContextSession.switch_context(target) {
+                            .Ok(new_url) => {
+                                s.active_context = target.clone()
+                                s.kube_url = new_url
+                                s.kube_managed_proxy = kube.ContextSession.is_managed()
+                                s.selected_stack = .All
+                                s.filter_mode = .All
+                                s.search_query = ""
+                                s.selected_id = ""
+                                s.selected_uid = ""
+                                s.selected_container = ""
+                                s.topo_loaded = false
+                                disarm_recreate(mut s)
+                                refresh_all(mut s)
+                                if s.connected {
+                                    s.status_banner = "Switched Kubernetes context to $target"
+                                }
+                            },
+                            .Err(err) => {
+                                s.status_banner = "Context switch failed: $err"
+                            },
+                        }
+                    } else {
+                        let next_session = s.session_gen + 1u64
+                        let next_sel = s.selection_gen + 1u64
+                        if submit_worker_req(
+                            mut s,
+                            mut cmds,
+                            .SwitchContext {
+                                session_gen: next_session,
+                                selection_gen: next_sel,
+                                target_context: target.clone(),
+                                need_topology: s.main_view == MainView.Topology,
+                                need_stats: s.bottom_tab == BottomTab.Inspect,
+                            },
+                            "Switching context...",
+                        ) {
+                            s.session_gen = next_session
+                            s.selection_gen = next_sel
+                            s.logs_follow_in_flight = false
                             s.selected_stack = .All
                             s.filter_mode = .All
                             s.search_query = ""
-                            s.selected_id = ""
-                            s.selected_uid = ""
-                            s.selected_container = ""
                             s.topo_loaded = false
                             disarm_recreate(mut s)
-                            refresh_all(mut s)
-                            if s.connected {
-                                s.status_banner = "Switched Kubernetes context to $target"
-                            }
-                        },
-                        .Err(err) => {
-                            s.status_banner = "Context switch failed: $err"
-                        },
+                            s.mutation_in_flight = true
+                            s.status_banner = "Switching Kubernetes context to $target..."
+                        }
                     }
                 }
             }
@@ -697,7 +1270,7 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
         .SetMainView(view_mode) => {
             s.main_view = view_mode
             if s.main_view == MainView.Topology {
-                ensure_topology_loaded(mut s)
+                dispatch_load_topology(mut s, mut cmds)
             }
         },
         .ToggleMainView => {
@@ -706,17 +1279,17 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                 .Topology => MainView.List,
             }
             if s.main_view == MainView.Topology {
-                ensure_topology_loaded(mut s)
+                dispatch_load_topology(mut s, mut cmds)
             }
         },
         .SelectAllStacks => {
             s.selected_stack = .All
-            ensure_visible_selection(mut s)
+            ensure_visible_selection(mut s, mut cmds)
         },
         .SelectStack(ix) => {
             if ix < s.stacks.len() {
                 s.selected_stack = .Named { name: s.stacks[ix].name.clone() }
-                ensure_visible_selection(mut s)
+                ensure_visible_selection(mut s, mut cmds)
             }
         },
         .SelectWorkload(ix) => {
@@ -724,14 +1297,14 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
             if ix < visible.len() {
                 s.selected_id = visible[ix].id.clone()
                 s.selected_container = ""
-                load_selected_details(mut s)
+                dispatch_load_details(mut s, mut cmds)
             }
         },
         .SelectTopoNode(ix) => {
             if ix < s.topology.nodes.len() {
                 s.selected_id = s.topology.nodes[ix].workload_id.clone()
                 s.selected_container = ""
-                load_selected_details(mut s)
+                dispatch_load_details(mut s, mut cmds)
             }
         },
         .SelectContainer(ix) => {
@@ -740,20 +1313,20 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                     let chosen = w.containers[ix].clone()
                     if chosen != s.selected_container {
                         s.selected_container = chosen
-                        load_selected_details(mut s)
+                        dispatch_load_details(mut s, mut cmds)
                     }
                 }
             }
         },
-        .NextWorkload => step_selection(mut s, 1i64),
-        .PrevWorkload => step_selection(mut s, -1i64),
+        .NextWorkload => step_selection(mut s, mut cmds, 1i64),
+        .PrevWorkload => step_selection(mut s, mut cmds, -1i64),
         .SetFilter(mode) => {
             s.filter_mode = mode
-            ensure_visible_selection(mut s)
+            ensure_visible_selection(mut s, mut cmds)
         },
         .SetSearch(query) => {
             s.search_query = move query
-            ensure_visible_selection(mut s)
+            ensure_visible_selection(mut s, mut cmds)
         },
         .FocusSearch => {
             cmds.focus(search_field_id())
@@ -761,7 +1334,7 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
         .ClearSearch => {
             s.search_query = ""
             cmds.focus(ui.Id.none())
-            ensure_visible_selection(mut s)
+            ensure_visible_selection(mut s, mut cmds)
         },
         .SetBottomTab(tab) => {
             if tab == BottomTab.Events && s.provider == ProviderKind.Docker {
@@ -769,7 +1342,7 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
             } else {
                 s.bottom_tab = tab
                 if s.bottom_tab == BottomTab.Inspect {
-                    ensure_stats_loaded(mut s)
+                    dispatch_load_stats(mut s, mut cmds)
                 }
             }
         },
@@ -778,6 +1351,30 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
         },
         .ToggleLogOrder => {
             s.logs_newest_first = !s.logs_newest_first
+        },
+        .ToggleLogFollow => {
+            s.logs_follow = !s.logs_follow
+            s.logs_follow_gen += 1u64
+            let gen = s.logs_follow_gen
+            if s.logs_follow {
+                let target_lbl = match selected_workload(s) {
+                    .Some(w) => w.name.clone(),
+                    .None => "workload",
+                }
+                s.status_banner = "Following logs for $target_lbl (every 1.5s)"
+                dispatch_tail_logs(mut s, mut cmds)
+                cmds.after(std.time.millis(1500i64), .LogFollowTick(gen))
+            } else {
+                s.status_banner = "Log follow paused"
+            }
+        },
+        .LogFollowTick(gen) => {
+            if s.logs_follow && gen == s.logs_follow_gen {
+                if !s.mutation_in_flight && !s.logs_follow_in_flight && !s.selected_id.is_empty() {
+                    dispatch_tail_logs(mut s, mut cmds)
+                }
+                cmds.after(std.time.millis(1500i64), .LogFollowTick(gen))
+            }
         },
         .ToggleAutoRefresh => {
             s.auto_refresh = !s.auto_refresh
@@ -792,8 +1389,8 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
         },
         .AutoRefreshTick(gen) => {
             if s.auto_refresh && gen == s.auto_refresh_gen {
-                if !s.confirm_recreate {
-                    refresh_all(mut s)
+                if !s.confirm_recreate && !s.mutation_in_flight && !s.refresh_in_flight {
+                    let _ = dispatch_refresh_all(mut s, mut cmds, false, "Refreshing...")
                 }
                 cmds.after(std.time.seconds(5i64), .AutoRefreshTick(gen))
             }
@@ -804,79 +1401,164 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
             cmds.focus(ui.Id.none())
             if !s.search_query.is_empty() {
                 s.search_query = ""
-                ensure_visible_selection(mut s)
+                ensure_visible_selection(mut s, mut cmds)
             }
         },
         .StartSelected => {
-            if s.provider == ProviderKind.Docker {
+            if !s.mutation_in_flight && s.provider == ProviderKind.Docker {
                 if selected_workload(s) is .Some(w) {
-                    match try docker.start_workload(w.id) {
-                        .Ok(_) => {
-                            refresh_all(mut s)
-                            s.status_banner = "Started ${w.name}"
+                    if !IoWorker.is_async() {
+                        match try docker.start_workload(w.id) {
+                            .Ok(_) => {
+                                refresh_all(mut s)
+                                s.status_banner = "Started ${w.name}"
+                            },
+                            .Err(err) => s.status_banner = "Start failed: $err",
+                        }
+                    } else if submit_worker_req(
+                        mut s,
+                        mut cmds,
+                        .MutateWorkload {
+                            session_gen: s.session_gen,
+                            selection_gen: s.selection_gen,
+                            action: .Start,
+                            provider: .Docker,
+                            workload_id: w.id.clone(),
+                            workload_name: w.name.clone(),
+                            expected_uid: "",
+                            need_topology: s.main_view == MainView.Topology,
+                            need_stats: s.bottom_tab == BottomTab.Inspect,
+                            preferred_container: "",
                         },
-                        .Err(err) => s.status_banner = "Start failed: $err",
+                        "Starting...",
+                    ) {
+                        s.mutation_in_flight = true
+                        s.status_banner = "Starting ${w.name}..."
                     }
                 }
             }
         },
         .StopSelected => {
-            if s.provider == ProviderKind.Docker {
+            if !s.mutation_in_flight && s.provider == ProviderKind.Docker {
                 if selected_workload(s) is .Some(w) {
-                    match try docker.stop_workload(w.id) {
-                        .Ok(_) => {
-                            refresh_all(mut s)
-                            s.status_banner = "Stopped ${w.name}"
+                    if !IoWorker.is_async() {
+                        match try docker.stop_workload(w.id) {
+                            .Ok(_) => {
+                                refresh_all(mut s)
+                                s.status_banner = "Stopped ${w.name}"
+                            },
+                            .Err(err) => s.status_banner = "Stop failed: $err",
+                        }
+                    } else if submit_worker_req(
+                        mut s,
+                        mut cmds,
+                        .MutateWorkload {
+                            session_gen: s.session_gen,
+                            selection_gen: s.selection_gen,
+                            action: .Stop,
+                            provider: .Docker,
+                            workload_id: w.id.clone(),
+                            workload_name: w.name.clone(),
+                            expected_uid: "",
+                            need_topology: s.main_view == MainView.Topology,
+                            need_stats: s.bottom_tab == BottomTab.Inspect,
+                            preferred_container: "",
                         },
-                        .Err(err) => s.status_banner = "Stop failed: $err",
+                        "Stopping...",
+                    ) {
+                        s.mutation_in_flight = true
+                        s.status_banner = "Stopping ${w.name}..."
                     }
                 }
             }
         },
         .RestartSelected => {
-            if selected_workload(s) is .Some(w) {
-                match s.provider {
-                    .Docker => {
-                        match try docker.restart_workload(w.id) {
-                            .Ok(_) => {
-                                refresh_all(mut s)
-                                s.status_banner = "Restarted ${w.name}"
-                            },
-                            .Err(err) => s.status_banner = "Restart failed: $err",
-                        }
-                    },
-                    .Kubernetes => {
-                        if w.managed_by is .None {
-                            s.status_banner = "Refused: ${w.name} has no controller ownerReferences"
-                        } else if w.uid.is_empty() {
-                            s.status_banner = "Refused: ${w.name} is missing metadata.uid for safe deletion"
-                        } else if !s.confirm_recreate || s.confirm_recreate_id != w.id || s.confirm_recreate_uid != w.uid {
-                            s.confirm_recreate = true
-                            s.confirm_recreate_id = w.id.clone()
-                            s.confirm_recreate_uid = w.uid.clone()
-                            s.status_banner = "Click 'Confirm Delete?' to delete managed pod ${w.name} (Esc to cancel)"
-                        } else {
-                            let expected_uid = s.confirm_recreate_uid.clone()
-                            disarm_recreate(mut s)
-                            match try kube.restart_workload_with_uid(w.id, expected_uid) {
-                                .Ok(_) => {
-                                    refresh_all(mut s)
-                                    s.status_banner = "Deleted managed pod ${w.name} for controller recreation"
+            if !s.mutation_in_flight {
+                if selected_workload(s) is .Some(w) {
+                    match s.provider {
+                        .Docker => {
+                            if !IoWorker.is_async() {
+                                match try docker.restart_workload(w.id) {
+                                    .Ok(_) => {
+                                        refresh_all(mut s)
+                                        s.status_banner = "Restarted ${w.name}"
+                                    },
+                                    .Err(err) => s.status_banner = "Restart failed: $err",
+                                }
+                            } else if submit_worker_req(
+                                mut s,
+                                mut cmds,
+                                .MutateWorkload {
+                                    session_gen: s.session_gen,
+                                    selection_gen: s.selection_gen,
+                                    action: .Restart,
+                                    provider: .Docker,
+                                    workload_id: w.id.clone(),
+                                    workload_name: w.name.clone(),
+                                    expected_uid: "",
+                                    need_topology: s.main_view == MainView.Topology,
+                                    need_stats: s.bottom_tab == BottomTab.Inspect,
+                                    preferred_container: "",
                                 },
-                                .Err(err) => s.status_banner = "Delete failed: $err",
+                                "Restarting...",
+                            ) {
+                                s.mutation_in_flight = true
+                                s.status_banner = "Restarting ${w.name}..."
                             }
-                        }
-                    },
+                        },
+                        .Kubernetes => {
+                            if w.managed_by is .None {
+                                s.status_banner = "Refused: ${w.name} has no controller ownerReferences"
+                            } else if w.uid.is_empty() {
+                                s.status_banner = "Refused: ${w.name} is missing metadata.uid for safe deletion"
+                            } else if !s.confirm_recreate || s.confirm_recreate_id != w.id || s.confirm_recreate_uid != w.uid {
+                                s.confirm_recreate = true
+                                s.confirm_recreate_id = w.id.clone()
+                                s.confirm_recreate_uid = w.uid.clone()
+                                s.status_banner = "Click 'Confirm Delete?' to delete managed pod ${w.name} (Esc to cancel)"
+                            } else {
+                                let expected_uid = s.confirm_recreate_uid.clone()
+                                disarm_recreate(mut s)
+                                if !IoWorker.is_async() {
+                                    match try kube.restart_workload_with_uid(w.id, expected_uid) {
+                                        .Ok(_) => {
+                                            refresh_all(mut s)
+                                            s.status_banner = "Deleted managed pod ${w.name} for controller recreation"
+                                        },
+                                        .Err(err) => s.status_banner = "Delete failed: $err",
+                                    }
+                                } else if submit_worker_req(
+                                    mut s,
+                                    mut cmds,
+                                    .MutateWorkload {
+                                        session_gen: s.session_gen,
+                                        selection_gen: s.selection_gen,
+                                        action: .DeletePod,
+                                        provider: .Kubernetes,
+                                        workload_id: w.id.clone(),
+                                        workload_name: w.name.clone(),
+                                        expected_uid,
+                                        need_topology: s.main_view == MainView.Topology,
+                                        need_stats: s.bottom_tab == BottomTab.Inspect,
+                                        preferred_container: s.selected_container.clone(),
+                                    },
+                                    "Deleting pod...",
+                                ) {
+                                    s.mutation_in_flight = true
+                                    s.status_banner = "Deleting managed pod ${w.name}..."
+                                }
+                            }
+                        },
+                    }
                 }
             }
         },
         .Refresh => {
-            disarm_recreate(mut s)
-            s.context_picker_open = false
-            if s.provider == ProviderKind.Kubernetes {
-                load_kube_contexts(mut s)
+            if !s.mutation_in_flight && !s.refresh_in_flight {
+                disarm_recreate(mut s)
+                s.context_picker_open = false
+                let _ = dispatch_refresh_all(mut s, mut cmds, s.provider == ProviderKind.Kubernetes, "Refreshing...")
             }
-            refresh_all(mut s)
         },
         .Quit => {
             cmds.quit()

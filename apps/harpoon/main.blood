@@ -4,7 +4,7 @@ priv const USAGE: str = """
 harpoon 0.1.0 - fast native diagnostic workstation for Docker, Compose, and Kubernetes
 
 Usage:
-  harpoon [--demo] [--k8s] [--socket PATH] [--k8s-url URL] [--json] <command> [args...]
+  harpoon [--demo] [--k8s] [--context NAME] [--socket PATH] [--k8s-url URL] [--json] <command> [args...]
 
 Commands:
   ui [--topology] [--inspect|--events]  Open the native GPU workstation (default)
@@ -15,6 +15,7 @@ Commands:
                                         Show parsed container or pod logs
   events [id] [--namespace NS] [--warnings]
                                         Show Kubernetes cluster, namespace, or pod events
+  contexts                              List configured Kubernetes contexts (read-only, no credentials)
   stats <id> | --k8s stats [id]         Show live CPU and memory usage vs. limits
   explain [id]                          Build a single-shot incident triage bundle (safe config, stats, topology, events, logs)
   diagnose                              Flag unhealthy, crashing, OOMKilled, or failing workloads
@@ -32,17 +33,24 @@ priv struct CliConfig {
     pub allow_all_providers: bool = false,
     pub socket_path: str = docker.DEFAULT_SOCKET_PATH,
     pub kube_url: str = kube.DEFAULT_PROXY_URL,
+    pub kube_url_explicit: bool = false,
+    pub kube_context: str = "",
+    pub cli_error: str = "",
     pub command: str = "help",
     pub rest: Vec<str> = [],
 }
 
-priv fn parse_cli(args: [str]) -> CliConfig {
+priv fn parse_cli(args: [str], env_kube_url: Option<str>) -> CliConfig {
     let demo = false
     let k8s = false
     let json = false
     let allow_all_providers = false
     let socket_path = docker.DEFAULT_SOCKET_PATH
     let kube_url = kube.DEFAULT_PROXY_URL
+    let kube_url_explicit = false
+    let kube_context = ""
+    let has_context_flag = false
+    let cli_error = ""
     let command = ""
     let rest: Vec<str> = []
     let i: u64 = 0
@@ -60,18 +68,55 @@ priv fn parse_cli(args: [str]) -> CliConfig {
         } else if arg == "--allow-all-providers" {
             allow_all_providers = true
             i += 1
-        } else if arg == "--socket" && i + 1 < args.len() {
-            socket_path = args[i + 1].clone()
-            i += 2
-        } else if arg == "--k8s-url" && i + 1 < args.len() {
-            kube_url = args[i + 1].clone()
-            i += 2
+        } else if arg == "--socket" {
+            if i + 1 < args.len() && !args[i + 1].is_empty() {
+                socket_path = args[i + 1].clone()
+                i += 2
+            } else {
+                cli_error = "harpoon: --socket requires a non-empty path"
+                i += 1
+            }
+        } else if arg == "--k8s-url" || arg == "--kube-url" {
+            if i + 1 < args.len() && !args[i + 1].is_empty() {
+                kube_url = args[i + 1].clone()
+                kube_url_explicit = true
+                i += 2
+            } else {
+                cli_error = "harpoon: $arg requires a loopback URL (e.g. http://127.0.0.1:8001)"
+                i += 1
+            }
+        } else if arg == "--context" {
+            has_context_flag = true
+            if i + 1 < args.len() && !args[i + 1].is_empty() {
+                kube_context = args[i + 1].clone()
+                i += 2
+            } else {
+                cli_error = "harpoon: --context requires a non-empty context name"
+                i += 1
+            }
         } else if command.is_empty() {
             command = arg.clone()
             i += 1
         } else {
             rest.push(arg.clone())
             i += 1
+        }
+    }
+    if !kube_url_explicit {
+        if env_kube_url is .Some(env_u) {
+            let trimmed = env_u.trim()
+            if !trimmed.is_empty() {
+                kube_url = trimmed
+                kube_url_explicit = true
+            }
+        }
+    }
+    if cli_error.is_empty() && has_context_flag {
+        if !demo && kube_url_explicit {
+            cli_error = "harpoon: --context cannot be combined with --k8s-url / HARPOON_KUBE_URL"
+        } else if (try kube.validate_context_name(kube_context)) is .Err(_) {
+            let safe_ctx = domain.sanitize_inline_text(kube_context)
+            cli_error = "harpoon: invalid Kubernetes context name '$safe_ctx'"
         }
     }
     if command.is_empty() {
@@ -84,14 +129,21 @@ priv fn parse_cli(args: [str]) -> CliConfig {
         allow_all_providers,
         socket_path,
         kube_url,
+        kube_url_explicit,
+        kube_context,
+        cli_error,
         command,
         rest,
     }
 }
 
 priv fn run_command(cfg: CliConfig) -> u8
-    needs { docker.Transport, kube.Transport, std.sys.Stdio, ui.WindowHost }
+    needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession, std.sys.Stdio, ui.WindowHost }
 {
+    if !cfg.cli_error.is_empty() {
+        std.sys.Stdio.eprintln(cfg.cli_error)
+        return 2u8
+    }
     if cfg.command == "ui" {
         let initial_provider = if cfg.k8s {
             workbench.ProviderKind.Kubernetes
@@ -270,6 +322,17 @@ priv fn run_command(cfg: CliConfig) -> u8
                 std.sys.Stdio.write_out(body)?
                 0u8
             },
+            "contexts" => {
+                let contexts = kube.list_contexts()?
+                let active_ctx = kube.ContextSession.active_context()
+                let body = if cfg.json {
+                    "${std.json.encode(contexts)}\n"
+                } else {
+                    format_contexts(contexts, active_ctx, !cfg.kube_url_explicit)
+                }
+                std.sys.Stdio.write_out(body)?
+                0u8
+            },
             "stats" => {
                 if cfg.k8s {
                     let items: Vec<domain.ResourceStats> = if !cfg.rest.is_empty() {
@@ -398,7 +461,7 @@ priv fn run_command(cfg: CliConfig) -> u8
             1u8
         },
         kube.Error.Transport { detail } => {
-            std.sys.Stdio.eprintln("harpoon kubernetes transport error: $detail (hint: run 'kubectl proxy')")
+            std.sys.Stdio.eprintln("harpoon kubernetes transport error: $detail")
             1u8
         },
         kube.Error.Api { status, message } => {
@@ -422,16 +485,136 @@ priv fn run_command(cfg: CliConfig) -> u8
 
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost } {
-        let cfg = parse_cli(std.os.args())
+        // Ignore SIGPIPE so closed downstream pipes (e.g. `| true` or quitting `less`) unwind defer cleanly instead of orphaning children.
+        std.sys.Process.ignore_sigpipe()
+        let env_kube_url = std.sys.Env.var("HARPOON_KUBE_URL")
+        let cfg = parse_cli(std.os.args(), env_kube_url)
+        if !cfg.cli_error.is_empty() {
+            std.sys.Stdio.eprintln(cfg.cli_error)
+            return 2u8
+        }
         if cfg.demo {
-            provide { docker.Transport.Sim, kube.Transport.Sim } {
+            let initial_ctx = if !cfg.kube_context.is_empty() {
+                cfg.kube_context.clone()
+            } else {
+                "prod-us-east"
+            }
+            provide {
+                docker.Transport.Sim,
+                kube.Transport.Sim,
+                kube.Ctl.Sim,
+                kube.ContextSession.Sim(initial_ctx),
+            } {
+                run_command(cfg)
+            }
+        } else if !cfg.k8s && cfg.command != "ui" && cfg.command != "contexts" && !cfg.allow_all_providers {
+            let sock = cfg.socket_path.clone()
+            let kurl = cfg.kube_url.clone()
+            let fixed_stop = std.sync.Shared.new_atomic<bool>(false)
+            defer std.sync.Shared.release_atomic(move fixed_stop)
+            let fixed_caps = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic(move fixed_caps)
+            provide {
+                std.tasks.PoolTasks,
+                docker.Transport.UnixSocket(sock),
+                kube.Transport.Http(kurl),
+                kube.Ctl.Live(kube.DEFAULT_KUBECTL_BIN, fixed_stop, fixed_caps),
+                kube.ContextSession.Fixed(kurl, ""),
+            } {
                 run_command(cfg)
             }
         } else {
             let sock = cfg.socket_path.clone()
             let kurl = cfg.kube_url.clone()
-            provide { std.tasks.PoolTasks, docker.Transport.UnixSocket(sock), kube.Transport.Http(kurl) } {
-                run_command(cfg)
+            let init_ctx = cfg.kube_context.clone()
+            let read_only = cfg.command == "mcp"
+            let use_fixed = cfg.kube_url_explicit
+            // Open signal watcher on main thread before PoolTasks spawns worker threads (POSIX Linux sigprocmask contract).
+            let sig_watcher_opt: Option<std.sys.SignalWatcher> = match try std.sys.Signals.open([
+                std.sys.Signal.Int,
+                std.sys.Signal.Term,
+                std.sys.Signal.Hup,
+                std.sys.Signal.Quit,
+            ]) {
+                .Ok(w) => .Some(move w),
+                .Err(_) => .None,
+            }
+            provide { std.tasks.PoolTasks } {
+                let rpc_mu = std.sync.Shared.new_mutex<u64>(0u64)
+                defer std.sync.Shared.release_mutex(move rpc_mu)
+                let cmd_ch = std.sync.Channel.new<kube.ProxyCmd>(8u64)
+                defer std.sync.Channel.release(move cmd_ch)
+                let reply_ch = std.sync.Channel.new<(u64, Result<str, str>)>(8u64)
+                defer std.sync.Channel.release(move reply_ch)
+                let state_mu = std.sync.Shared.new_mutex<kube.ProxyState>(kube.ProxyState {
+                    active_url: "",
+                    active_context: init_ctx,
+                    managed: true,
+                    read_only,
+                })
+                defer std.sync.Shared.release_mutex(move state_mu)
+                let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+                defer std.sync.Shared.release_atomic(move stop_flag)
+                let done_flag = std.sync.Shared.new_atomic<bool>(use_fixed)
+                defer std.sync.Shared.release_atomic(move done_flag)
+                let active_captures = std.sync.Shared.new_atomic<u64>(0u64)
+                defer std.sync.Shared.release_atomic(move active_captures)
+                let watcher_ch = std.sync.Channel.new<std.sys.SignalWatcher>(1u64)
+                defer std.sync.Channel.close_drain(move watcher_ch) { move w =>
+                    match try std.sys.Signals.close(move w) {
+                        .Ok(_) => (),
+                        .Err(_) => (),
+                    }
+                }
+                match move sig_watcher_opt {
+                    .Some(w) => {
+                        match watcher_ch.send(move w) {
+                            .Ok(_) => (),
+                            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                                match try std.sys.Signals.close(move item) {
+                                    .Ok(_) => (),
+                                    .Err(_) => (),
+                                }
+                            },
+                        }
+                    },
+                    .None => watcher_ch.close(),
+                }
+                scope {
+                    let sup = fork {
+                        if !use_fixed {
+                            kube.run_proxy_supervisor(cmd_ch, reply_ch, state_mu, stop_flag, done_flag, active_captures, kube.DEFAULT_KUBECTL_BIN)
+                        }
+                    }
+                    let sig_task = fork {
+                        kube.run_signal_watcher(watcher_ch, cmd_ch, stop_flag, done_flag, active_captures)
+                    }
+                    defer {
+                        stop_flag.with { f => f.store(true, .Release) }
+                        let _ = cmd_ch.send(.Shutdown)
+                        let _ = sup.join()
+                        let _ = sig_task.join()
+                    }
+                    if use_fixed {
+                        provide {
+                            docker.Transport.UnixSocket(sock),
+                            kube.Transport.Http(kurl),
+                            kube.Ctl.Live(kube.DEFAULT_KUBECTL_BIN, stop_flag, active_captures),
+                            kube.ContextSession.Fixed(kurl, ""),
+                        } {
+                            run_command(cfg)
+                        }
+                    } else {
+                        provide {
+                            docker.Transport.UnixSocket(sock),
+                            kube.Transport.Managed(rpc_mu, cmd_ch, reply_ch, state_mu),
+                            kube.Ctl.Live(kube.DEFAULT_KUBECTL_BIN, stop_flag, active_captures),
+                            kube.ContextSession.Managed(rpc_mu, cmd_ch, reply_ch, state_mu),
+                        } {
+                            run_command(cfg)
+                        }
+                    }
+                }
             }
         }
     }

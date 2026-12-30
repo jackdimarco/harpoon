@@ -1,0 +1,604 @@
+namespace kube
+
+pub struct ManagedProxy {
+    priv child: std.sys.IoChild,
+    pub url: str,
+    pub context: str,
+}
+
+priv const PROXY_STARTUP_TIMEOUT_NS: u64 = 5_000_000_000u64
+priv const PROXY_MAX_STARTUP_STDOUT: u64 = 16_384u64
+
+priv fn is_flag_set(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    flag.with { f => f.load(.Acquire) }
+}
+
+priv fn error_detail(err: Error) -> str {
+    match err {
+        .Transport { detail } => detail.clone(),
+        .Api { message, .. } => message.clone(),
+        .Decode { detail } => detail.clone(),
+        .NotFound { id } => "not found: $id",
+    }
+}
+
+pub fn ManagedProxy.start(
+    context: str,
+    read_only: bool,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    kubectl_bin: str = "kubectl",
+) -> ManagedProxy
+    needs { std.sys.Process, std.sys.Clock }
+    fails { Error }
+{
+    let args: Vec<str> = ["proxy", "--address=127.0.0.1", "--port=0"]
+    let clean_ctx = ""
+    if !context.is_empty() {
+        clean_ctx = validate_context_name(context)?
+        args.push("--context=$clean_ctx")
+    }
+    if read_only {
+        args.push("--reject-methods=POST,PUT,PATCH,DELETE")
+    }
+    let cmd = std.sys.Command {
+        program: kubectl_bin.clone(),
+        args,
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0u64,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => move c,
+        .Err(err) => fail Error.Transport {
+            detail: "failed to start '$kubectl_bin proxy' ($err); install kubectl or pass --k8s-url http://127.0.0.1:8001",
+        },
+    }
+
+    let deadline_ns = std.sys.Clock.now() + PROXY_STARTUP_TIMEOUT_NS
+    let stdout_acc = std.bytes.Bytes.new()
+    let stderr_acc = std.bytes.Bytes.new()
+
+    while std.sys.Clock.now() < deadline_ns {
+        if is_flag_set(stop_flag) {
+            std.sys.IoChild.abort(move child)
+            fail Error.Transport { detail: "cancelled during kubectl proxy startup" }
+        }
+        let now = std.sys.Clock.now()
+        let rem = if deadline_ns > now { deadline_ns - now } else { 0u64 }
+        let slice = if rem > 50_000_000u64 { 50_000_000u64 } else { rem }
+        let chunk = std.bytes.Bytes.new()
+        match try child.read_stdout_within(mut chunk, slice) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        let got = std.bytes.Bytes.into_vec(move chunk)
+        if !got.is_empty() && stdout_acc.len() < PROXY_MAX_STARTUP_STDOUT {
+            stdout_acc.push_bytes(got)
+            let text = std.text.from_utf8_lossy(stdout_acc.view_of())
+            if parse_proxy_listen_url(text) is .Some(url) {
+                return ManagedProxy {
+                    child: move child,
+                    url,
+                    context: clean_ctx,
+                }
+            }
+        }
+        let err_chunk = std.bytes.Bytes.new()
+        match try child.read_stderr_within(mut err_chunk, 10_000_000u64) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        let err_got = std.bytes.Bytes.into_vec(move err_chunk)
+        if !err_got.is_empty() && stderr_acc.len() < 4_096u64 {
+            stderr_acc.push_bytes(err_got)
+        }
+        match try child.try_wait() {
+            .Ok(.Some(exit)) => {
+                let tail_err = std.bytes.Bytes.new()
+                match try child.read_stderr_within(mut tail_err, 50_000_000u64) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+                let tail_vec = std.bytes.Bytes.into_vec(move tail_err)
+                if !tail_vec.is_empty() && stderr_acc.len() < 4_096u64 {
+                    stderr_acc.push_bytes(tail_vec)
+                }
+                std.sys.IoChild.abort(move child)
+                let err_text = std.text.from_utf8_lossy(stderr_acc.view_of())
+                fail Error.Transport {
+                    detail: classify_kubectl_error("kubectl proxy", exit, err_text),
+                }
+            },
+            _ => (),
+        }
+    }
+
+    std.sys.IoChild.abort(move child)
+    fail Error.Transport {
+        detail: "timed out waiting for kubectl proxy to listen on 127.0.0.1",
+    }
+}
+
+pub fn ManagedProxy.drain_pipes(mut p: ManagedProxy) {
+    let sink_out = std.bytes.Bytes.new()
+    match try p.child.read_stdout_within(mut sink_out, 1_000_000u64) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    let sink_err = std.bytes.Bytes.new()
+    match try p.child.read_stderr_within(mut sink_err, 1_000_000u64) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+pub fn ManagedProxy.is_alive(mut p: ManagedProxy) -> bool {
+    match try p.child.try_wait() {
+        .Ok(.Some(_)) => false,
+        _ => true,
+    }
+}
+
+pub fn ManagedProxy.stop(move p: ManagedProxy)
+    needs { std.sys.Process }
+{
+    std.sys.IoChild.abort(move p.child)
+}
+
+pub struct ProxyState {
+    pub active_url: str,
+    pub active_context: str,
+    pub managed: bool,
+    pub read_only: bool,
+}
+
+pub enum ProxyCmd {
+    PinContext { req_id: u64 },
+    EnsureStarted { req_id: u64 },
+    SwitchContext { req_id: u64, context: str },
+    Shutdown,
+}
+
+priv fn resolve_default_context(
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    active_captures: std.sync.Shared<std.sync.Atomic<u64>>,
+    kubectl_bin: str,
+) -> str
+    needs { std.sys.Process, std.sys.Clock }
+    fails { Error }
+{
+    let raw = run_kubectl_capture(
+        ["config", "view", "-o", "json"],
+        stop_flag,
+        active_captures,
+        5_000_000_000u64,
+        kubectl_bin,
+    )?
+    decode_current_context_strict(raw)?
+}
+
+pub fn run_proxy_supervisor(
+    cmd_rx: std.sync.Channel<ProxyCmd>,
+    reply_tx: std.sync.Channel<(u64, Result<str, str>)>,
+    state_mu: std.sync.Shared<std.sync.Mutex<ProxyState>>,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    done_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    active_captures: std.sync.Shared<std.sync.Atomic<u64>>,
+    kubectl_bin: str,
+)
+    needs { std.sys.Process, std.sys.Clock }
+{
+    let live: Option<ManagedProxy> = .None
+    let running = true
+    while running {
+        if is_flag_set(stop_flag) {
+            break
+        }
+        // Periodically drain stdout/stderr so a long-lived kubectl proxy can never block on full OS pipes.
+        live = match move live {
+            .Some(p) => {
+                p.drain_pipes()
+                if p.is_alive() {
+                    Option.Some(move p)
+                } else {
+                    ManagedProxy.stop(move p)
+                    state_mu.with_mutex { mut st =>
+                        if st.managed {
+                            st.active_url = ""
+                        }
+                    }
+                    Option.None
+                }
+            },
+            .None => Option.None,
+        }
+        match cmd_rx.recv_timeout(200_000_000u64) {
+            .Ok(.Shutdown) => {
+                running = false
+            },
+            .Ok(.PinContext { req_id }) => {
+                let existing_ctx = state_mu.with_mutex { st => st.active_context.clone() }
+                if !existing_ctx.is_empty() {
+                    let _ = reply_tx.send((req_id, .Ok(existing_ctx)))
+                    continue
+                }
+                match try resolve_default_context(stop_flag, active_captures, kubectl_bin) {
+                    .Ok(pinned) => {
+                        state_mu.with_mutex { mut st =>
+                            if st.active_context.is_empty() {
+                                st.active_context = pinned.clone()
+                            }
+                        }
+                        let final_ctx = state_mu.with_mutex { st => st.active_context.clone() }
+                        let _ = reply_tx.send((req_id, .Ok(final_ctx)))
+                    },
+                    .Err(err) => {
+                        let _ = reply_tx.send((req_id, .Err(error_detail(err))))
+                    },
+                }
+            },
+            .Ok(.EnsureStarted { req_id }) => {
+                let (cur_url, cur_ctx, ro) = state_mu.with_mutex { st =>
+                    (st.active_url.clone(), st.active_context.clone(), st.read_only)
+                }
+                if !cur_url.is_empty() {
+                    let _ = reply_tx.send((req_id, .Ok(cur_url)))
+                    continue
+                }
+                let pinned_ctx = if !cur_ctx.is_empty() {
+                    cur_ctx
+                } else {
+                    match try resolve_default_context(stop_flag, active_captures, kubectl_bin) {
+                        .Ok(c) => {
+                            state_mu.with_mutex { mut st =>
+                                st.active_context = c.clone()
+                            }
+                            c
+                        },
+                        .Err(err) => {
+                            let _ = reply_tx.send((req_id, .Err(error_detail(err))))
+                            continue
+                        },
+                    }
+                }
+                match try ManagedProxy.start(pinned_ctx, ro, stop_flag, kubectl_bin) {
+                    .Ok(proxy) => {
+                        let url = proxy.url.clone()
+                        match move live {
+                            .Some(old) => ManagedProxy.stop(move old),
+                            .None => (),
+                        }
+                        live = Option.Some(move proxy)
+                        state_mu.with_mutex { mut st =>
+                            st.active_url = url.clone()
+                            st.active_context = pinned_ctx.clone()
+                            st.managed = true
+                        }
+                        let _ = reply_tx.send((req_id, .Ok(url)))
+                    },
+                    .Err(err) => {
+                        let _ = reply_tx.send((req_id, .Err(error_detail(err))))
+                    },
+                }
+            },
+            .Ok(.SwitchContext { req_id, context }) => {
+                let ro = state_mu.with_mutex { st => st.read_only }
+                match try validate_context_name(context) {
+                    .Err(err) => {
+                        let _ = reply_tx.send((req_id, .Err(error_detail(err))))
+                        continue
+                    },
+                    .Ok(valid_ctx) => {
+                        match try ManagedProxy.start(valid_ctx, ro, stop_flag, kubectl_bin) {
+                            .Ok(proxy) => {
+                                let url = proxy.url.clone()
+                                match move live {
+                                    .Some(old) => ManagedProxy.stop(move old),
+                                    .None => (),
+                                }
+                                live = Option.Some(move proxy)
+                                state_mu.with_mutex { mut st =>
+                                    st.active_url = url.clone()
+                                    st.active_context = valid_ctx.clone()
+                                    st.managed = true
+                                }
+                                let _ = reply_tx.send((req_id, .Ok(url)))
+                            },
+                            .Err(err) => {
+                                let _ = reply_tx.send((req_id, .Err(error_detail(err))))
+                            },
+                        }
+                    },
+                }
+            },
+            .Err(std.sync.RecvTimeoutError.Timeout) => (),
+            .Err(std.sync.RecvTimeoutError.Closed) => {
+                running = false
+            },
+        }
+    }
+    match move live {
+        .Some(proxy) => ManagedProxy.stop(move proxy),
+        .None => (),
+    }
+    done_flag.with { f => f.store(true, .Release) }
+}
+
+priv fn active_capture_count(active_captures: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    active_captures.with { c => c.load(.Acquire) }
+}
+
+pub fn run_signal_watcher(
+    watcher_rx: std.sync.Channel<std.sys.SignalWatcher>,
+    cmd_tx: std.sync.Channel<ProxyCmd>,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    done_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    active_captures: std.sync.Shared<std.sync.Atomic<u64>>,
+)
+    needs { std.sys.Signals, std.sys.Process, std.sys.Clock }
+{
+    let w = match try watcher_rx.recv() {
+        .Ok(watcher) => move watcher,
+        .Err(_) => return,
+    }
+    let received: Option<std.sys.Signal> = .None
+    while !is_flag_set(stop_flag) {
+        match try std.sys.Signals.wait(w, .Some(15_000_000u64)) {
+            .Ok(.Some(sig)) => {
+                received = .Some(sig)
+                break
+            },
+            _ => (),
+        }
+    }
+    if received is .Some(sig) {
+        stop_flag.with { f => f.store(true, .Release) }
+        let _ = cmd_tx.send(.Shutdown)
+        // Wait for both the proxy supervisor and any in-flight kubectl config view capture to abort and reap.
+        let waited: u64 = 0u64
+        while waited < 500u64 && (!is_flag_set(done_flag) || active_capture_count(active_captures) > 0u64) {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+            waited += 5u64
+        }
+        match try std.sys.Signals.close(move w) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        let code: u8 = match sig {
+            .Int => 130u8,
+            .Term => 143u8,
+            .Hup => 129u8,
+            .Quit => 131u8,
+            _ => 130u8,
+        }
+        std.sys.Process.exit(code)
+    } else {
+        match try std.sys.Signals.close(move w) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+}
+
+pub service ContextSession {
+    fn active_context() -> str;
+    fn ensure_pinned_context() -> str;
+    fn active_url() -> str;
+    fn is_managed() -> bool;
+    fn can_switch_context() -> bool;
+    fn switch_context(context: str) -> str fails { Error };
+}
+
+priv fn new_shared_str(s: str) -> std.sync.Shared<std.sync.Mutex<str>> {
+    std.sync.Shared.new_mutex(s.clone())
+}
+
+pub layer ContextSession.Sim(initial_context: str): ContextSession {
+    let active_mu: std.sync.Shared<std.sync.Mutex<str>> = new_shared_str(initial_context)
+
+    fn active_context() -> str {
+        active_mu.with_mutex { ctx => ctx.clone() }
+    }
+
+    fn ensure_pinned_context() -> str {
+        active_mu.with_mutex { ctx => ctx.clone() }
+    }
+
+    fn active_url() -> str {
+        "sim://kubernetes"
+    }
+
+    fn is_managed() -> bool {
+        true
+    }
+
+    fn can_switch_context() -> bool {
+        true
+    }
+
+    fn switch_context(context: str) -> str fails { Error } {
+        let valid = validate_context_name(context)?
+        let found = for c in sim_contexts() {
+            if c.name == valid {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            fail Error.NotFound { id: valid }
+        }
+        active_mu.with_mutex { mut cur => cur = valid.clone() }
+        "sim://kubernetes/$valid"
+    }
+}
+
+pub layer ContextSession.Fixed(base_url: str, context: str): ContextSession {
+    fn active_context() -> str {
+        context.clone()
+    }
+
+    fn ensure_pinned_context() -> str {
+        context.clone()
+    }
+
+    fn active_url() -> str {
+        base_url.clone()
+    }
+
+    fn is_managed() -> bool {
+        false
+    }
+
+    fn can_switch_context() -> bool {
+        false
+    }
+
+    fn switch_context(_context: str) -> str fails { Error } {
+        fail Error.Api {
+            status: 400u16,
+            message: "context switching is disabled when --k8s-url or HARPOON_KUBE_URL is set",
+        }
+    }
+}
+
+priv enum SupervisorOp {
+    Pin,
+    Ensure,
+    Switch { context: str },
+}
+
+priv fn call_supervisor(
+    rpc_mu: std.sync.Shared<std.sync.Mutex<u64>>,
+    cmd_tx: std.sync.Channel<ProxyCmd>,
+    reply_rx: std.sync.Channel<(u64, Result<str, str>)>,
+    op: SupervisorOp,
+    timeout_msg: str,
+) -> str fails { Error } {
+    rpc_mu.with_mutex { mut next_id =>
+        let stale: Vec<(u64, Result<str, str>)> = []
+        let _ = reply_rx.drain(mut stale)
+        next_id += 1u64
+        let my_id = next_id
+        let cmd = match op {
+            .Pin => ProxyCmd.PinContext { req_id: my_id },
+            .Ensure => ProxyCmd.EnsureStarted { req_id: my_id },
+            .Switch { context } => ProxyCmd.SwitchContext { req_id: my_id, context: context.clone() },
+        }
+        if cmd_tx.send(move cmd) is .Err(_) {
+            fail Error.Transport { detail: "managed kubectl proxy supervisor is not running" }
+        }
+        let waited_ms: u64 = 0u64
+        while waited_ms < 12_000u64 {
+            match reply_rx.recv_timeout(1_000_000_000u64) {
+                .Ok((rid, res)) => {
+                    if rid != my_id {
+                        continue
+                    }
+                    return match res {
+                        .Ok(val) => val,
+                        .Err(msg) => fail Error.Transport { detail: msg },
+                    }
+                },
+                .Err(std.sync.RecvTimeoutError.Timeout) => {
+                    waited_ms += 1_000u64
+                },
+                .Err(std.sync.RecvTimeoutError.Closed) => {
+                    fail Error.Transport { detail: "managed kubectl proxy supervisor stopped" }
+                },
+            }
+        }
+        fail Error.Transport { detail: timeout_msg.clone() }
+    }
+}
+
+pub layer ContextSession.Managed(
+    rpc_mu: std.sync.Shared<std.sync.Mutex<u64>>,
+    cmd_tx: std.sync.Channel<ProxyCmd>,
+    reply_rx: std.sync.Channel<(u64, Result<str, str>)>,
+    state_mu: std.sync.Shared<std.sync.Mutex<ProxyState>>,
+): ContextSession {
+    fn active_context() -> str {
+        state_mu.with_mutex { st => st.active_context.clone() }
+    }
+
+    fn ensure_pinned_context() -> str {
+        let cur = state_mu.with_mutex { st => st.active_context.clone() }
+        if !cur.is_empty() {
+            return cur
+        }
+        match try call_supervisor(rpc_mu, cmd_tx, reply_rx, .Pin, "timed out resolving Kubernetes context") {
+            .Ok(pinned) => pinned,
+            .Err(_) => "",
+        }
+    }
+
+    fn active_url() -> str {
+        state_mu.with_mutex { st => st.active_url.clone() }
+    }
+
+    fn is_managed() -> bool {
+        state_mu.with_mutex { st => st.managed }
+    }
+
+    fn can_switch_context() -> bool {
+        true
+    }
+
+    fn switch_context(context: str) -> str fails { Error } {
+        let valid = validate_context_name(context)?
+        call_supervisor(
+            rpc_mu,
+            cmd_tx,
+            reply_rx,
+            .Switch { context: valid },
+            "timed out switching Kubernetes context",
+        )?
+    }
+}
+
+pub layer Transport.Managed(
+    rpc_mu: std.sync.Shared<std.sync.Mutex<u64>>,
+    cmd_tx: std.sync.Channel<ProxyCmd>,
+    reply_rx: std.sync.Channel<(u64, Result<str, str>)>,
+    state_mu: std.sync.Shared<std.sync.Mutex<ProxyState>>,
+): Transport
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    fn request(method: http.Method, path: str) -> RawResponse fails { Error } {
+        let url = ensure_managed_url(rpc_mu, cmd_tx, reply_rx, state_mu)?
+        http_execute(url, method, path, "")?
+    }
+
+    fn request_json(method: http.Method, path: str, body_json: str) -> RawResponse fails { Error } {
+        let url = ensure_managed_url(rpc_mu, cmd_tx, reply_rx, state_mu)?
+        http_execute(url, method, path, body_json)?
+    }
+}
+
+priv fn ensure_managed_url(
+    rpc_mu: std.sync.Shared<std.sync.Mutex<u64>>,
+    cmd_tx: std.sync.Channel<ProxyCmd>,
+    reply_rx: std.sync.Channel<(u64, Result<str, str>)>,
+    state_mu: std.sync.Shared<std.sync.Mutex<ProxyState>>,
+) -> str fails { Error } {
+    let existing = state_mu.with_mutex { st => st.active_url.clone() }
+    if !existing.is_empty() {
+        return existing
+    }
+    call_supervisor(
+        rpc_mu,
+        cmd_tx,
+        reply_rx,
+        .Ensure,
+        "timed out starting managed kubectl proxy",
+    )?
+}

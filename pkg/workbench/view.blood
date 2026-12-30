@@ -1,5 +1,31 @@
 namespace workbench
 
+pub fn truncate_middle_label(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    if max_bytes <= 5u64 {
+        let cut = max_bytes
+        while cut > 0u64 && (s.byte(cut) & 0xc0u8) == 0x80u8 {
+            cut -= 1u64
+        }
+        return s[0..cut].clone()
+    }
+    let body = max_bytes - 3u64
+    // Keep more of the trailing cluster name so colliding EKS/GKE prefixes remain distinct.
+    let head_max = body / 3u64
+    let tail_max = body - head_max
+    let head_cut = head_max
+    while head_cut > 0u64 && (s.byte(head_cut) & 0xc0u8) == 0x80u8 {
+        head_cut -= 1u64
+    }
+    let tail_start = s.len() - tail_max
+    while tail_start < s.len() && (s.byte(tail_start) & 0xc0u8) == 0x80u8 {
+        tail_start += 1u64
+    }
+    "${s[0..head_cut]}...${s[tail_start..s.len()]}"
+}
+
 priv fn status_dot_color(p: Palette, w: domain.Workload) -> ui.Color {
     if domain.is_workload_unhealthy(w) {
         return p.danger
@@ -140,6 +166,88 @@ priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
             v.row("k8s_tab", ui.Box { w: .Fill, h: .Hug, justify: .Center, style: if is_k8s { pill_active } else { pill_muted } }) { mut v =>
                 v.on_click(.SwitchProvider(.Kubernetes))
                 v.text("lbl", "Kubernetes", if is_k8s { text_active } else { text_muted_sm })
+            }
+        }
+
+        if is_k8s {
+            let ctx_name = if !s.active_context.is_empty() {
+                s.active_context.clone()
+            } else if !s.can_switch_context {
+                "external proxy"
+            } else {
+                "unset"
+            }
+            let ctx_short = truncate_middle_label(ctx_name, 24u64)
+            let can_pick = s.can_switch_context && s.kube_contexts.len() > 1u64
+            let ctx_btn_st = v.style(ui.Style {
+                bg: .Some(if s.context_picker_open { p.surface_selected } else { p.surface }),
+                hover_bg: .Some(if can_pick { p.surface_hover } else { p.surface }),
+                border: .Some(if s.context_picker_open { p.selection_border } else { p.border }),
+                border_w: 1.0,
+                radius: 6.0,
+                pad: ui.Insets.xy(10.0, 6.0),
+            })
+            let ctx_val_st = v.style(ui.Style {
+                font: ui.Font.sized(11.5, ui.FACE_MONO),
+                color: .Some(p.text),
+            })
+            let ctx_sub_st = v.style(ui.Style {
+                font: ui.Font.sized(10.0, ui.FACE_MONO),
+                color: .Some(p.text_muted),
+            })
+            v.col("ctx_box", ui.Box { h: .Hug, gap: 5.0 }) { mut v =>
+                v.row("ctx_hdr", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    v.text("lbl", "CONTEXT", section_st)
+                    v.space()
+                    let mode_lbl = if s.kube_managed_proxy { "MANAGED" } else { "PROXY" }
+                    ui.kit.badge(mut v, "ctx_mode", mode_lbl, .Neutral, .Dark)
+                }
+                v.row("ctx_btn", ui.Box { h: .Hug, align: .Center, gap: 6.0, style: ctx_btn_st }) { mut v =>
+                    if can_pick {
+                        v.on_click(.ToggleContextPicker)
+                    }
+                    v.text("val", ctx_short, ctx_val_st)
+                    v.space()
+                    if can_pick {
+                        v.text("chev", if s.context_picker_open { "^" } else { "v" }, mono_muted)
+                    }
+                }
+                if s.context_picker_open {
+                    let picker_st = v.style(ui.Style {
+                        bg: .Some(p.surface),
+                        border: .Some(p.border_strong),
+                        border_w: 1.0,
+                        radius: 6.0,
+                        pad: ui.Insets.all(4.0),
+                    })
+                    let est_h = (s.kube_contexts.len().to_f64()) * 40.0
+                    let scroll_h = (if est_h > 220.0 { 220.0 } else if est_h < 44.0 { 44.0 } else { est_h }).to_f32()
+                    v.col("ctx_menu", ui.Box { h: .Hug, style: picker_st }) { mut v =>
+                        v.scroll("ctx_scroll", ui.Box { h: .Fixed { pt: scroll_h }, gap: 2.0 }) { mut v =>
+                            for i in 0..s.kube_contexts.len() {
+                                let c = s.kube_contexts[i]
+                                let is_cur = c.name == s.active_context
+                                let opt_st = v.style(ui.Style {
+                                    bg: .Some(if is_cur { p.surface_selected } else { p.surface }),
+                                    hover_bg: .Some(p.surface_hover),
+                                    border: .Some(if is_cur { p.selection_border } else { p.surface }),
+                                    border_w: 1.0,
+                                    radius: 4.0,
+                                    pad: ui.Insets.xy(8.0, 5.0),
+                                })
+                                let c_short = truncate_middle_label(c.name, 24u64)
+                                v.col_at("ctx_opt", i, ui.Box { h: .Hug, gap: 2.0, style: opt_st }) { mut v =>
+                                    v.on_click(.SwitchContext(i))
+                                    v.text("n", c_short, if is_cur { text_active } else { text_muted_sm })
+                                    if !c.cluster.is_empty() {
+                                        let cl_short = truncate_middle_label(c.cluster, 24u64)
+                                        v.text("cl", cl_short, ctx_sub_st)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1010,7 +1118,7 @@ pub fn launch(
     socket_path: str,
     kube_url: str,
 ) -> u8
-    needs { docker.Transport, kube.Transport, ui.WindowHost }
+    needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession, ui.WindowHost }
 {
     let initial = State.load(demo, provider, main_view, socket_path, kube_url)
     let want_tab = if provider == ProviderKind.Kubernetes {

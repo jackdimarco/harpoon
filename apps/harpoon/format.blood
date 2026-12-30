@@ -233,3 +233,27 @@ pub fn format_incident_bundle(b: IncidentBundle) -> str {
     }
     try { out.to_str()? } catch { std.Malformed { .. } => "<format error>\n" }
 }
+
+pub fn format_contexts(
+    contexts: [kube.Context],
+    active_override: str,
+    mark_kubeconfig_default: bool = true,
+) -> str {
+    if contexts.is_empty() {
+        return "No Kubernetes contexts configured.\n"
+    }
+    let out = std.bytes.Bytes.new()
+    for ctx in contexts {
+        let is_active = if !active_override.is_empty() {
+            ctx.name == active_override
+        } else if mark_kubeconfig_default {
+            ctx.is_current
+        } else {
+            false
+        }
+        let mark = if is_active { "*" } else { " " }
+        let cluster = if ctx.cluster.is_empty() { "-" } else { ctx.cluster }
+        out.push_str("$mark ${ctx.name}  cluster=$cluster  namespace=${ctx.default_namespace}\n")
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "<format error>\n" }
+}

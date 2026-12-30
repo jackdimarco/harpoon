@@ -1,0 +1,407 @@
+namespace kube
+
+@derive(Eq, Show, std.Json)
+pub struct Context {
+    pub name: str,
+    pub cluster: str,
+    pub default_namespace: str,
+    pub is_current: bool,
+}
+
+@derive(std.Json)
+priv struct RawKubeContextFields {
+    pub cluster: Option<str> = .None,
+    @std.Json(rename: "namespace") pub ns: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct RawKubeNamedContext {
+    pub name: Option<str> = .None,
+    pub context: Option<RawKubeContextFields> = .None,
+}
+
+@derive(std.Json)
+priv struct RawKubeConfigView {
+    @std.Json(rename: "current-context") pub current_context: Option<str> = .None,
+    pub contexts: Option<Vec<RawKubeNamedContext>> = .None,
+}
+
+priv fn is_context_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+        || b == '.'
+        || b == ':'
+        || b == '/'
+        || b == '@'
+        || b == '+'
+}
+
+pub fn validate_context_name(name: str) -> str fails { Error } {
+    if name.is_empty() || name.len() > 253u64 {
+        fail Error.Api { status: 400u16, message: "invalid Kubernetes context name '$name'" }
+    }
+    // Reject leading '-' so context names can never be parsed as kubectl flags.
+    if name.byte(0u64) == '-' {
+        fail Error.Api { status: 400u16, message: "invalid Kubernetes context name '$name'" }
+    }
+    for i in 0..name.len() {
+        if !is_context_byte(name.byte(i)) {
+            fail Error.Api { status: 400u16, message: "invalid Kubernetes context name '$name'" }
+        }
+    }
+    name.clone()
+}
+
+pub fn decode_kubeconfig_contexts(raw: [u8]) -> Vec<Context> fails { Error } {
+    let parsed = try std.json.decode_bytes<RawKubeConfigView>(raw)
+    let cfg = match move parsed {
+        .Ok(v) => move v,
+        .Err(bad) => fail Error.Decode { detail: bad.format() },
+    }
+    // Validate raw context identifiers without trimming or mutating so `"prod "` can never alias `"prod"`.
+    let raw_current = match cfg.current_context {
+        .Some(c) => c,
+        .None => "",
+    }
+    let current_valid = !raw_current.is_empty() && (try validate_context_name(raw_current)) is .Ok(_)
+    let out: Vec<Context> = []
+    if cfg.contexts is .Some(entries) {
+        for item in entries {
+            let raw_name = match item.name {
+                .Some(n) => n.clone(),
+                .None => "",
+            }
+            if (try validate_context_name(raw_name)) is .Err(_) {
+                continue
+            }
+            let (cluster, default_ns) = match item.context {
+                .Some(f) => {
+                    let cl = match f.cluster {
+                        .Some(c) => domain.sanitize_inline_text(c.trim()),
+                        .None => "",
+                    }
+                    let ns = match f.ns {
+                        .Some(n) => domain.sanitize_inline_text(n.trim()),
+                        .None => "",
+                    }
+                    (cl, if ns.is_empty() { "default" } else { ns })
+                },
+                .None => ("", "default"),
+            }
+            out.push(Context {
+                is_current: current_valid && raw_name == raw_current,
+                name: raw_name,
+                cluster,
+                default_namespace: default_ns,
+            })
+        }
+    }
+    out.sort_by { a, b =>
+        if a.is_current && !b.is_current {
+            std.Ordering.Less
+        } else if !a.is_current && b.is_current {
+            std.Ordering.Greater
+        } else {
+            a.name.cmp(b.name)
+        }
+    }
+    move out
+}
+
+pub fn decode_current_context_strict(raw: [u8]) -> str fails { Error } {
+    let parsed = try std.json.decode_bytes<RawKubeConfigView>(raw)
+    let cfg = match move parsed {
+        .Ok(v) => move v,
+        .Err(bad) => fail Error.Decode { detail: bad.format() },
+    }
+    let raw_current = match cfg.current_context {
+        .Some(c) => c,
+        .None => "",
+    }
+    if raw_current.is_empty() {
+        fail Error.Transport {
+            detail: "no current Kubernetes context configured; pass --context <name> or configure kubeconfig",
+        }
+    }
+    let valid_cur = match try validate_context_name(raw_current) {
+        .Ok(v) => v,
+        .Err(_) => fail Error.Transport {
+            detail: "kubeconfig current-context contains invalid characters; pass a valid --context <name>",
+        },
+    }
+    if cfg.contexts is .Some(entries) {
+        let matched = for item in entries {
+            if item.name == .Some(valid_cur.clone()) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !matched {
+            fail Error.Transport {
+                detail: "kubeconfig current-context '$valid_cur' does not match any configured context",
+            }
+        }
+    }
+    valid_cur
+}
+
+pub fn parse_proxy_listen_url(stdout_text: str) -> Option<str> {
+    // Only parse complete newline-terminated lines so split pipe writes never yield a truncated port.
+    let last_nl: Option<u64> = for i in 0..stdout_text.len() {
+        let rev = stdout_text.len() - 1u64 - i
+        if stdout_text.byte(rev) == '\n' {
+            break Option.Some(rev)
+        }
+    } else {
+        Option.None
+    }
+    let complete = match last_nl {
+        .Some(pos) => stdout_text[0..pos].clone(),
+        .None => return .None,
+    }
+    let marker = "Starting to serve on "
+    for raw_line in complete.split("\n") {
+        let line = raw_line.trim()
+        match try line.find(marker) {
+            .Ok(pos) => {
+                let start = pos + marker.len()
+                if start >= line.len() {
+                    continue
+                }
+                let tail = line[start..line.len()].trim()
+                let end = tail.len()
+                for i in 0..tail.len() {
+                    let b = tail.byte(i)
+                    if b == ' ' || b == '\t' || b == '\r' {
+                        end = i
+                        break
+                    }
+                }
+                let hostport = tail[0..end].clone()
+                if hostport.is_empty() {
+                    continue
+                }
+                let url = if hostport.starts_with("http://") {
+                    hostport
+                } else {
+                    "http://$hostport"
+                }
+                // Require an explicit non-zero port on a loopback address.
+                if is_loopback_http_url(url) && has_explicit_port(url) {
+                    return .Some(url)
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    .None
+}
+
+priv fn has_explicit_port(url: str) -> bool {
+    if !url.starts_with("http://") {
+        return false
+    }
+    let rest = url[7..url.len()].clone()
+    if rest.starts_with("[::1]:") {
+        return rest.len() > 6u64
+    }
+    match try rest.find(":") {
+        .Ok(pos) => pos + 1u64 < rest.len(),
+        .Err(_) => false,
+    }
+}
+
+priv fn classify_kubectl_error(verb: str, status: std.sys.Exit, stderr_text: str) -> str {
+    // Classify safe diagnostic categories without forwarding raw stderr that may contain credentials.
+    let low = domain.ascii_lower_str(stderr_text)
+    if low.contains("does not exist") || low.contains("no context") {
+        "$verb failed ($status): requested context not found in kubeconfig"
+    } else if low.contains("unauthorized") || low.contains("forbidden") || low.contains("permission denied") {
+        "$verb failed ($status): authentication or permission denied"
+    } else if low.contains("connection refused") || low.contains("no such host") || low.contains("unreachable") {
+        "$verb failed ($status): cluster API unreachable"
+    } else if low.contains("timed out") || low.contains("timeout") {
+        "$verb failed ($status): timed out"
+    } else if low.contains("address already in use") {
+        "$verb failed ($status): local address already in use"
+    } else {
+        "$verb failed ($status)"
+    }
+}
+
+pub fn sim_contexts() -> Vec<Context> {
+    [
+        Context {
+            name: "prod-us-east",
+            cluster: "eks-prod-us-east-1",
+            default_namespace: "production",
+            is_current: true,
+        },
+        Context {
+            name: "staging-us-west",
+            cluster: "eks-staging-us-west-2",
+            default_namespace: "payments",
+            is_current: false,
+        },
+        Context {
+            name: "kind-local",
+            cluster: "kind-harpoon-dev",
+            default_namespace: "default",
+            is_current: false,
+        },
+    ]
+}
+
+pub service Ctl {
+    fn list_contexts() -> Vec<Context> fails { Error };
+}
+
+pub layer Ctl.Sim: Ctl {
+    fn list_contexts() -> Vec<Context> fails { Error } {
+        sim_contexts()
+    }
+}
+
+pub const DEFAULT_KUBECTL_BIN: str = "kubectl"
+
+pub fn run_kubectl_capture(
+    args: Vec<str>,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    active_captures: std.sync.Shared<std.sync.Atomic<u64>>,
+    timeout_ns: u64,
+    kubectl_bin: str,
+) -> Vec<u8>
+    needs { std.sys.Process, std.sys.Clock }
+    fails { Error }
+{
+    active_captures.with { c => let _ = c.fetch_add(1u64, .AcqRel) }
+    defer active_captures.with { c => let _ = c.fetch_sub(1u64, .AcqRel) }
+    if is_flag_set(stop_flag) {
+        fail Error.Transport { detail: "cancelled before $kubectl_bin execution" }
+    }
+    let cmd = std.sys.Command {
+        program: kubectl_bin.clone(),
+        args: args.clone(),
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0u64,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => move c,
+        .Err(err) => fail Error.Transport {
+            detail: "failed to run '$kubectl_bin': $err",
+        },
+    }
+    let deadline_ns = std.sys.Clock.now() + timeout_ns
+    let stdout_acc = std.bytes.Bytes.new()
+    let stderr_acc = std.bytes.Bytes.new()
+    let max_out: u64 = 4_194_304u64
+
+    while std.sys.Clock.now() < deadline_ns {
+        if is_flag_set(stop_flag) {
+            std.sys.IoChild.abort(move child)
+            fail Error.Transport { detail: "cancelled during $kubectl_bin execution" }
+        }
+        let now = std.sys.Clock.now()
+        let rem = if deadline_ns > now { deadline_ns - now } else { 0u64 }
+        let slice = if rem > 25_000_000u64 { 25_000_000u64 } else { rem }
+        let chunk = std.bytes.Bytes.new()
+        match try child.read_stdout_within(mut chunk, slice) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        let got = std.bytes.Bytes.into_vec(move chunk)
+        if !got.is_empty() && stdout_acc.len() + got.len() <= max_out {
+            stdout_acc.push_bytes(got)
+        }
+        let err_chunk = std.bytes.Bytes.new()
+        match try child.read_stderr_within(mut err_chunk, 5_000_000u64) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        let err_got = std.bytes.Bytes.into_vec(move err_chunk)
+        if !err_got.is_empty() && stderr_acc.len() < 4_096u64 {
+            stderr_acc.push_bytes(err_got)
+        }
+        match try child.try_wait() {
+            .Ok(.Some(exit)) => {
+                // Drain remaining buffered stdout/stderr after child exit before reaping.
+                for _ in 0u64..16u64 {
+                    let tail = std.bytes.Bytes.new()
+                    let n = match try child.read_stdout_within(mut tail, 10_000_000u64) {
+                        .Ok(v) => v,
+                        .Err(_) => 0u64,
+                    }
+                    let tv = std.bytes.Bytes.into_vec(move tail)
+                    if !tv.is_empty() && stdout_acc.len() + tv.len() <= max_out {
+                        stdout_acc.push_bytes(tv)
+                    }
+                    if n == 0u64 {
+                        break
+                    }
+                }
+                let tail_err = std.bytes.Bytes.new()
+                match try child.read_stderr_within(mut tail_err, 10_000_000u64) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+                let tev = std.bytes.Bytes.into_vec(move tail_err)
+                if !tev.is_empty() && stderr_acc.len() < 4_096u64 {
+                    stderr_acc.push_bytes(tev)
+                }
+                std.sys.IoChild.abort(move child)
+                if exit != (std.sys.Exit.Code { code: 0u8 }) {
+                    let err_text = std.text.from_utf8_lossy(stderr_acc.view_of())
+                    fail Error.Transport {
+                        detail: classify_kubectl_error("$kubectl_bin config view", exit, err_text),
+                    }
+                }
+                return std.bytes.Bytes.into_vec(move stdout_acc)
+            },
+            _ => (),
+        }
+    }
+
+    std.sys.IoChild.abort(move child)
+    fail Error.Transport {
+        detail: "timed out running '$kubectl_bin config view'",
+    }
+}
+
+pub layer Ctl.Live(
+    kubectl_bin: str,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    active_captures: std.sync.Shared<std.sync.Atomic<u64>>,
+): Ctl
+    needs { std.sys.Process, std.sys.Clock }
+{
+    fn list_contexts() -> Vec<Context> fails { Error } {
+        let raw = run_kubectl_capture(
+            ["config", "view", "-o", "json"],
+            stop_flag,
+            active_captures,
+            5_000_000_000u64,
+            kubectl_bin,
+        )?
+        decode_kubeconfig_contexts(raw)?
+    }
+}
+
+pub fn list_contexts() -> Vec<Context>
+    needs { Ctl }
+    fails { Error }
+{
+    Ctl.list_contexts()?
+}

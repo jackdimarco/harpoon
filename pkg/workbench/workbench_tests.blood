@@ -652,3 +652,61 @@ os._exit(0)
         assert is_alive
     }
 }
+
+test "topology connection summary caps high-fan-in neighbor lists so the graph stays visible" {
+    let nodes: Vec<domain.TopoNode> = [
+        domain.TopoNode {
+            workload_id: "ns/db-0",
+            name: "db-0",
+            subtitle: "postgres",
+            stack: "ns",
+            tier: .Data,
+            state: .Running,
+            health: .Healthy,
+            status_text: "Running",
+            ports_summary: "5432",
+            network_label: "10.0.0.1",
+            ready_containers: 1u64,
+            total_containers: 1u64,
+            restart_count: .Some(0u64),
+            is_unhealthy: false,
+        },
+    ]
+    let edges: Vec<domain.TopoEdge> = []
+    for i in 0u64..25u64 {
+        nodes.push(domain.TopoNode {
+            workload_id: "ns/app-$i",
+            name: "app-$i",
+            subtitle: "app",
+            stack: "ns",
+            tier: .Service,
+            state: .Running,
+            health: .Healthy,
+            status_text: "Running",
+            ports_summary: "8080",
+            network_label: "10.0.0.2",
+            ready_containers: 1u64,
+            total_containers: 1u64,
+            restart_count: .Some(0u64),
+            is_unhealthy: false,
+        })
+        edges.push(domain.TopoEdge {
+            from_id: "ns/app-$i",
+            to_id: "ns/db-0",
+            kind: .Dependency,
+            label: "DB_HOST",
+            unhealthy: false,
+        })
+    }
+    let clip = std.sync.Shared.new_mutex<str>("")
+    defer std.sync.Shared.release_mutex(move clip)
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip) } {
+        let s = State.load(true, .Kubernetes, .Topology, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
+        s.topology = domain.TopologyGraph { nodes: move nodes, edges: move edges }
+        s.selected_id = "ns/db-0"
+        let summary = selected_connections_summary(s, s.topology.edges)
+        assert summary.contains("(+21 more)")
+        assert summary.contains("app-0 (DB_HOST)")
+        assert !summary.contains("app-10 (DB_HOST)")
+    }
+}

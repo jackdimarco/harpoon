@@ -1,0 +1,146 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag label (dry-run packaging only; never publishes)"
+        required: false
+        default: "v0.1.0-dryrun"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            host: linux-x86_64
+          - os: macos-15
+            host: macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux GPU libraries and wgpu-native
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-19 lld-19 pkg-config unzip patchelf wayland-protocols \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev \
+            libxcb1-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev \
+            libcairo2-dev libpng-dev libvulkan-dev
+          mkdir -p "$RUNNER_TEMP/wgpu"
+          curl -fsSL https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip -o "$RUNNER_TEMP/wgpu.zip"
+          echo "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a  $RUNNER_TEMP/wgpu.zip" | sha256sum -c -
+          unzip -qo "$RUNNER_TEMP/wgpu.zip" -d "$RUNNER_TEMP/wgpu"
+          sudo mkdir -p /usr/local/include /usr/local/lib
+          sudo cp -r "$RUNNER_TEMP/wgpu/include/webgpu" /usr/local/include/
+          sudo cp "$RUNNER_TEMP/wgpu/lib/libwgpu_native.a" /usr/local/lib/
+          if [ -f "$RUNNER_TEMP/wgpu/lib/libwgpu_native.so" ]; then
+            sudo cp "$RUNNER_TEMP/wgpu/lib/libwgpu_native.so" /usr/local/lib/
+            sudo ldconfig
+          fi
+          rm -rf "$RUNNER_TEMP/wgpu" "$RUNNER_TEMP/wgpu.zip"
+
+      - name: Install Blood 0.0.26
+        run: |
+          set -euo pipefail
+          ver=0.0.26
+          archive="blood-${ver}-${{ matrix.host }}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          mkdir -p "$HOME/.local/blood"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (cd "$tmp" && grep "  ${archive}$" SHA256SUMS.txt > archive.sha256 && (sha256sum -c archive.sha256 || shasum -a 256 -c archive.sha256))
+          tar -xzf "${tmp}/${archive}" -C "$HOME/.local/blood"
+
+      - name: Build and package stripped release binary
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/blood:$PATH"
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            chmod +x scripts/wgpu-clang
+            export BLOOD_CC="$PWD/scripts/wgpu-clang"
+          fi
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG:-v0.1.0-dryrun}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if ! printf '%s' "$TAG" | grep -Eq '^[A-Za-z0-9._-]+$'; then
+            echo "error: invalid release tag '$TAG'" >&2
+            exit 1
+          fi
+          chmod +x scripts/verify.sh
+          ./scripts/verify.sh
+          PKG_DIR="dist/harpoon-${TAG}-${{ matrix.host }}"
+          mkdir -p "$PKG_DIR"
+          blood build harpoon.main --release -o "$PKG_DIR/harpoon"
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            strip "$PKG_DIR/harpoon"
+            patchelf --set-rpath '$ORIGIN:/usr/local/lib' "$PKG_DIR/harpoon"
+            readelf -d "$PKG_DIR/harpoon" | grep -F '$ORIGIN'
+            cp /usr/local/lib/libwgpu_native.so "$PKG_DIR/"
+            mkdir -p "$PKG_DIR/third_party/wgpu-native"
+            curl -fsSL https://raw.githubusercontent.com/gfx-rs/wgpu-native/v29.0.1.1/LICENSE.MIT -o "$PKG_DIR/third_party/wgpu-native/LICENSE.MIT"
+            curl -fsSL https://raw.githubusercontent.com/gfx-rs/wgpu-native/v29.0.1.1/LICENSE.APACHE -o "$PKG_DIR/third_party/wgpu-native/LICENSE.APACHE"
+            printf 'This Linux archive bundles wgpu-native (libwgpu_native.so, v29.0.1.1),\ndual-licensed under MIT and Apache-2.0 (see third_party/wgpu-native/).\n' > "$PKG_DIR/THIRD_PARTY_NOTICES.txt"
+          else
+            strip -x "$PKG_DIR/harpoon"
+          fi
+          "$PKG_DIR/harpoon" help >/dev/null
+          "$PKG_DIR/harpoon" --demo ps >/dev/null
+          cp README.md LICENSE "$PKG_DIR/"
+          tar -C dist -czf "dist/harpoon-${TAG}-${{ matrix.host }}.tar.gz" "harpoon-${TAG}-${{ matrix.host }}"
+          ls -lh "dist/harpoon-${TAG}-${{ matrix.host }}.tar.gz"
+
+      - name: Upload release tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.host }}
+          path: dist/harpoon-*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [build]
+    timeout-minutes: 5
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download release tarballs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum harpoon-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            dist/harpoon-*.tar.gz
+            dist/SHA256SUMS.txt

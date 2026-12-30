@@ -23,4 +23,6 @@ Thumbs.db
 .claude/
 .t3/
 scratch/
+__pycache__/
+*.pyc
 *.log

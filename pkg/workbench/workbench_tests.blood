@@ -1063,3 +1063,43 @@ test "O(N + E) topology wire precomputation scales to 500 nodes and keeps port o
     assert lbl_a.contains("otel-t")
     assert lbl_b.contains("otel-m")
 }
+
+test "GUI Kubernetes ALERTS bar surfaces failed Jobs, focuses Explain findings, copies brief/shell cmd, and runs Verify" {
+    let clip = std.sync.Shared.new_mutex<str>("")
+    defer std.sync.Shared.release_mutex(move clip)
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip) } {
+        let s = State.load_scoped(true, .Kubernetes, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL, "")
+        let alerts = kube_alerts(s)
+        let job_ix: Option<u64> = .None
+        for i in 0..alerts.len() {
+            if alerts[i].kind == ResourceFocusKind.Controller && alerts[i].id == "job/payments/ledger-reconcile" {
+                job_ix = .Some(i)
+                break
+            }
+        }
+        let jix = match job_ix {
+            .Some(i) => i,
+            .None => {
+                assert false
+                0u64
+            },
+        }
+        let _ = update(mut s, .SelectKubeAlert(jix), ui.Cmds.new<Msg>())
+        assert s.selected_resource == .Some(ResourceFocusKind.Controller)
+        assert s.selected_resource_id == "job/payments/ledger-reconcile"
+        assert s.bottom_tab == BottomTab.Explain
+        assert s.findings.len() == 1u64
+        assert s.findings[0].code == "JOB_FAILED"
+
+        let brief = format_clipboard_brief(s)
+        assert brief.contains("Job ledger-reconcile (job/payments/ledger-reconcile)")
+        assert brief.contains("JOB_FAILED")
+
+        let sh_cmd = format_shell_handoff_cmd(s)
+        assert sh_cmd == .Some("kubectl --context prod-us-east -n payments describe job/ledger-reconcile")
+
+        let _ = update(mut s, .VerifySelected, ui.Cmds.new<Msg>())
+        assert s.verify_settled == .Some(false)
+        assert s.verify_summary.contains("job/payments/ledger-reconcile")
+    }
+}

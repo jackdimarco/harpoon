@@ -1324,6 +1324,13 @@ priv fn draw_explain_view(s: State, p: Palette, mut v: ui.View<Msg>) {
                 let rk_lbl = match rk {
                     .Service => "SVC",
                     .Deployment => "DEPLOY",
+                    .Controller => if s.selected_resource_id.starts_with("job/") {
+                        "JOB"
+                    } else if s.selected_resource_id.starts_with("ds/") {
+                        "DS"
+                    } else {
+                        "STS"
+                    },
                 }
                 v.space()
                 v.row("res_focus", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
@@ -1360,7 +1367,7 @@ priv fn draw_explain_view(s: State, p: Palette, mut v: ui.View<Msg>) {
 
         if !has_sel {
             v.text("no_sel", "Select a workload or Kubernetes alert to run deterministic root-cause analysis.", next_st)
-        } else if has_resource && selected_kube_service(s) is .None && selected_kube_deployment(s) is .None {
+        } else if has_resource && selected_kube_service(s) is .None && selected_kube_deployment(s) is .None && selected_kube_controller(s) is .None {
             let miss_msg = if !s.kube_resources_error.is_empty() {
                 "Resource status unavailable (${s.kube_resources_error})."
             } else {
@@ -1525,11 +1532,11 @@ priv fn draw_kube_alerts_bar(s: State, p: Palette, mut v: ui.View<Msg>) {
                 radius: 5.0,
                 pad: ui.Insets.xy(8.0, 3.0),
             })
-            let prefix = match a.kind {
-                .Service => "SVC",
-                .Deployment => "DEPLOY",
+            let title = match a.kind {
+                .Service => "SVC ${truncate_middle_label(a.id, 24u64)}",
+                .Deployment => "DEPLOY ${truncate_middle_label(a.id, 24u64)}",
+                .Controller => truncate_middle_label(a.id, 28u64),
             }
-            let title = "$prefix ${truncate_middle_label(a.id, 24u64)}"
             v.row_at("ka_pill", i, ui.Box { w: .Hug, h: .Hug, align: .Center, style: pill_st }) { mut v =>
                 v.on_click(.SelectKubeAlert(i))
                 v.text("t", title, pill_txt_st)

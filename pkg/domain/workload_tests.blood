@@ -118,3 +118,112 @@ test "redact_env_entry and scrub_command_args strip secrets without breaking ben
     ])
     assert ports == "*:3000, 127.0.0.1:5433->5432"
 }
+
+test "event diff emits new or incremented events chronologically and controller root-cause analysis classifies StatefulSets, DaemonSets, and Jobs" {
+    let e1 = RuntimeEvent {
+        severity: .Warning,
+        reason: "BackOff",
+        message: "Back-off restarting container",
+        count: 2u64,
+        last_seen: "2026-12-30T10:00:05Z",
+        source: "kubelet",
+        object_ref: "prod/api-0",
+    }
+    let e1_same = e1.clone()
+    let e1_bumped = RuntimeEvent {
+        count: 3u64,
+        last_seen: "2026-12-30T10:00:12Z",
+        ..e1.clone()
+    }
+    let e2_new = RuntimeEvent {
+        severity: .Normal,
+        reason: "Started",
+        message: "Started container",
+        count: 1u64,
+        last_seen: "2026-12-30T10:00:08Z",
+        source: "kubelet",
+        object_ref: "prod/web-0",
+    }
+    assert diff_new_events([e1.clone()], [e1_same.clone()]).is_empty()
+    let delta = diff_new_events([e1], [e1_bumped, e2_new])
+    assert delta.len() == 2u64
+    // Oldest-first chronological order for live streaming.
+    assert delta[0].object_ref == "prod/web-0"
+    assert delta[1].object_ref == "prod/api-0"
+    assert delta[1].count == 3u64
+
+    // Two events sharing key with different counts/timestamps must never loop forever on unchanged polls.
+    let dup_hi = RuntimeEvent { count: 5u64, last_seen: "2026-12-30T10:00:00Z", ..e1_same.clone() }
+    let dup_lo = RuntimeEvent { count: 1u64, last_seen: "2026-12-30T10:05:00Z", ..e1_same.clone() }
+    let sc: Map<str, u64> = std.Map.new()
+    let st: Map<str, str> = std.Map.new()
+    seed_event_watermarks(mut sc, mut st, [dup_lo.clone(), dup_hi.clone()])
+    assert advance_event_watermarks(mut sc, mut st, [dup_lo, dup_hi]).is_empty()
+
+    let bad_sts = ControllerSummary {
+        kind: "StatefulSet",
+        prefix: "sts",
+        id: "prod/db",
+        ns: "prod",
+        name: "db",
+        desired: 3u64,
+        ready: 1u64,
+        updated: 3u64,
+        unavailable: 2u64,
+        selector: [LabelEntry { key: "app", value: "db" }],
+        has_match_expressions: false,
+        status: "Degraded",
+        condition_message: "",
+        is_unhealthy: true,
+    }
+    let bad_ds = ControllerSummary {
+        kind: "DaemonSet",
+        prefix: "ds",
+        id: "kube-system/agent",
+        ns: "kube-system",
+        name: "agent",
+        desired: 4u64,
+        ready: 0u64,
+        updated: 4u64,
+        unavailable: 4u64,
+        selector: [],
+        has_match_expressions: false,
+        status: "Degraded",
+        condition_message: "",
+        is_unhealthy: true,
+    }
+    let bad_job = ControllerSummary {
+        kind: "Job",
+        prefix: "job",
+        id: "payments/reconcile",
+        ns: "payments",
+        name: "reconcile",
+        desired: 1u64,
+        ready: 0u64,
+        updated: 0u64,
+        unavailable: 1u64,
+        active: 0u64,
+        succeeded: 0u64,
+        failed: 3u64,
+        selector: [],
+        has_match_expressions: false,
+        status: "Failed",
+        condition_message: "BackoffLimitExceeded",
+        is_unhealthy: true,
+    }
+    let issues = diagnose_kube_controllers([bad_sts.clone(), bad_ds.clone(), bad_job.clone()])
+    assert issues.len() == 3u64
+    assert issues[0].workload_id == "sts/prod/db"
+    assert issues[0].severity == IssueSeverity.Warning
+    assert issues[1].workload_id == "ds/kube-system/agent"
+    assert issues[1].severity == IssueSeverity.Critical
+    assert issues[2].workload_id == "job/payments/reconcile"
+    assert issues[2].severity == IssueSeverity.Critical
+
+    let f_sts = analyze_controller_root_causes(bad_sts, [])
+    assert f_sts.len() == 1u64 && f_sts[0].code == "STATEFULSET_DEGRADED"
+    let f_ds = analyze_controller_root_causes(bad_ds, [])
+    assert f_ds.len() == 1u64 && f_ds[0].code == "DAEMONSET_UNAVAILABLE"
+    let f_job = analyze_controller_root_causes(bad_job, [])
+    assert f_job.len() == 1u64 && f_job[0].code == "JOB_FAILED" && f_job[0].evidence.contains("BackoffLimitExceeded")
+}

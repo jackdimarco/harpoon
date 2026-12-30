@@ -503,7 +503,12 @@ test "kube context validation, credential-free decoding, proxy URL parsing, and 
 
 priv layer RbacDeniedResourcesTransport: Transport {
     fn request(method: http.Method, path: str) -> RawResponse fails { Error } {
-        if path.contains("/services") || path.contains("/deployments") {
+        if path.contains("/services")
+            || path.contains("/deployments")
+            || path.contains("/statefulsets")
+            || path.contains("/daemonsets")
+            || path.contains("/jobs")
+        {
             return RawResponse { status: 403u16, body: std.bytes.of_str(r#"{"message":"forbidden"}"#) }
         }
         provide { Transport.Sim } {
@@ -662,12 +667,16 @@ test "kube Services and Deployments decode nullable payloads, detect broken endp
         assert g.nodes.len() == 5u64
         assert g.broken_services.is_empty()
         let iss = diagnose()?
-        // 3 unhealthy pods + 2 explicit RBAC skipped warnings (services + deployments).
-        assert iss.len() == 5u64
+        // 3 unhealthy pods + 3 explicit RBAC skipped warnings (deployments, services, consolidated controllers).
+        assert iss.len() == 6u64
         assert iss[3].severity == domain.IssueSeverity.Warning
         assert iss[3].summary.contains("HTTP 403")
         assert iss[4].severity == domain.IssueSeverity.Warning
         assert iss[4].summary.contains("HTTP 403")
+        assert iss[5].severity == domain.IssueSeverity.Warning
+        assert iss[5].summary.contains("StatefulSets (HTTP 403)")
+        assert iss[5].summary.contains("DaemonSets (HTTP 403)")
+        assert iss[5].summary.contains("Jobs (HTTP 403)")
     }
 
     // Unexpected 500 on /api/v1/services must fail diagnose() and build_topology() loudly (never report healthy).
@@ -995,6 +1004,96 @@ test "kube EndpointSlices provide ground-truth readiness, handle dual-stack and 
     assert pods_403_svcs[2].is_broken
     assert pods_403_svcs[3].name == "lag-svc"
     assert !pods_403_svcs[3].endpoints_known
+}
+
+test "StatefulSet, DaemonSet, and Job decoders classify rollouts, withhold condition messages, and list_controllers filters cleanly" {
+    let raw_sts = r#"{
+  "items": [
+    {
+      "metadata": {"name": "db", "namespace": "prod", "generation": 2},
+      "spec": {"replicas": 3, "selector": {"matchLabels": {"app": "db"}}},
+      "status": {"observedGeneration": 2, "readyReplicas": 1, "updatedReplicas": 2}
+    },
+    {
+      "metadata": {"name": "idle", "namespace": "prod"},
+      "spec": {"replicas": 0},
+      "status": {"readyReplicas": 0}
+    }
+  ]
+}"#
+    let sts = decode_statefulset_list(std.bytes.of_str(raw_sts))?
+    assert sts.len() == 2u64
+    assert sts[0].id == "prod/db" && sts[0].is_unhealthy && sts[0].status == "Degraded" && sts[0].unavailable == 2u64
+    assert sts[1].id == "prod/idle" && !sts[1].is_unhealthy && sts[1].status == "ScaledToZero"
+
+    let neg_sts = r#"{"items":[{"metadata":{"name":"bad","namespace":"prod"},"spec":{"replicas":-1}}]}"#
+    assert (try decode_statefulset_list(std.bytes.of_str(neg_sts))) is .Err(_)
+
+    let raw_ds = r#"{
+  "items": [
+    {
+      "metadata": {"name": "agent", "namespace": "kube-system", "generation": 3},
+      "spec": {"selector": {"matchLabels": {"app": "agent"}}},
+      "status": {"observedGeneration": 3, "desiredNumberScheduled": 4, "numberReady": 3, "updatedNumberScheduled": 4, "numberUnavailable": 1}
+    }
+  ]
+}"#
+    let ds = decode_daemonset_list(std.bytes.of_str(raw_ds))?
+    assert ds.len() == 1u64
+    assert ds[0].prefix == "ds" && ds[0].is_unhealthy && ds[0].status == "Degraded" && ds[0].unavailable == 1u64
+
+    let raw_jobs = r#"{
+  "items": [
+    {
+      "metadata": {"name": "failed-job", "namespace": "payments"},
+      "spec": {"completions": 1, "selector": {"matchLabels": {"job-name": "failed-job"}}},
+      "status": {"active": 0, "succeeded": 0, "failed": 3, "conditions": [{"type": "Failed", "status": "True", "reason": "BackoffLimitExceeded", "message": "secret=LEAK_JOB_CANARY"}]}
+    },
+    {
+      "metadata": {"name": "done-job", "namespace": "payments"},
+      "spec": {"completions": 2},
+      "status": {"active": 0, "succeeded": 2, "failed": 0, "conditions": [{"type": "Complete", "status": "True"}]}
+    },
+    {
+      "metadata": {"name": "paused-job", "namespace": "payments"},
+      "spec": {"completions": 1, "suspend": true},
+      "status": {"active": 0, "succeeded": 0, "failed": 0}
+    }
+  ]
+}"#
+    let jobs = decode_job_list(std.bytes.of_str(raw_jobs))?
+    assert jobs.len() == 3u64
+    assert jobs[0].name == "done-job" && !jobs[0].is_unhealthy && jobs[0].status == "Complete"
+    assert jobs[1].name == "failed-job" && jobs[1].is_unhealthy && jobs[1].status == "Failed"
+    assert jobs[1].condition_message == "BackoffLimitExceeded"
+    assert !jobs[1].condition_message.contains("LEAK_JOB_CANARY")
+    assert jobs[2].name == "paused-job" && !jobs[2].is_unhealthy && jobs[2].status == "Suspended"
+
+    // Opus review regressions: omitted updatedReplicas/updatedNumberScheduled default to 0, DaemonSet stale_gen precedes desired==0,
+    // work-queue Job (null completions) stays Running until Complete=True, and retrying Job without Failed=True is Retrying (not terminal Failed).
+    let raw_rollout_sts = r#"{"items":[{"metadata":{"name":"db","namespace":"prod","generation":2},"spec":{"replicas":3},"status":{"observedGeneration":2,"readyReplicas":3,"currentReplicas":3}}]}"#
+    let r_sts = decode_statefulset_list(std.bytes.of_str(raw_rollout_sts))?
+    assert r_sts[0].updated == 0u64 && r_sts[0].status == "Progressing"
+
+    let raw_rollout_ds = r#"{"items":[{"metadata":{"name":"a","namespace":"prod","generation":1},"spec":{},"status":{"desiredNumberScheduled":3,"numberReady":3}},{"metadata":{"name":"b","namespace":"prod","generation":1},"spec":{},"status":{"desiredNumberScheduled":0}}]}"#
+    let r_ds = decode_daemonset_list(std.bytes.of_str(raw_rollout_ds))?
+    assert r_ds[0].updated == 0u64 && r_ds[0].status == "Progressing"
+    assert r_ds[1].status == "Progressing"
+
+    let raw_edge_jobs = r#"{"items":[{"metadata":{"name":"wq","namespace":"prod"},"spec":{"completions":null},"status":{"active":2,"succeeded":1,"failed":0}},{"metadata":{"name":"retry","namespace":"prod"},"spec":{"completions":1},"status":{"active":0,"succeeded":0,"failed":1}}]}"#
+    let e_jobs = decode_job_list(std.bytes.of_str(raw_edge_jobs))?
+    assert e_jobs[0].name == "retry" && e_jobs[0].status == "Retrying" && e_jobs[0].is_unhealthy
+    assert e_jobs[1].name == "wq" && e_jobs[1].status == "Running" && !e_jobs[1].is_unhealthy
+
+    provide { Transport.Sim } {
+        let (all_c, skipped) = list_controllers("", "all")?
+        assert skipped.is_empty()
+        assert all_c.len() == 6u64
+        let (only_jobs, _) = list_controllers("payments", "job")?
+        assert only_jobs.len() == 1u64
+        assert only_jobs[0].id == "payments/ledger-reconcile" && only_jobs[0].is_unhealthy
+        assert (try list_controllers("", "bogus")) is .Err(Error.Api { status: 400u16, .. })
+    }
 }
 
 priv layer SliceStatusTransport(slice_status: u16, pods_body: str, svcs_body: str): Transport {

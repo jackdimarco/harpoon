@@ -349,6 +349,7 @@ priv fn explain_kube_deployment(raw: str, ns_scope: str) -> (bool, Option<Incide
     }
     let matching_pods: Vec<domain.Workload> = []
     let pod_names: Vec<str> = []
+    let pods_note = ""
     if !dep.selector.is_empty() {
         match try kube.list_workloads_in_namespace(ns) {
             .Ok(pods) => {
@@ -360,7 +361,7 @@ priv fn explain_kube_deployment(raw: str, ns_scope: str) -> (bool, Option<Incide
                     pod_names.push("${p.id} (${p.status_text})")
                 }
             },
-            .Err(_) => (),
+            .Err(err) => pods_note = "backing pods unreadable: ${kube_err_summary(err)}",
         }
     }
     let warning_events: Vec<domain.RuntimeEvent> = []
@@ -429,7 +430,7 @@ priv fn explain_kube_deployment(raw: str, ns_scope: str) -> (bool, Option<Incide
             stats_note: "Kubernetes Deployment (inspect backing pods for container metrics)",
             upstream_callers: [],
             downstream_dependencies: move pod_names,
-            blast_radius_note: "",
+            blast_radius_note: pods_note,
             warning_events: move warning_events,
             events_note,
             error_logs: [],
@@ -451,6 +452,146 @@ pub fn build_incident_bundle(
     build_incident_bundle_scoped(id_opt, "", is_k8s)
 }
 
+pub fn parse_kube_controller_ref(raw: str) -> Option<(str, str, str)> {
+    if parse_typed_kube_ref(raw, "sts/") is .Some((ns, name)) {
+        return .Some(("statefulset", ns, name))
+    }
+    if parse_typed_kube_ref(raw, "ds/") is .Some((ns, name)) {
+        return .Some(("daemonset", ns, name))
+    }
+    if parse_typed_kube_ref(raw, "job/") is .Some((ns, name)) {
+        return .Some(("job", ns, name))
+    }
+    .None
+}
+
+priv fn explain_kube_controller(raw: str, ns_scope: str) -> (bool, Option<IncidentBundle>, str)
+    needs { kube.Transport }
+{
+    let (kind_key, ns, name) = match parse_kube_controller_ref(raw) {
+        .Some(t) => t,
+        .None => return (true, .None, "explain_failure: invalid controller reference '$raw' (expected sts/<ns>/<name>, ds/<ns>/<name>, or job/<ns>/<name>)"),
+    }
+    if !ns_scope.is_empty() && ns != ns_scope {
+        return (true, .None, "explain_failure: controller '$raw' is outside requested namespace '$ns_scope'")
+    }
+    let ctrls = match try kube.list_controllers(ns, kind_key) {
+        .Ok((cs, _)) => move cs,
+        .Err(err) => return (true, .None, kube_err_summary(err)),
+    }
+    let target_id = "$ns/$name"
+    let found_ctrl: Option<domain.ControllerSummary> = .None
+    for c in ctrls {
+        if c.id == target_id {
+            found_ctrl = .Some(c.clone())
+            break
+        }
+    }
+    let ctrl = match move found_ctrl {
+        .Some(c) => c,
+        .None => return (true, .None, "Kubernetes controller '$raw' not found"),
+    }
+    let matching_pods: Vec<domain.Workload> = []
+    let pod_names: Vec<str> = []
+    let pods_note = ""
+    if !ctrl.selector.is_empty() && !ctrl.has_match_expressions {
+        match try kube.list_workloads_in_namespace(ns) {
+            .Ok(pods) => {
+                let idx = domain.build_pod_label_index(pods)
+                let matched = domain.match_selector_indices(idx, pods, ns, ctrl.selector)
+                for m in matched {
+                    let p = pods[m]
+                    matching_pods.push(p.clone())
+                    pod_names.push("${p.id} (${p.status_text})")
+                }
+            },
+            .Err(err) => pods_note = "backing pods unreadable: ${kube_err_summary(err)}",
+        }
+    }
+    let warning_events: Vec<domain.RuntimeEvent> = []
+    let events_note = ""
+    let pod_id_set: Map<str, bool> = std.Map.new()
+    for p in matching_pods {
+        pod_id_set.insert(p.id.clone(), true)
+    }
+    let ctrl_ref = "$ns/$name"
+    let ctrl_prefix = "$ns/$name-"
+    match try kube.list_events(ns) {
+        .Ok(evs) => {
+            for ev in evs {
+                if ev.severity == domain.EventSeverity.Warning && warning_events.len() < 10u64 {
+                    let is_related = ev.object_ref == ctrl_ref
+                        || ev.object_ref.starts_with(ctrl_prefix)
+                        || pod_id_set.lookup(ev.object_ref) is .Some(_)
+                    if is_related {
+                        let (clean_msg, _) = truncate_utf8_prefix(ev.message, MAX_LOG_LINE_BYTES)
+                        warning_events.push(domain.RuntimeEvent {
+                            message: clean_msg,
+                            ..ev.clone()
+                        })
+                    }
+                }
+            }
+        },
+        .Err(err) => events_note = "events query failed: ${kube_err_summary(err)}",
+    }
+    let findings = domain.analyze_controller_root_causes(ctrl, matching_pods)
+    let status_txt = if ctrl.kind == "Job" {
+        "${ctrl.status} (${ctrl.succeeded}/${ctrl.desired} succeeded, ${ctrl.failed} failed, ${ctrl.active} active)"
+    } else {
+        "${ctrl.status} (${ctrl.ready}/${ctrl.desired} ready, ${ctrl.updated} updated)"
+    }
+    let synth = domain.Workload {
+        id: "${ctrl.prefix}/${ctrl.id}",
+        short_id: "${ctrl.prefix}/${ctrl.name}",
+        name: ctrl.name.clone(),
+        image: "${domain.ascii_lower_str(ctrl.kind)}/${ctrl.status}",
+        stack: .Some(ns.clone()),
+        service_name: .Some(ctrl.name.clone()),
+        state: .Running,
+        health: if ctrl.is_unhealthy { .Unhealthy } else { .Healthy },
+        status_text: status_txt,
+        created_unix: 0i64,
+        ports: [],
+        networks: [],
+        endpoint_ready: !ctrl.is_unhealthy,
+    }
+    let safe_cfg = SafeConfigSummary {
+        entrypoint: "${ctrl.kind}/${ctrl.name} desired=${ctrl.desired}",
+        env_keys: [],
+        mounts: [],
+        restart_count: 0u64,
+        exit_code: 0i64,
+        oom_killed: false,
+        error_message: ctrl.condition_message.clone(),
+        started_at: "",
+        finished_at: "",
+    }
+    (
+        false,
+        .Some(IncidentBundle {
+            provider: "kubernetes",
+            workload: synth,
+            findings: move findings,
+            source_location: .None,
+            safe_config: safe_cfg,
+            stats: .None,
+            stats_note: "Kubernetes ${ctrl.kind} (inspect backing pods for container metrics)",
+            upstream_callers: [],
+            downstream_dependencies: move pod_names,
+            blast_radius_note: pods_note,
+            warning_events: move warning_events,
+            events_note,
+            error_logs: [],
+            recent_logs: [],
+            logs_truncated: false,
+            logs_note: "Kubernetes ${ctrl.kind} has no direct logs; run explain on a failing backing pod or tail merged logs via 'harpoon --k8s logs ${ctrl.prefix}/${ctrl.id}'",
+            untrusted_runtime_text_notice: "${ctrl.kind} state derived from Kubernetes API metadata; warning event messages are untrusted runtime text.",
+        }),
+        "",
+    )
+}
+
 pub fn build_incident_bundle_scoped(
     id_opt: Option<str>,
     ns_scope: str,
@@ -468,6 +609,9 @@ pub fn build_incident_bundle_scoped(
             }
             if is_k8s && raw.starts_with("deploy/") {
                 return explain_kube_deployment(raw, ns_scope)
+            }
+            if is_k8s && (raw.starts_with("sts/") || raw.starts_with("ds/") || raw.starts_with("job/")) {
+                return explain_kube_controller(raw, ns_scope)
             }
             if is_k8s && !ns_scope.is_empty() {
                 if raw.contains("/") {
@@ -493,10 +637,18 @@ pub fn build_incident_bundle_scoped(
                     .Ok(v) => {
                         let actionable: Vec<domain.HealthIssue> = []
                         for iss in v {
+                            if iss.workload_id.starts_with("controllers/") {
+                                continue
+                            }
                             if iss.workload_id.starts_with("svc/") && parse_typed_kube_ref(iss.workload_id, "svc/") is .None {
                                 continue
                             }
                             if iss.workload_id.starts_with("deploy/") && parse_typed_kube_ref(iss.workload_id, "deploy/") is .None {
+                                continue
+                            }
+                            if (iss.workload_id.starts_with("sts/") || iss.workload_id.starts_with("ds/") || iss.workload_id.starts_with("job/"))
+                                && parse_kube_controller_ref(iss.workload_id) is .None
+                            {
                                 continue
                             }
                             actionable.push(iss.clone())
@@ -519,11 +671,14 @@ pub fn build_incident_bundle_scoped(
                     if is_k8s && worst.workload_id.starts_with("deploy/") {
                         return explain_kube_deployment(worst.workload_id, ns_scope)
                     }
+                    if is_k8s && (worst.workload_id.starts_with("sts/") || worst.workload_id.starts_with("ds/") || worst.workload_id.starts_with("job/")) {
+                        return explain_kube_controller(worst.workload_id, ns_scope)
+                    }
                     worst.workload_id
                 },
                 .None => {
                     let healthy_msg = if is_k8s {
-                        "all workloads look healthy; pass an explicit namespace/pod, svc/<ns>/<name>, or deploy/<ns>/<name> to explain a healthy resource"
+                        "all workloads look healthy; pass an explicit namespace/pod, svc/<ns>/<name>, deploy/<ns>/<name>, sts/<ns>/<name>, ds/<ns>/<name>, or job/<ns>/<name> to explain a healthy resource"
                     } else {
                         "all workloads look healthy; pass an explicit workload id to explain a healthy workload"
                     }

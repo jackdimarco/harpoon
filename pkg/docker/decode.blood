@@ -177,6 +177,16 @@ pub fn decode_containers(raw: [u8]) -> Vec<domain.Workload> fails { Error } {
             .Some(lbls) => lbls.lookup("com.docker.compose.service"),
             .None => .None,
         }
+        let is_oneoff = match c.labels {
+            .Some(lbls) => match lbls.lookup("com.docker.compose.oneoff") {
+                .Some(v) => {
+                    let lo = domain.ascii_lower_str(v.trim())
+                    lo == "true" || lo == "1"
+                },
+                .None => false,
+            },
+            .None => false,
+        }
         let ports: Vec<domain.PortMapping> = []
         if c.ports is .Some(raw_ports) {
             for p in raw_ports {
@@ -215,6 +225,7 @@ pub fn decode_containers(raw: [u8]) -> Vec<domain.Workload> fails { Error } {
             primary_container: "",
             exit_code: parse_exit_code_from_status(c.status),
             oom_killed: false,
+            is_oneoff,
         })
     }
     move out

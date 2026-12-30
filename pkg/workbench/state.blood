@@ -36,6 +36,7 @@ pub enum StackFilter {
 pub enum ResourceFocusKind {
     Service,
     Deployment,
+    Controller,
 }
 
 @derive(Eq, Show)
@@ -116,6 +117,7 @@ pub struct State {
     pub all_workloads: Vec<domain.Workload>,
     pub kube_services: Vec<domain.ServiceSummary>,
     pub kube_deployments: Vec<domain.DeploymentSummary>,
+    pub kube_controllers: Vec<domain.ControllerSummary>,
     pub kube_resources_error: str,
     pub selected_resource: Option<ResourceFocusKind>,
     pub selected_resource_id: str,
@@ -308,7 +310,50 @@ pub fn kube_alerts(s: State) -> Vec<KubeAlertItem> {
             })
         }
     }
+    for ctrl in s.kube_controllers {
+        if !ctrl.is_unhealthy || ctrl.kind == "Deployment" {
+            continue
+        }
+        let in_scope = match s.selected_stack {
+            .All => true,
+            .Named { name } => ctrl.ns == name,
+        }
+        let full_id = "${ctrl.prefix}/${ctrl.id}"
+        let matches_q = q.is_empty()
+            || domain.ascii_lower_str(full_id).contains(q)
+            || domain.ascii_lower_str(ctrl.name).contains(q)
+            || domain.ascii_lower_str(ctrl.ns).contains(q)
+            || domain.ascii_lower_str(ctrl.kind).contains(q)
+            || domain.ascii_lower_str(ctrl.status).contains(q)
+            || domain.ascii_lower_str(ctrl.condition_message).contains(q)
+        if in_scope && matches_q {
+            let sum = if ctrl.kind == "Job" {
+                "${ctrl.status} (${ctrl.succeeded}/${ctrl.desired} ok, ${ctrl.failed} failed)"
+            } else {
+                "${ctrl.status} (${ctrl.ready}/${ctrl.desired} ready)"
+            }
+            out.push(KubeAlertItem {
+                kind: .Controller,
+                id: full_id,
+                ns: ctrl.ns.clone(),
+                name: ctrl.name.clone(),
+                summary: sum,
+            })
+        }
+    }
     move out
+}
+
+pub fn selected_kube_controller(s: State) -> Option<domain.ControllerSummary> {
+    if s.selected_resource != .Some(ResourceFocusKind.Controller) || s.selected_resource_id.is_empty() {
+        return .None
+    }
+    for ctrl in s.kube_controllers {
+        if "${ctrl.prefix}/${ctrl.id}" == s.selected_resource_id {
+            return .Some(ctrl.clone())
+        }
+    }
+    .None
 }
 
 pub fn selected_kube_service(s: State) -> Option<domain.ServiceSummary> {
@@ -371,6 +416,22 @@ pub fn recompute_findings(mut s: State) {
                 }
             }
             s.findings = domain.analyze_deployment_root_causes(dep, matching_pods)
+            return
+        }
+        s.findings = []
+        return
+    }
+    if s.selected_resource is .Some(.Controller) {
+        if selected_kube_controller(s) is .Some(ctrl) {
+            let matching_pods: Vec<domain.Workload> = []
+            if !ctrl.has_match_expressions {
+                for w in s.all_workloads {
+                    if domain.workload_matches_selector(w, ctrl.ns, ctrl.selector) {
+                        matching_pods.push(w.clone())
+                    }
+                }
+            }
+            s.findings = domain.analyze_controller_root_causes(ctrl, matching_pods)
             return
         }
         s.findings = []
@@ -440,6 +501,37 @@ pub fn format_clipboard_brief(s: State) -> str {
             out.push_str("- **Rollout:** ${dep.rollout_status} (${dep.ready_replicas}/${dep.desired_replicas} ready, ${dep.updated_replicas} updated, ${dep.unavailable_replicas} unavailable)\n")
             if !dep.condition_message.is_empty() {
                 out.push_str("- **Condition:** ${dep.condition_message}\n")
+            }
+            if !s.findings.is_empty() {
+                out.push_str("\n### Ranked Root-Cause Findings\n")
+                for f in s.findings {
+                    let tag = match f.confidence {
+                        .High => "HIGH",
+                        .Medium => "MED",
+                        .Low => "LOW",
+                    }
+                    out.push_str("- **[$tag:${f.code}]** ${f.title}\n")
+                    if !f.evidence.is_empty() {
+                        out.push_str("  - Evidence: `${f.evidence}`\n")
+                    }
+                    if !f.next_step.is_empty() {
+                        out.push_str("  - Next: ${f.next_step}\n")
+                    }
+                }
+            }
+            return try { out.to_str()? } catch { std.Malformed { .. } => "Harpoon brief format error\n" }
+        }
+    }
+    if s.selected_resource is .Some(.Controller) {
+        if selected_kube_controller(s) is .Some(ctrl) {
+            out.push_str("## Harpoon Incident Brief: ${ctrl.kind} ${ctrl.name} (${ctrl.prefix}/${ctrl.id}) [kubernetes]\n")
+            if ctrl.kind == "Job" {
+                out.push_str("- **Status:** ${ctrl.status} (${ctrl.succeeded}/${ctrl.desired} succeeded, ${ctrl.failed} failed, ${ctrl.active} active)\n")
+            } else {
+                out.push_str("- **Status:** ${ctrl.status} (${ctrl.ready}/${ctrl.desired} ready, ${ctrl.updated} updated, ${ctrl.unavailable} unavailable)\n")
+            }
+            if !ctrl.condition_message.is_empty() {
+                out.push_str("- **Condition:** ${ctrl.condition_message}\n")
             }
             if !s.findings.is_empty() {
                 out.push_str("\n### Ranked Root-Cause Findings\n")
@@ -573,6 +665,19 @@ pub fn format_shell_handoff_cmd(s: State) -> Option<str> {
         if selected_kube_deployment(s) is .Some(dep) {
             match try kube.parse_pod_ref(dep.id) {
                 .Ok((ns, name)) => return .Some("kubectl$ctx_flag -n $ns rollout status deploy/$name"),
+                .Err(_) => return .None,
+            }
+        }
+    }
+    if s.selected_resource is .Some(.Controller) {
+        if selected_kube_controller(s) is .Some(ctrl) {
+            match try kube.parse_pod_ref(ctrl.id) {
+                .Ok((ns, name)) => {
+                    if ctrl.kind == "Job" {
+                        return .Some("kubectl$ctx_flag -n $ns describe job/$name")
+                    }
+                    return .Some("kubectl$ctx_flag -n $ns rollout status ${ctrl.prefix}/$name")
+                },
                 .Err(_) => return .None,
             }
         }
@@ -879,6 +984,7 @@ priv fn clear_on_disconnect(mut s: State, msg: str) {
     s.all_workloads = []
     s.kube_services = []
     s.kube_deployments = []
+    s.kube_controllers = []
     s.kube_resources_error = ""
     clear_resource_focus(mut s)
     clear_verify(mut s)
@@ -928,6 +1034,7 @@ pub fn refresh_all(mut s: State) needs { docker.Transport, kube.Transport, kube.
                 .Ok(workloads) => {
                     s.kube_services = []
                     s.kube_deployments = []
+                    s.kube_controllers = []
                     s.kube_resources_error = ""
                     let no_topo: Option<domain.TopologyGraph> = .None
                     apply_loaded_workloads(mut s, move workloads, move no_topo)
@@ -947,9 +1054,10 @@ pub fn refresh_all(mut s: State) needs { docker.Transport, kube.Transport, kube.
                     if !live_url.is_empty() {
                         s.kube_url = live_url
                     }
-                    let (svcs, deps, res_err) = fetch_kube_resources_for_workloads(s.kube_namespace, workloads)
+                    let (svcs, deps, ctrls, res_err) = fetch_kube_resources_for_workloads(s.kube_namespace, workloads)
                     s.kube_services = move svcs
                     s.kube_deployments = move deps
+                    s.kube_controllers = move ctrls
                     s.kube_resources_error = res_err
                     let no_topo: Option<domain.TopologyGraph> = .None
                     apply_loaded_workloads(mut s, move workloads, move no_topo)
@@ -992,6 +1100,7 @@ pub fn State.load_scoped(
         all_workloads: [],
         kube_services: [],
         kube_deployments: [],
+        kube_controllers: [],
         kube_resources_error: "",
         selected_resource: .None,
         selected_resource_id: "",
@@ -1293,6 +1402,13 @@ priv fn dispatch_verify_selected(mut s: State, mut cmds: ui.Cmds<Msg>)
         } else {
             return
         }
+    } else if s.selected_resource is .Some(.Controller) {
+        if selected_kube_controller(s) is .Some(ctrl) {
+            let full = "${ctrl.prefix}/${ctrl.id}"
+            (VerifyTargetKind.KubeController, full.clone(), full)
+        } else {
+            return
+        }
     } else {
         match selected_workload(s) {
             .Some(w) => match s.provider {
@@ -1406,6 +1522,7 @@ priv fn apply_refresh_snapshot(
     s.all_workloads = move snap.workloads
     s.kube_services = move snap.kube_services
     s.kube_deployments = move snap.kube_deployments
+    s.kube_controllers = move snap.kube_controllers
     s.kube_resources_error = snap.kube_resources_error
     match move snap.topology {
         .Some(g) => {
@@ -1701,6 +1818,7 @@ priv fn switch_provider_to(mut s: State, mut cmds: ui.Cmds<Msg>, next: ProviderK
         s.logs_previous = false
         s.kube_services = []
         s.kube_deployments = []
+        s.kube_controllers = []
         s.kube_resources_error = ""
         clear_resource_focus(mut s)
         clear_verify(mut s)
@@ -1736,6 +1854,7 @@ priv fn switch_provider_to(mut s: State, mut cmds: ui.Cmds<Msg>, next: ProviderK
     s.logs_previous = false
     s.kube_services = []
     s.kube_deployments = []
+    s.kube_controllers = []
     s.kube_resources_error = ""
     clear_resource_focus(mut s)
     clear_verify(mut s)
@@ -1806,6 +1925,7 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                                 s.logs_previous = false
                                 s.kube_services = []
                                 s.kube_deployments = []
+                                s.kube_controllers = []
                                 s.kube_resources_error = ""
                                 clear_resource_focus(mut s)
                                 clear_verify(mut s)
@@ -1842,6 +1962,7 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                             s.logs_previous = false
                             s.kube_services = []
                             s.kube_deployments = []
+                            s.kube_controllers = []
                             s.kube_resources_error = ""
                             clear_resource_focus(mut s)
                             clear_verify(mut s)
@@ -1907,11 +2028,12 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                 disarm_recreate(mut s)
                 s.bottom_tab = BottomTab.Explain
                 recompute_findings(mut s)
-                let prefix = match alert.kind {
-                    .Service => "svc",
-                    .Deployment => "deploy",
+                let target_lbl = match alert.kind {
+                    .Service => "svc/${alert.id}",
+                    .Deployment => "deploy/${alert.id}",
+                    .Controller => alert.id.clone(),
                 }
-                s.status_banner = "Inspecting $prefix/${alert.id}: ${alert.summary}"
+                s.status_banner = "Inspecting $target_lbl: ${alert.summary}"
             }
         },
         .SelectContainer(ix) => {

@@ -162,7 +162,13 @@ priv struct RawEventSeries {
 }
 
 @derive(std.Json)
+priv struct RawEventMeta {
+    pub uid: Option<str> = .None,
+}
+
+@derive(std.Json)
 priv struct RawEvent {
+    pub metadata: Option<RawEventMeta> = .None,
     @std.Json(rename: "type") pub kind: Option<str> = .None,
     pub reason: Option<str> = .None,
     pub message: Option<str> = .None,
@@ -907,6 +913,10 @@ pub fn decode_events(raw: [u8]) -> Vec<domain.RuntimeEvent> fails { Error } {
             let raw_kind = ev.kind.clone() ?? "Normal"
             let raw_reason = ev.reason.clone() ?? ""
             let raw_msg = ev.message.clone() ?? ""
+            let raw_uid = match ev.metadata {
+                .Some(m) => m.uid.clone() ?? "",
+                .None => "",
+            }
             out.push(domain.RuntimeEvent {
                 severity: domain.parse_event_severity(raw_kind),
                 reason: domain.sanitize_inline_text(raw_reason),
@@ -915,6 +925,7 @@ pub fn decode_events(raw: [u8]) -> Vec<domain.RuntimeEvent> fails { Error } {
                 last_seen: domain.sanitize_inline_text(raw_ts),
                 source: domain.sanitize_inline_text(raw_src),
                 object_ref: domain.sanitize_inline_text(raw_obj),
+                uid: domain.sanitize_inline_text(raw_uid),
             })
         }
     }

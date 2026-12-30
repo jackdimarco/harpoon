@@ -381,7 +381,7 @@ pub fn diagnose_in_namespace(ns: str) -> Vec<domain.HealthIssue>
                 issues.push(domain.HealthIssue {
                     workload_id: "svc/$scope_lbl",
                     workload_name: "svc/$scope_lbl",
-                    stack_name: scope_lbl,
+                    stack_name: scope_lbl.clone(),
                     severity: .Warning,
                     summary: "Service checks skipped (Kubernetes API HTTP $code)",
                 })
@@ -392,6 +392,44 @@ pub fn diagnose_in_namespace(ns: str) -> Vec<domain.HealthIssue>
     }
     for res_issue in domain.diagnose_kube_resources(services, deployments) {
         issues.push(res_issue.clone())
+    }
+    let extra_controllers: Vec<domain.ControllerSummary> = []
+    let skipped_ctrls: Vec<str> = []
+    match try list_statefulsets(ns) {
+        .Ok(ss) => for s in ss { extra_controllers.push(s.clone()) },
+        .Err(err) => match is_rbac_or_missing(err) {
+            .Some(403u16) => skipped_ctrls.push("StatefulSets (HTTP 403)"),
+            .Some(_) => (),
+            .None => fail err,
+        },
+    }
+    match try list_daemonsets(ns) {
+        .Ok(ds) => for d in ds { extra_controllers.push(d.clone()) },
+        .Err(err) => match is_rbac_or_missing(err) {
+            .Some(403u16) => skipped_ctrls.push("DaemonSets (HTTP 403)"),
+            .Some(_) => (),
+            .None => fail err,
+        },
+    }
+    match try list_jobs(ns) {
+        .Ok(js) => for j in js { extra_controllers.push(j.clone()) },
+        .Err(err) => match is_rbac_or_missing(err) {
+            .Some(403u16) => skipped_ctrls.push("Jobs (HTTP 403)"),
+            .Some(_) => (),
+            .None => fail err,
+        },
+    }
+    if !skipped_ctrls.is_empty() {
+        issues.push(domain.HealthIssue {
+            workload_id: "controllers/$scope_lbl",
+            workload_name: "controllers/$scope_lbl",
+            stack_name: scope_lbl,
+            severity: .Warning,
+            summary: "Controller checks skipped: ${std.text.join(skipped_ctrls, ", ")}",
+        })
+    }
+    for ctrl_issue in domain.diagnose_kube_controllers(extra_controllers) {
+        issues.push(ctrl_issue.clone())
     }
     move issues
 }

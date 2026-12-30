@@ -102,7 +102,7 @@ pub fn budget_trailing_tagged_logs(
     (move reversed, truncated)
 }
 
-priv fn resolve_docker_stack_targets(stack_name: str) -> Result<(Vec<MergedSourceTarget>, bool), str>
+priv fn resolve_docker_stack_targets_all(stack_name: str) -> Result<Vec<MergedSourceTarget>, str>
     needs { docker.Transport }
 {
     let safe_stack = domain.sanitize_inline_text(stack_name.trim())
@@ -141,11 +141,8 @@ priv fn resolve_docker_stack_targets(stack_name: str) -> Result<(Vec<MergedSourc
             svc_counts.insert(sn.clone(), cur + 1u64)
         }
     }
-    let truncated = matched.len() > MAX_MERGED_SOURCES
-    let limit = if truncated { MAX_MERGED_SOURCES } else { matched.len() }
     let out: Vec<MergedSourceTarget> = []
-    for i in 0..limit {
-        let w = matched[i]
+    for w in matched {
         let label = match w.service_name {
             .Some(sn) if !sn.is_empty() && (svc_counts.lookup(sn) ?? 0u64) == 1u64 => sn.clone(),
             _ => w.name.clone(),
@@ -156,90 +153,114 @@ priv fn resolve_docker_stack_targets(stack_name: str) -> Result<(Vec<MergedSourc
             container: "",
         })
     }
+    .Ok(move out)
+}
+
+priv fn resolve_docker_stack_targets(stack_name: str) -> Result<(Vec<MergedSourceTarget>, bool), str>
+    needs { docker.Transport }
+{
+    let all = match resolve_docker_stack_targets_all(stack_name) {
+        .Ok(v) => move v,
+        .Err(msg) => return .Err(msg),
+    }
+    let truncated = all.len() > MAX_MERGED_SOURCES
+    let limit = if truncated { MAX_MERGED_SOURCES } else { all.len() }
+    let out: Vec<MergedSourceTarget> = []
+    for i in 0..limit {
+        let t = all[i]
+        out.push(MergedSourceTarget {
+            label: t.label.clone(),
+            workload_id: t.workload_id.clone(),
+            container: t.container.clone(),
+        })
+    }
     .Ok((move out, truncated))
 }
 
-priv fn parse_kube_deployment_target(raw: str, ns_scope: str) -> Result<(str, str), str> {
+priv fn parse_kube_controller_log_target(raw: str, ns_scope: str) -> Result<(str, str, str, str), str> {
     let trimmed = raw.trim()
     if trimmed.is_empty() {
-        return .Err("deployment target cannot be empty")
+        return .Err("controller target cannot be empty")
     }
-    let stripped = if trimmed.starts_with("deploy/") {
-        trimmed[7..trimmed.len()].clone()
+    let (kind_key, prefix, stripped) = if trimmed.starts_with("deploy/") {
+        ("deployment", "deploy", trimmed[7..trimmed.len()].clone())
+    } else if trimmed.starts_with("sts/") {
+        ("statefulset", "sts", trimmed[4..trimmed.len()].clone())
+    } else if trimmed.starts_with("ds/") {
+        ("daemonset", "ds", trimmed[3..trimmed.len()].clone())
+    } else if trimmed.starts_with("job/") {
+        ("job", "job", trimmed[4..trimmed.len()].clone())
     } else {
-        trimmed
+        ("deployment", "deploy", trimmed)
     }
     if stripped.contains("/") {
         match try kube.parse_pod_ref(stripped) {
             .Ok((ns, name)) => {
                 if !ns_scope.is_empty() && ns != ns_scope {
-                    return .Err("deployment 'deploy/$ns/$name' is outside requested namespace '$ns_scope'")
+                    return .Err("controller '$prefix/$ns/$name' is outside requested namespace '$ns_scope'")
                 }
-                .Ok((ns, name))
+                .Ok((kind_key, prefix, ns, name))
             },
-            .Err(_) => .Err("invalid deployment reference '${domain.sanitize_inline_text(raw)}' (expected deploy/<namespace>/<name>)"),
+            .Err(_) => .Err("invalid controller reference '${domain.sanitize_inline_text(raw)}' (expected deploy|sts|ds|job/<namespace>/<name>)"),
         }
     } else {
         let target_ns = if !ns_scope.is_empty() { ns_scope.clone() } else { "default" }
         match try kube.parse_pod_ref("$target_ns/$stripped") {
-            .Ok((ns, name)) => .Ok((ns, name)),
-            .Err(_) => .Err("invalid deployment reference '${domain.sanitize_inline_text(raw)}' (expected deploy/<namespace>/<name>)"),
+            .Ok((ns, name)) => .Ok((kind_key, prefix, ns, name)),
+            .Err(_) => .Err("invalid controller reference '${domain.sanitize_inline_text(raw)}' (expected deploy|sts|ds|job/<namespace>/<name>)"),
         }
     }
 }
 
-priv fn resolve_kube_deployment_targets(
+priv fn resolve_kube_deployment_targets_all(
     raw_dep: str,
     ns_scope: str,
     container_override: str,
-) -> Result<(str, Vec<MergedSourceTarget>, bool), str>
+) -> Result<(str, Vec<MergedSourceTarget>), str>
     needs { kube.Transport }
 {
-    let (ns, name) = match parse_kube_deployment_target(raw_dep, ns_scope) {
+    let (kind_key, prefix, ns, name) = match parse_kube_controller_log_target(raw_dep, ns_scope) {
         .Ok(p) => p,
         .Err(msg) => return .Err(msg),
     }
-    let deps = match try kube.list_deployments(ns) {
-        .Ok(ds) => move ds,
+    let ctrls = match try kube.list_controllers(ns, kind_key) {
+        .Ok((cs, _)) => move cs,
         .Err(err) => return .Err(kube_err_summary(err)),
     }
     let target_id = "$ns/$name"
-    let found_dep: Option<domain.DeploymentSummary> = .None
-    for d in deps {
-        if d.id == target_id {
-            found_dep = .Some(d.clone())
+    let found_ctrl: Option<domain.ControllerSummary> = .None
+    for c in ctrls {
+        if c.id == target_id {
+            found_ctrl = .Some(c.clone())
             break
         }
     }
-    let dep = match move found_dep {
-        .Some(d) => d,
-        .None => return .Err("Kubernetes Deployment 'deploy/$target_id' not found"),
+    let ctrl = match move found_ctrl {
+        .Some(c) => c,
+        .None => return .Err("Kubernetes controller '$prefix/$target_id' not found"),
     }
-    if dep.has_match_expressions {
-        return .Err("Kubernetes Deployment 'deploy/$target_id' uses matchExpressions selector which Harpoon cannot evaluate locally")
+    if ctrl.has_match_expressions {
+        return .Err("Kubernetes ${ctrl.kind} '$prefix/$target_id' uses matchExpressions selector which Harpoon cannot evaluate locally")
     }
-    if dep.selector.is_empty() {
-        return .Err("Kubernetes Deployment 'deploy/$target_id' has no label selector")
+    if ctrl.selector.is_empty() {
+        return .Err("Kubernetes ${ctrl.kind} '$prefix/$target_id' has no label selector")
     }
     let workloads = match try kube.list_workloads_in_namespace(ns) {
         .Ok(ws) => move ws,
         .Err(err) => return .Err(kube_err_summary(err)),
     }
     let idx = domain.build_pod_label_index(workloads)
-    let matched_ixs = domain.match_selector_indices(idx, workloads, ns, dep.selector)
+    let matched_ixs = domain.match_selector_indices(idx, workloads, ns, ctrl.selector)
     if matched_ixs.is_empty() {
-        return .Err("Kubernetes Deployment 'deploy/$target_id' has 0 matching pods")
+        return .Err("Kubernetes ${ctrl.kind} '$prefix/$target_id' has 0 matching pods")
     }
     let matched: Vec<domain.Workload> = []
     for mi in matched_ixs {
         matched.push(workloads[mi].clone())
     }
     matched.sort_by { a, b => a.name.cmp(b.name) }
-    let truncated = matched.len() > MAX_MERGED_SOURCES
-    let limit = if truncated { MAX_MERGED_SOURCES } else { matched.len() }
     let out: Vec<MergedSourceTarget> = []
-    for i in 0..limit {
-        let w = matched[i]
+    for w in matched {
         let ctr = if !container_override.is_empty() {
             container_override.clone()
         } else {
@@ -251,7 +272,32 @@ priv fn resolve_kube_deployment_targets(
             container: ctr,
         })
     }
-    .Ok(("deploy/$target_id", move out, truncated))
+    .Ok(("$prefix/$target_id", move out))
+}
+
+priv fn resolve_kube_deployment_targets(
+    raw_dep: str,
+    ns_scope: str,
+    container_override: str,
+) -> Result<(str, Vec<MergedSourceTarget>, bool), str>
+    needs { kube.Transport }
+{
+    let (lbl, all) = match resolve_kube_deployment_targets_all(raw_dep, ns_scope, container_override) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    }
+    let truncated = all.len() > MAX_MERGED_SOURCES
+    let limit = if truncated { MAX_MERGED_SOURCES } else { all.len() }
+    let out: Vec<MergedSourceTarget> = []
+    for i in 0..limit {
+        let t = all[i]
+        out.push(MergedSourceTarget {
+            label: t.label.clone(),
+            workload_id: t.workload_id.clone(),
+            container: t.container.clone(),
+        })
+    }
+    .Ok((lbl, move out, truncated))
 }
 
 priv fn fetch_merged_stack_logs(
@@ -458,10 +504,104 @@ priv fn run_merged_logs_follow(
     if !write_tagged_log_batch(init_out, as_json) {
         return 0u8
     }
+    let saved_baselines: Map<str, Vec<domain.LogLine>> = std.Map.new()
+    let is_mid_follow: Vec<bool> = []
+    for _ in 0..targets.len() {
+        is_mid_follow.push(false)
+    }
+    let tick: u64 = 0u64
+    let need_rediscover = false
     while !stop_flag_set(stop_flag) {
         sleep_cancellable_ms(stop_flag, 1000u64)
         if stop_flag_set(stop_flag) {
             break
+        }
+        tick += 1u64
+        if need_rediscover || tick % 5u64 == 0u64 {
+            need_rediscover = false
+            let fresh_res: Result<Vec<MergedSourceTarget>, str> = if is_k8s {
+                match resolve_kube_deployment_targets_all(target_ref, ns_scope, container_override) {
+                    .Ok((_, ts)) => .Ok(move ts),
+                    .Err(msg) => .Err(msg),
+                }
+            } else {
+                resolve_docker_stack_targets_all(target_ref)
+            }
+            if fresh_res is .Ok(fresh_targets) {
+                let fresh_by_id: Map<str, u64> = std.Map.new()
+                for fi in 0..fresh_targets.len() {
+                    fresh_by_id.insert(fresh_targets[fi].workload_id.clone(), fi)
+                }
+                let next_targets: Vec<MergedSourceTarget> = []
+                let next_sources: Vec<str> = []
+                let next_prev_batches: Vec<Vec<domain.LogLine>> = []
+                let next_has_baseline: Vec<bool> = []
+                let next_in_err: Vec<bool> = []
+                let next_mid_follow: Vec<bool> = []
+                let kept_ids: Map<str, bool> = std.Map.new()
+                // Preserve currently active live sources first so churning sources never evict or replay them.
+                for old_i in 0..targets.len() {
+                    let old_t = targets[old_i]
+                    match fresh_by_id.lookup(old_t.workload_id) {
+                        .Some(fi) => {
+                            let ft = fresh_targets[fi]
+                            kept_ids.insert(ft.workload_id.clone(), true)
+                            next_targets.push(MergedSourceTarget {
+                                label: ft.label.clone(),
+                                workload_id: ft.workload_id.clone(),
+                                container: ft.container.clone(),
+                            })
+                            next_sources.push(ft.label.clone())
+                            next_prev_batches.push(prev_batches[old_i].clone())
+                            next_has_baseline.push(has_baseline[old_i])
+                            next_in_err.push(in_err[old_i])
+                            next_mid_follow.push(is_mid_follow[old_i])
+                        },
+                        .None => {
+                            if has_baseline[old_i] && saved_baselines.len() < 200u64 {
+                                saved_baselines.insert(old_t.workload_id.clone(), prev_batches[old_i].clone())
+                            }
+                            std.sys.Stdio.eprintln("harpoon logs: detached removed source ${old_t.label}")
+                        },
+                    }
+                }
+                // Fill only remaining free slots up to MAX_MERGED_SOURCES with genuinely new sources.
+                for ft in fresh_targets {
+                    if next_targets.len() >= MAX_MERGED_SOURCES {
+                        break
+                    }
+                    if kept_ids.lookup(ft.workload_id) is .Some(_) {
+                        continue
+                    }
+                    kept_ids.insert(ft.workload_id.clone(), true)
+                    std.sys.Stdio.eprintln("harpoon logs: attached new source ${ft.label}")
+                    next_targets.push(MergedSourceTarget {
+                        label: ft.label.clone(),
+                        workload_id: ft.workload_id.clone(),
+                        container: ft.container.clone(),
+                    })
+                    next_sources.push(ft.label.clone())
+                    match saved_baselines.lookup(ft.workload_id) {
+                        .Some(prior) => {
+                            next_prev_batches.push(prior.clone())
+                            next_has_baseline.push(true)
+                            next_mid_follow.push(false)
+                        },
+                        .None => {
+                            next_prev_batches.push([])
+                            next_has_baseline.push(false)
+                            next_mid_follow.push(true)
+                        },
+                    }
+                    next_in_err.push(false)
+                }
+                targets = move next_targets
+                sources = move next_sources
+                prev_batches = move next_prev_batches
+                has_baseline = move next_has_baseline
+                in_err = move next_in_err
+                is_mid_follow = move next_mid_follow
+            }
         }
         let delta_batches: Vec<Vec<domain.LogLine>> = []
         for i in 0..targets.len() {
@@ -485,13 +625,14 @@ priv fn run_merged_logs_follow(
                         continue
                     }
                     if !has_baseline[i] {
-                        let start_ix = if next_raw.len() > tail { next_raw.len() - tail } else { 0u64 }
+                        let start_ix = if is_mid_follow[i] || next_raw.len() <= tail { 0u64 } else { next_raw.len() - tail }
                         let initial_slice: Vec<domain.LogLine> = []
                         for k in start_ix..next_raw.len() {
                             initial_slice.push(next_raw[k].clone())
                         }
                         prev_batches[i] = move next_raw
                         has_baseline[i] = true
+                        is_mid_follow[i] = false
                         delta_batches.push(move initial_slice)
                     } else {
                         let (delta, has_gap) = domain.diff_new_log_lines_with_gap(prev_batches[i], next_raw)
@@ -503,6 +644,9 @@ priv fn run_merged_logs_follow(
                     }
                 },
                 .Err(msg) => {
+                    if msg.contains("404") {
+                        need_rediscover = true
+                    }
                     if !in_err[i] {
                         std.sys.Stdio.eprintln("harpoon logs: poll error for ${t.label} ($msg); retrying...")
                         in_err[i] = true

@@ -73,6 +73,7 @@ pub struct Workload {
     pub exit_code: Option<i64> = .None,
     pub oom_killed: bool = false,
     pub endpoint_ready: bool = true,
+    pub is_oneoff: bool = false,
     pub labels: Vec<LabelEntry> = [],
 }
 

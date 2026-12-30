@@ -8,6 +8,9 @@ pub struct SafeConfigSummary {
     pub restart_count: u64,
     pub exit_code: i64,
     pub oom_killed: bool,
+    pub error_message: str = "",
+    pub health_failing_streak: u64 = 0u64,
+    pub health_output: str = "",
     pub started_at: str,
     pub finished_at: str,
 }
@@ -26,6 +29,8 @@ pub struct IncidentBundle {
     pub events_note: str,
     pub error_logs: Vec<domain.LogLine>,
     pub recent_logs: Vec<domain.LogLine>,
+    pub previous_error_logs: Vec<domain.LogLine> = [],
+    pub previous_logs_note: str = "",
     pub logs_truncated: bool,
     pub logs_note: str,
     pub untrusted_runtime_text_notice: str,
@@ -42,6 +47,9 @@ priv fn to_safe_config_summary(d: domain.WorkloadDetail) -> SafeConfigSummary {
         restart_count: d.restart_count,
         exit_code: d.exit_code,
         oom_killed: d.oom_killed,
+        error_message: domain.scrub_runtime_secrets(d.error_message),
+        health_failing_streak: d.health_failing_streak,
+        health_output: domain.scrub_runtime_secrets(d.health_output),
         started_at: d.started_at.clone(),
         finished_at: d.finished_at.clone(),
     }
@@ -100,45 +108,11 @@ priv fn budget_trailing_logs(
     (move out, truncated)
 }
 
-priv fn is_ascii_word_byte(b: u8) -> bool {
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
-}
-
-priv fn contains_oom_token(low: str) -> bool {
-    if low.contains("out of memory") || low.contains("oomkilled") || low.contains("oom-kill") || low.contains("oom_kill") {
-        return true
-    }
-    let n = low.len()
-    if n < 3u64 {
-        return false
-    }
-    for i in 0u64..(n - 2u64) {
-        if low.byte(i) == 'o' && low.byte(i + 1u64) == 'o' && low.byte(i + 2u64) == 'm' {
-            let left_ok = i == 0u64 || !is_ascii_word_byte(low.byte(i - 1u64))
-            let right_ok = i + 3u64 >= n || !is_ascii_word_byte(low.byte(i + 3u64))
-            if left_ok && right_ok {
-                return true
-            }
-        }
-    }
-    false
-}
-
-priv fn is_triage_error_keyword(text: str) -> bool {
-    let low = domain.ascii_lower_str(text)
-    low.contains("error")
-        || low.contains("fatal")
-        || low.contains("panic")
-        || low.contains("exception")
-        || low.contains("traceback")
-        || contains_oom_token(low)
-}
-
 priv fn select_triage_error_lines(raw_logs: [domain.LogLine]) -> Vec<domain.LogLine> {
     let kw: Vec<domain.LogLine> = []
     let stderr_lines: Vec<domain.LogLine> = []
     for line in raw_logs {
-        if is_triage_error_keyword(line.text) {
+        if domain.text_has_error_signal(line.text) {
             kw.push(line.clone())
         } else if line.stream == domain.LogStreamKind.Stderr {
             stderr_lines.push(line.clone())
@@ -222,6 +196,16 @@ pub fn build_incident_bundle(
 ) -> (bool, Option<IncidentBundle>, str)
     needs { docker.Transport, kube.Transport }
 {
+    build_incident_bundle_scoped(id_opt, "", is_k8s)
+}
+
+pub fn build_incident_bundle_scoped(
+    id_opt: Option<str>,
+    ns_scope: str,
+    is_k8s: bool,
+) -> (bool, Option<IncidentBundle>, str)
+    needs { docker.Transport, kube.Transport }
+{
     let target_id = match id_opt {
         .Some(raw) => {
             if raw.is_empty() {
@@ -233,11 +217,27 @@ pub fn build_incident_bundle(
             if is_k8s && raw.starts_with("deploy/") {
                 return (true, .None, "explain_failure only supports pod/container workloads; '$raw' is a Kubernetes Deployment (use list_deployments / 'harpoon --k8s deployments' instead)")
             }
-            raw
+            if is_k8s && !ns_scope.is_empty() {
+                if raw.contains("/") {
+                    let slash = try raw.find("/")
+                    let pod_ns = match slash {
+                        .Ok(pos) => raw[0..pos].clone(),
+                        .Err(_) => "",
+                    }
+                    if pod_ns != ns_scope {
+                        return (true, .None, "explain_failure: pod '$raw' is outside requested namespace '$ns_scope'")
+                    }
+                    raw.clone()
+                } else {
+                    "$ns_scope/$raw"
+                }
+            } else {
+                raw.clone()
+            }
         },
         .None => {
             let issues = if is_k8s {
-                match try kube.diagnose_pods() {
+                match try kube.diagnose_pods_in_namespace(ns_scope) {
                     .Ok(v) => v,
                     .Err(err) => return (true, .None, kube_err_summary(err)),
                 }
@@ -283,7 +283,7 @@ pub fn build_incident_bundle(
             .Err(err) => (.None, "metrics query failed: ${kube_err_summary(err)}"),
         }
 
-        let (callers, deps, blast_note): (Vec<str>, Vec<str>, str) = match try kube.build_topology() {
+        let (callers, deps, blast_note): (Vec<str>, Vec<str>, str) = match try kube.build_topology_in_namespace(ns_scope) {
             .Ok(graph) => {
                 let (c, d) = extract_blast_radius(graph, w.id)
                 (move c, move d, "")
@@ -320,6 +320,24 @@ pub fn build_incident_bundle(
         let (error_logs, err_trunc) = budget_trailing_logs(matched_errs, 20u64, MAX_TOTAL_LOG_BYTES / 2u64)
         let (recent_logs, rec_trunc) = budget_trailing_logs(raw_logs, 15u64, MAX_TOTAL_LOG_BYTES / 2u64)
 
+        let prev_error_logs: Vec<domain.LogLine> = []
+        let prev_logs_note = ""
+        let prev_trunc = false
+        if safe_config.restart_count > 0u64 {
+            match try kube.tail_logs_options(w.id, w.primary_container, 200u64, true, 0u64) {
+                .Ok(prev_raw) => {
+                    let prev_matched = select_triage_error_lines(prev_raw)
+                    let prev_pick = if !prev_matched.is_empty() { move prev_matched } else { move prev_raw }
+                    let (pl, pt) = budget_trailing_logs(prev_pick, 12u64, MAX_TOTAL_LOG_BYTES / 4u64)
+                    prev_error_logs = move pl
+                    prev_trunc = pt
+                },
+                .Err(err) => {
+                    prev_logs_note = "previous container logs unavailable: ${kube_err_summary(err)}"
+                },
+            }
+        }
+
         return (
             false,
             .Some(IncidentBundle {
@@ -335,9 +353,11 @@ pub fn build_incident_bundle(
                 events_note,
                 error_logs: move error_logs,
                 recent_logs: move recent_logs,
-                logs_truncated: err_trunc || rec_trunc,
+                previous_error_logs: move prev_error_logs,
+                previous_logs_note: prev_logs_note,
+                logs_truncated: err_trunc || rec_trunc || prev_trunc,
                 logs_note,
-                untrusted_runtime_text_notice: "env values and command args are withheld; log lines and event messages are untrusted runtime text and may contain application-emitted secrets",
+                untrusted_runtime_text_notice: "env values and command args are withheld; log lines, healthcheck output, and event messages are untrusted runtime text and may contain application-emitted secrets",
             }),
             "",
         )

@@ -111,6 +111,33 @@ pub fn diagnose_workloads(workloads: [Workload]) -> Vec<HealthIssue> {
                 severity: .Warning,
                 summary: "Health check is still starting (${w.status_text})",
             }),
+            .Running if w.oom_killed => {
+                let rc = match w.restart_count {
+                    .Some(r) if r > 0u64 => " ($r restarts)",
+                    _ => "",
+                }
+                issues.push(HealthIssue {
+                    workload_id: w.short_id.clone(),
+                    workload_name: w.name.clone(),
+                    stack_name,
+                    severity: .Warning,
+                    summary: "Workload recently OOMKilled$rc (${w.status_text})",
+                })
+            },
+            .Created if w.health == HealthStatus.Unhealthy => issues.push(HealthIssue {
+                workload_id: w.short_id.clone(),
+                workload_name: w.name.clone(),
+                stack_name,
+                severity: .Critical,
+                summary: "Workload is unschedulable (${w.status_text})",
+            }),
+            .Created if w.health == HealthStatus.Starting => issues.push(HealthIssue {
+                workload_id: w.short_id.clone(),
+                workload_name: w.name.clone(),
+                stack_name,
+                severity: .Warning,
+                summary: "Workload is pending (${w.status_text})",
+            }),
             _ => (),
         }
     }
@@ -308,6 +335,82 @@ priv fn is_secret_flag(flag: str) -> bool {
         || upper.contains("API_KEY")
         || upper.contains("AUTH")
         || flag == "-p"
+}
+
+pub fn scrub_runtime_secrets(raw: str) -> str {
+    let clean = sanitize_inline_text(raw)
+    if clean.is_empty() {
+        return ""
+    }
+    let words = clean.split(" ")
+    let out: Vec<str> = []
+    let mask_next = false
+    for w in words {
+        if w.is_empty() {
+            continue
+        }
+        let up = ascii_upper(w)
+        if up == "BEARER" || up == "BASIC" {
+            out.push(w.clone())
+            mask_next = true
+            continue
+        }
+        if mask_next {
+            out.push("<redacted>")
+            mask_next = false
+            continue
+        }
+        if w.starts_with("-") && is_secret_flag(w) && !w.contains("=") {
+            out.push(w.clone())
+            mask_next = true
+            continue
+        }
+        // Check URLs before '=' so query parameters like ?token= never bypass userinfo scrubbing.
+        if w.contains("://") {
+            let eq = try w.find("=")
+            let scheme = try w.find("://")
+            match (eq, scheme) {
+                (.Ok(ep), .Ok(sp)) if ep > 0 && ep < sp => {
+                    let lhs = w[0..ep].clone()
+                    let rhs = w[ep + 1..w.len()].clone()
+                    if is_secret_env_key(lhs) || is_secret_flag(lhs) {
+                        out.push("$lhs=<redacted>")
+                    } else {
+                        out.push("$lhs=${scrub_url_userinfo(rhs)}")
+                    }
+                },
+                _ => out.push(scrub_url_userinfo(w)),
+            }
+            continue
+        }
+        let eq = try w.find("=")
+        match eq {
+            .Ok(pos) if pos > 0 => {
+                let lhs = w[0..pos].clone()
+                let rhs = if pos + 1 < w.len() { w[pos + 1..w.len()].clone() } else { "" }
+                if is_secret_env_key(lhs) || is_secret_flag(lhs) {
+                    out.push("$lhs=<redacted>")
+                } else {
+                    out.push("$lhs=${scrub_url_userinfo(rhs)}")
+                }
+            },
+            _ => {
+                let colon = try w.find(":")
+                match colon {
+                    .Ok(cpos) if cpos > 0 && cpos + 1 < w.len() => {
+                        let lhs = w[0..cpos].clone()
+                        if is_secret_env_key(lhs) {
+                            out.push("$lhs:<redacted>")
+                        } else {
+                            out.push(w.clone())
+                        }
+                    },
+                    _ => out.push(w.clone()),
+                }
+            },
+        }
+    }
+    std.text.join(out, " ")
 }
 
 pub fn scrub_command_args(args: [str]) -> Vec<str> {

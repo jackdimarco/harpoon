@@ -166,5 +166,20 @@ test "docker stats decoder follows cgroup inactive_file accounting and computes 
         let sim_st = get_stats("d4e5f6789012")?
         assert domain.is_memory_pressure(sim_st)
         assert (try get_stats("abc/json?")) is .Err(_)
+
+        let api_detail = inspect_workload("b2c3d4e5f678", true)?
+        assert api_detail.health_failing_streak == 4u64
+        assert api_detail.health_output.contains("exit 22")
+        assert api_detail.health_output.contains("503 Service Unavailable")
     }
+
+    assert parse_docker_host_unix("unix:///tmp/custom.sock") == .Ok("/tmp/custom.sock")
+    assert parse_docker_host_unix("") == .Ok("")
+    assert parse_docker_host_unix("tcp://10.0.0.5:2375") is .Err(_)
+    assert parse_docker_host_unix("http://evil.local") is .Err(_)
+    let cands = candidate_socket_paths(.Some("/Users/dev"), .Some("/run/user/1000"))
+    assert cands.contains("/var/run/docker.sock")
+    assert cands.contains("/Users/dev/.orbstack/run/docker.sock")
+    assert cands.contains("/Users/dev/.colima/default/docker.sock")
+    assert cands.contains("/run/user/1000/docker.sock")
 }

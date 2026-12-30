@@ -193,10 +193,7 @@ pub fn visible_workloads(s: State) -> Vec<domain.Workload> {
 }
 
 pub fn is_error_log_line(line: domain.LogLine) -> bool {
-    line.stream == domain.LogStreamKind.Stderr
-        || line.text.contains("ERROR")
-        || line.text.contains("FATAL")
-        || line.text.contains("fatal")
+    domain.is_error_log_line(line)
 }
 
 pub fn filtered_logs(s: State) -> Vec<domain.LogLine> {

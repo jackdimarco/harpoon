@@ -257,10 +257,10 @@ test "mcp get_stats, explain_failure, resources, and triage prompt enforce bound
     }
 
     // Keyword matching catches lowercase panic/traceback, avoids room/zoom false OOM, and prioritizes keywords over stderr INFO noise.
-    assert is_triage_error_keyword("panic: runtime error: nil pointer")
-    assert is_triage_error_keyword("Traceback (most recent call last):")
-    assert is_triage_error_keyword("process OOM killed")
-    assert !is_triage_error_keyword("joined chat room with zoom level 2")
+    assert domain.text_has_error_signal("panic: runtime error: nil pointer")
+    assert domain.text_has_error_signal("Traceback (most recent call last):")
+    assert domain.text_has_error_signal("process OOM killed")
+    assert !domain.text_has_error_signal("joined chat room with zoom level 2")
 
     let noisy: Vec<domain.LogLine> = [
         domain.LogLine { stream: .Stderr, timestamp: .None, text: "panic: ROOTCAUSE" },
@@ -414,5 +414,67 @@ test "mcp list_services and list_deployments enforce provider binding, strict ar
         assert !lw_err
         assert lw_out.contains(r#""labels":[]"#)
         assert !lw_out.contains(r#""key":"app""#)
+
+        // Strict unknown-key and cross-provider filter rejection across all MCP tools.
+        let (u1, _) = dispatch_mcp_tool_text("list_workloads", r#"{"bogus":1}"#, "kubernetes", false)
+        assert u1
+        let (u2, _) = dispatch_mcp_tool_text("tail_logs", r#"{"id":"b2c3d4e5f678","previous":true}"#, "docker", false)
+        assert u2
+        let (u3, _) = dispatch_mcp_tool_text("list_workloads", r#"{"namespace":"payments"}"#, "docker", false)
+        assert u3
+        let (u4, _) = dispatch_mcp_tool_text("list_workloads", r#"{"stack":"shop"}"#, "kubernetes", false)
+        assert u4
+        let (u5, _) = dispatch_mcp_tool_text("inspect_workload", r#"{"id":"b2c3d4e5f678","extra":true}"#, "docker", false)
+        assert u5
+
+        // Scoped MCP queries: namespace + unhealthy_only + limit + previous + query.
+        let (sc_err, sc_out) = dispatch_mcp_tool_text(
+            "list_workloads",
+            r#"{"namespace":"payments","unhealthy_only":true,"limit":1}"#,
+            "kubernetes",
+            false,
+        )
+        assert !sc_err
+        assert sc_out.contains("payments/")
+        assert !sc_out.contains("production/")
+
+        let (pl_err, pl_out) = dispatch_mcp_tool_text(
+            "tail_logs",
+            r#"{"id":"production/checkout-api-7f9b8c-xk2p9","previous":true,"query":"panic"}"#,
+            "kubernetes",
+            false,
+        )
+        assert !pl_err
+        assert pl_out.contains("panic: migration lock")
+
+        // explain_failure surfaces Docker healthcheck output AND Kubernetes previous container crash logs.
+        let (de_err, de_out) = dispatch_mcp_tool_text("explain_failure", r#"{"id":"b2c3d4e5f678"}"#, "docker", false)
+        assert !de_err
+        assert de_out.contains("503 Service Unavailable")
+        let (ke_err, ke_out) = dispatch_mcp_tool_text("explain_failure", r#"{"id":"production/checkout-api-7f9b8c-xk2p9"}"#, "kubernetes", false)
+        assert !ke_err
+        assert ke_out.contains("previous_error_logs")
+        assert ke_out.contains("panic: migration lock")
+
+        // Astra review regressions: explain_failure enforces namespace isolation, get_topology rejects limit/unhealthy_only, limit bounds are enforced, and runtime error secrets are scrubbed/withheld.
+        let (ns_mismatch, _) = dispatch_mcp_tool_text(
+            "explain_failure",
+            r#"{"id":"payments/billing-worker-5d2a1b-9v7lp","namespace":"production"}"#,
+            "kubernetes",
+            false,
+        )
+        assert ns_mismatch
+        let (topo_lim_err, _) = dispatch_mcp_tool_text("get_topology", r#"{"limit":10}"#, "kubernetes", false)
+        assert topo_lim_err
+        let (lim_zero, _) = dispatch_mcp_tool_text("list_workloads", r#"{"limit":0}"#, "kubernetes", false)
+        assert lim_zero
+        let (lim_hi, _) = dispatch_mcp_tool_text("list_workloads", r#"{"limit":501}"#, "kubernetes", false)
+        assert lim_hi
+
+        let scrubbed = domain.scrub_runtime_secrets("curl https://joe:PASS_CANARY@db:5432/?token=TOK_CANARY Authorization: Bearer BEARER_CANARY password=PW_CANARY")
+        assert !scrubbed.contains("PASS_CANARY")
+        assert !scrubbed.contains("TOK_CANARY")
+        assert !scrubbed.contains("BEARER_CANARY")
+        assert !scrubbed.contains("PW_CANARY")
     }
 }

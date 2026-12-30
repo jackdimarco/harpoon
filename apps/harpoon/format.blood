@@ -51,6 +51,10 @@ pub fn format_detail(d: domain.WorkloadDetail) -> str {
     if !d.error_message.is_empty() {
         out.push_str("Error:     ${d.error_message}\n")
     }
+    if !d.health_output.is_empty() {
+        let streak = if d.health_failing_streak > 0u64 { " (streak ${d.health_failing_streak})" } else { "" }
+        out.push_str("Health:    ${d.health_output}$streak\n")
+    }
     if !d.command.is_empty() {
         out.push_str("Command:   ${std.text.join(d.command, " ")}\n")
     }
@@ -80,7 +84,7 @@ pub fn format_logs(lines: [domain.LogLine], only_errors: bool) -> str {
     let out = std.bytes.Bytes.new()
     let count: u64 = 0
     for line in lines {
-        if only_errors && line.stream != domain.LogStreamKind.Stderr && !line.text.contains("ERROR") {
+        if only_errors && !domain.is_error_log_line(line) {
             continue
         }
         let tag = match line.stream {
@@ -202,6 +206,13 @@ pub fn format_incident_bundle(b: IncidentBundle) -> str {
     out.push_str("Status:     ${state_badge(w.state, w.health)} | ${w.status_text}\n")
     out.push_str("Image:      ${w.image}\n")
     out.push_str("Restarts:   ${b.safe_config.restart_count}  ExitCode: ${b.safe_config.exit_code}  OOMKilled: ${b.safe_config.oom_killed}\n")
+    if !b.safe_config.error_message.is_empty() {
+        out.push_str("Error:      ${b.safe_config.error_message}\n")
+    }
+    if !b.safe_config.health_output.is_empty() {
+        let streak = if b.safe_config.health_failing_streak > 0u64 { " (streak ${b.safe_config.health_failing_streak})" } else { "" }
+        out.push_str("Health:     ${b.safe_config.health_output}$streak\n")
+    }
     match b.stats {
         .Some(st) => {
             let cpu = domain.format_cpu_compact(st)
@@ -227,6 +238,12 @@ pub fn format_incident_bundle(b: IncidentBundle) -> str {
         out.push_str(format_events(b.warning_events))
     } else if !b.events_note.is_empty() {
         out.push_str("\nEvents:     ${b.events_note}\n")
+    }
+    if !b.previous_error_logs.is_empty() {
+        out.push_str("\nPrevious Container Crash Logs (${b.previous_error_logs.len()}):\n")
+        out.push_str(format_logs(b.previous_error_logs, false))
+    } else if !b.previous_logs_note.is_empty() {
+        out.push_str("\nPrev Logs:  ${b.previous_logs_note}\n")
     }
     if !b.error_logs.is_empty() {
         out.push_str("\nMatched Error Logs (${b.error_logs.len()}):\n")

@@ -61,16 +61,24 @@ pub fn inspect_workload(id: str, redact_secrets: bool) -> domain.WorkloadDetail
     decode_container_detail(resp.body, redact_secrets)?
 }
 
-pub fn tail_logs(id: str, tail: u64) -> Vec<domain.LogLine>
+pub fn tail_logs_since(id: str, tail: u64, since_unix: u64) -> Vec<domain.LogLine>
     needs { Transport }
     fails { Error }
 {
     let safe_id = validate_container_ref(id)?
     let capped = if tail > 2000u64 { 2000u64 } else { tail }
-    let path = "/containers/$safe_id/logs?stdout=1&stderr=1&timestamps=1&tail=$capped"
+    let since_q = if since_unix > 0u64 { "&since=$since_unix" } else { "" }
+    let path = "/containers/$safe_id/logs?stdout=1&stderr=1&timestamps=1&tail=$capped$since_q"
     let resp = Transport.request(http.Method.Get, path)?
     check_status(resp, safe_id)?
     decode_log_frames(resp.body)
+}
+
+pub fn tail_logs(id: str, tail: u64) -> Vec<domain.LogLine>
+    needs { Transport }
+    fails { Error }
+{
+    tail_logs_since(id, tail, 0u64)?
 }
 
 pub fn start_workload(id: str) -> ()

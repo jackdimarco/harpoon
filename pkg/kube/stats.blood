@@ -235,11 +235,19 @@ pub fn get_pod_stats(id: str) -> Option<domain.ResourceStats>
     get_pod_stats_with_limits(id, limits)?
 }
 
-pub fn list_pod_stats() -> Vec<domain.ResourceStats>
+pub fn list_pod_stats_in_namespace(ns: str) -> Vec<domain.ResourceStats>
     needs { Transport }
     fails { Error }
 {
-    let resp = Transport.request(http.Method.Get, "/apis/metrics.k8s.io/v1beta1/pods")?
+    let path = if ns.is_empty() {
+        "/apis/metrics.k8s.io/v1beta1/pods"
+    } else {
+        if !validate_dns_label(ns, 63u64) {
+            fail Error.Api { status: 400u16, message: "invalid namespace: '$ns'" }
+        }
+        "/apis/metrics.k8s.io/v1beta1/namespaces/$ns/pods"
+    }
+    let resp = Transport.request(http.Method.Get, path)?
     if resp.status == 404u16 || resp.status == 503u16 {
         return []
     }
@@ -250,7 +258,7 @@ pub fn list_pod_stats() -> Vec<domain.ResourceStats>
         .Err(bad) => fail Error.Decode { detail: bad.format() },
     }
     let detail_idx_by_id: Map<str, u64> = std.Map.new()
-    let all_details: Vec<domain.WorkloadDetail> = match try list_workload_details(true) {
+    let all_details: Vec<domain.WorkloadDetail> = match try list_workload_details_in_namespace(ns, true) {
         .Ok(ds) => move ds,
         .Err(_) => [],
     }
@@ -278,4 +286,11 @@ pub fn list_pod_stats() -> Vec<domain.ResourceStats>
         }
     }
     move out
+}
+
+pub fn list_pod_stats() -> Vec<domain.ResourceStats>
+    needs { Transport }
+    fails { Error }
+{
+    list_pod_stats_in_namespace("")?
 }

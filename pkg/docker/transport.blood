@@ -2,6 +2,86 @@ namespace docker
 
 pub const DEFAULT_SOCKET_PATH: str = "/var/run/docker.sock"
 
+pub fn candidate_socket_paths(home_env: Option<str>, xdg_runtime_env: Option<str>) -> Vec<str> {
+    let paths: Vec<str> = [DEFAULT_SOCKET_PATH]
+    if home_env is .Some(home) && !home.is_empty() {
+        paths.push("$home/.orbstack/run/docker.sock")
+        paths.push("$home/.colima/default/docker.sock")
+        paths.push("$home/.docker/run/docker.sock")
+        paths.push("$home/.rd/docker.sock")
+    }
+    if xdg_runtime_env is .Some(xdg) && !xdg.is_empty() {
+        paths.push("$xdg/docker.sock")
+        paths.push("$xdg/podman/podman.sock")
+    }
+    move paths
+}
+
+pub fn parse_docker_host_unix(raw: str) -> Result<str, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Ok("")
+    }
+    if trimmed.starts_with("unix://") {
+        let path = trimmed[7..trimmed.len()].clone()
+        if path.is_empty() || !path.starts_with("/") {
+            return .Err("invalid DOCKER_HOST '$trimmed': expected unix:///path/to/docker.sock")
+        }
+        return .Ok(path)
+    }
+    .Err("unsupported DOCKER_HOST '$trimmed': Harpoon only connects to local unix:// sockets (use --socket PATH or DOCKER_HOST=unix:///...)")
+}
+
+pub fn resolve_docker_socket(
+    explicit_socket: str,
+    docker_host_env: Option<str>,
+    home_env: Option<str>,
+    xdg_runtime_env: Option<str>,
+) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net }
+{
+    if !explicit_socket.is_empty() {
+        return .Ok(explicit_socket.clone())
+    }
+    if docker_host_env is .Some(dh) {
+        let parsed = match parse_docker_host_unix(dh) {
+            .Ok(p) => p,
+            .Err(msg) => return .Err(msg),
+        }
+        if !parsed.is_empty() {
+            return .Ok(parsed)
+        }
+    }
+    let first_existing = ""
+    for cand in candidate_socket_paths(home_env, xdg_runtime_env) {
+        let found = match try std.sys.Fs.exists(cand) {
+            .Ok(b) => b,
+            .Err(_) => false,
+        }
+        if !found {
+            continue
+        }
+        if first_existing.is_empty() {
+            first_existing = cand.clone()
+        }
+        // Verify the socket actually accepts a connection so a stale socket or regular file does not shadow a live runtime.
+        match try std.sys.Unix.connect(cand) {
+            .Ok(conn) => {
+                match try std.sys.Net.close(move conn) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+                return .Ok(cand.clone())
+            },
+            .Err(_) => (),
+        }
+    }
+    if !first_existing.is_empty() {
+        return .Ok(first_existing)
+    }
+    .Ok(DEFAULT_SOCKET_PATH)
+}
+
 @derive(Eq, Show)
 pub enum Error {
     Transport { detail: str },
@@ -57,7 +137,9 @@ pub layer Transport.UnixSocket(socket_path: str): Transport
         let res: Result<RawResponse, Error> = try {
             with_timeout(std.time.millis(timeout.total_ms.to_i64())) {
                 match try std.sys.Unix.connect(socket_path) {
-                    .Err(err) => Result.Err(Error.Transport { detail: "connect $socket_path: $err" }),
+                    .Err(err) => Result.Err(Error.Transport {
+                        detail: "connect $socket_path: $err (is Docker running? set --socket PATH, DOCKER_HOST=unix:///..., or run --demo)",
+                    }),
                     .Ok(conn) => provide { http.TlsNone } {
                         match try http.HttpStream.open_fd(move conn, req, cfg) {
                             .Err(err) => Result.Err(Error.Transport { detail: err.describe() }),
@@ -345,7 +427,13 @@ priv fn sim_inspect_json(path: str) -> str {
     "Error": "",
     "StartedAt": "2026-12-28T16:00:02Z",
     "FinishedAt": "0001-01-01T00:00:00Z",
-    "Health": {"Status": "unhealthy"}
+    "Health": {
+      "Status": "unhealthy",
+      "FailingStreak": 4,
+      "Log": [
+        {"ExitCode": 22, "Output": "curl: (22) The requested URL returned error: 503 Service Unavailable\n"}
+      ]
+    }
   },
   "Config": {
     "Image": "ghcr.io/demo/shop-api:2.4.1",

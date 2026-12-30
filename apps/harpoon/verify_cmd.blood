@@ -236,6 +236,109 @@ priv fn run_verify_kube_deployment(
     }), "")
 }
 
+priv fn run_verify_kube_controller(
+    raw: str,
+    ns_scope: str,
+    timeout_ms: u64,
+) -> (bool, Option<VerifyResult>, str)
+    needs { kube.Transport, VerifyWaiter }
+{
+    let (kind_key, ns, name) = match parse_kube_controller_ref(raw) {
+        .Some(t) => t,
+        .None => return (true, .None, "verify_fix: invalid controller reference '$raw' (expected sts/<ns>/<name>, ds/<ns>/<name>, or job/<ns>/<name>)"),
+    }
+    if !ns_scope.is_empty() && ns != ns_scope {
+        return (true, .None, "verify_fix: controller '$raw' is outside requested namespace '$ns_scope'")
+    }
+    let prefix = if kind_key == "statefulset" { "sts" } else if kind_key == "daemonset" { "ds" } else { "job" }
+    let target_id = "$ns/$name"
+    let start_ms = VerifyWaiter.now_ms()
+    let polls: u64 = 0u64
+    let last_issues: Vec<domain.HealthIssue> = []
+    let last_summary = "Controller '$raw' not yet verified"
+    loop {
+        polls += 1u64
+        match try kube.list_controllers(ns, kind_key) {
+            .Ok((ctrls, _)) => {
+                let found: Option<domain.ControllerSummary> = .None
+                for c in ctrls {
+                    if c.id == target_id {
+                        found = .Some(c.clone())
+                        break
+                    }
+                }
+                match move found {
+                    .Some(ctrl) => {
+                        let complete = if ctrl.kind == "Job" {
+                            !ctrl.is_unhealthy && ctrl.status == "Complete"
+                        } else {
+                            !ctrl.is_unhealthy
+                                && ctrl.status != "Progressing"
+                                && ctrl.ready >= ctrl.desired
+                                && ctrl.updated >= ctrl.desired
+                        }
+                        if complete {
+                            let settled_msg = if ctrl.kind == "Job" {
+                                "Job job/$target_id settled (${ctrl.succeeded}/${ctrl.desired} succeeded, Complete)"
+                            } else {
+                                "${ctrl.kind} $prefix/$target_id settled (${ctrl.ready}/${ctrl.desired} ready, ${ctrl.status})"
+                            }
+                            return (false, .Some(VerifyResult {
+                                settled: true,
+                                target: "$prefix/$target_id",
+                                provider: "kubernetes",
+                                elapsed_ms: elapsed_since_ms(start_ms),
+                                polls,
+                                summary: settled_msg,
+                            }), "")
+                        }
+                        last_summary = if ctrl.kind == "Job" {
+                            "Job job/$target_id ${ctrl.status}: ${ctrl.succeeded}/${ctrl.desired} succeeded, ${ctrl.failed} failed, ${ctrl.active} active"
+                        } else {
+                            "${ctrl.kind} $prefix/$target_id ${ctrl.status}: ${ctrl.ready}/${ctrl.desired} ready, ${ctrl.updated} updated"
+                        }
+                        last_issues = [domain.HealthIssue {
+                            workload_id: "$prefix/$target_id",
+                            workload_name: "$prefix/$name",
+                            stack_name: ns.clone(),
+                            severity: if ctrl.status == "Failed" || (ctrl.ready == 0u64 && ctrl.desired > 0u64) { .Critical } else { .Warning },
+                            summary: last_summary.clone(),
+                        }]
+                        if ctrl.kind == "Job" && ctrl.status == "Failed" {
+                            break
+                        }
+                    },
+                    .None => {
+                        last_summary = "Controller $prefix/$target_id not found"
+                        last_issues = [domain.HealthIssue {
+                            workload_id: "$prefix/$target_id",
+                            workload_name: "$prefix/$name",
+                            stack_name: ns.clone(),
+                            severity: .Critical,
+                            summary: "Controller $prefix/$name not found in namespace $ns",
+                        }]
+                    },
+                }
+            },
+            .Err(err) => {
+                last_summary = kube_err_summary(err)
+            },
+        }
+        if !verify_poll_wait(start_ms, timeout_ms) {
+            break
+        }
+    }
+    (false, .Some(VerifyResult {
+        settled: false,
+        target: "$prefix/$target_id",
+        provider: "kubernetes",
+        elapsed_ms: elapsed_since_ms(start_ms),
+        polls,
+        summary: last_summary,
+        remaining_issues: move last_issues,
+    }), "")
+}
+
 pub fn run_verify_fix(
     id_opt: Option<str>,
     scope_filter: str,
@@ -260,6 +363,9 @@ pub fn run_verify_fix(
                 }
                 if raw.starts_with("deploy/") {
                     return run_verify_kube_deployment(raw, scope_filter, timeout_ms)
+                }
+                if raw.starts_with("sts/") || raw.starts_with("ds/") || raw.starts_with("job/") {
+                    return run_verify_kube_controller(raw, scope_filter, timeout_ms)
                 }
                 let qualified = if !scope_filter.is_empty() {
                     if raw.contains("/") {

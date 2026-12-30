@@ -35,12 +35,14 @@ echo "==> smoke run (demo Docker mode)"
 /tmp/harpoon-build/harpoon --demo explain b2c3d4e5f678
 /tmp/harpoon-build/harpoon --demo explain d4e5f6789012
 /tmp/harpoon-build/harpoon --demo verify a1b2c3d4e5f6 --timeout 2
+/tmp/harpoon-build/harpoon --demo restart --stack shop
 /tmp/harpoon-build/harpoon --demo logs b2c3d4e5f678 --errors
 
 echo "==> smoke run (demo Kubernetes mode)"
 /tmp/harpoon-build/harpoon --demo --k8s contexts
 /tmp/harpoon-build/harpoon --demo --k8s services
 /tmp/harpoon-build/harpoon --demo --k8s deployments
+/tmp/harpoon-build/harpoon --demo --k8s controllers
 /tmp/harpoon-build/harpoon --demo --k8s ps
 /tmp/harpoon-build/harpoon --demo --k8s diagnose
 /tmp/harpoon-build/harpoon --demo --k8s topology
@@ -49,7 +51,9 @@ echo "==> smoke run (demo Kubernetes mode)"
 /tmp/harpoon-build/harpoon --demo --k8s explain
 /tmp/harpoon-build/harpoon --demo --k8s explain svc/payments/fraud-scoring
 /tmp/harpoon-build/harpoon --demo --k8s explain deploy/production/checkout-api
+/tmp/harpoon-build/harpoon --demo --k8s explain job/payments/ledger-reconcile
 /tmp/harpoon-build/harpoon --demo --k8s verify production/postgres-0 --timeout 2
+/tmp/harpoon-build/harpoon --demo --k8s verify sts/production/postgres --timeout 2
 /tmp/harpoon-build/harpoon --demo --k8s logs production/checkout-api-7f9b8c-xk2p9 --errors
 
 if command -v python3 >/dev/null 2>&1; then

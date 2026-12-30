@@ -869,6 +869,60 @@ priv fn sim_deployments_json(path: str) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => r#"{"items":[]}"# }
 }
 
+priv fn sim_statefulsets_json(path: str) -> str {
+    let prod_sts = [
+        r#"{"metadata":{"name":"postgres","namespace":"production","generation":1},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"postgres"}}},"status":{"observedGeneration":1,"replicas":1,"readyReplicas":1,"currentReplicas":1,"updatedReplicas":1}}"#,
+    ]
+    let items: Vec<str> = []
+    if path == "/apis/apps/v1/statefulsets" || path == "/apis/apps/v1/namespaces/production/statefulsets" {
+        for s in prod_sts { items.push(s.clone()) }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"apiVersion":"apps/v1","kind":"StatefulSetList","items":["#)
+    for i in 0..items.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str(items[i])
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { std.Malformed { .. } => r#"{"items":[]}"# }
+}
+
+priv fn sim_daemonsets_json(path: str) -> str {
+    let prod_ds = [
+        r#"{"metadata":{"name":"node-agent","namespace":"production","generation":1},"spec":{"selector":{"matchLabels":{"app":"node-agent"}}},"status":{"observedGeneration":1,"desiredNumberScheduled":3,"numberReady":3,"updatedNumberScheduled":3,"numberUnavailable":0}}"#,
+    ]
+    let items: Vec<str> = []
+    if path == "/apis/apps/v1/daemonsets" || path == "/apis/apps/v1/namespaces/production/daemonsets" {
+        for d in prod_ds { items.push(d.clone()) }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"apiVersion":"apps/v1","kind":"DaemonSetList","items":["#)
+    for i in 0..items.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str(items[i])
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { std.Malformed { .. } => r#"{"items":[]}"# }
+}
+
+priv fn sim_jobs_json(path: str) -> str {
+    let pay_jobs = [
+        r#"{"metadata":{"name":"ledger-reconcile","namespace":"payments","generation":1},"spec":{"completions":1,"selector":{"matchLabels":{"job-name":"ledger-reconcile"}}},"status":{"active":0,"succeeded":0,"failed":3,"conditions":[{"type":"Failed","status":"True","reason":"BackoffLimitExceeded","message":"Job has reached the specified backoff limit"}]}}"#,
+    ]
+    let items: Vec<str> = []
+    if path == "/apis/batch/v1/jobs" || path == "/apis/batch/v1/namespaces/payments/jobs" {
+        for j in pay_jobs { items.push(j.clone()) }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"apiVersion":"batch/v1","kind":"JobList","items":["#)
+    for i in 0..items.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str(items[i])
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { std.Malformed { .. } => r#"{"items":[]}"# }
+}
+
 priv fn sim_endpoint_slices_json(path: str) -> str {
     let prod_slices = [
         r#"{"metadata":{"name":"checkout-api-abcde","namespace":"production","labels":{"kubernetes.io/service-name":"checkout-api"}},"addressType":"IPv4","endpoints":[{"addresses":["10.244.1.12"],"conditions":{"ready":false,"serving":false,"terminating":false},"targetRef":{"kind":"Pod","namespace":"production","name":"checkout-api-7f9b8c-xk2p9"}}]}"#,
@@ -924,6 +978,24 @@ priv fn sim_dispatch(method: http.Method, path: str, _body_json: str) -> RawResp
         return RawResponse {
             status: 200u16,
             body: std.bytes.of_str(sim_deployments_json(path)),
+        }
+    }
+    if method == http.Method.Get && (path == "/apis/apps/v1/statefulsets" || (path.starts_with("/apis/apps/v1/namespaces/") && path.ends_with("/statefulsets"))) {
+        return RawResponse {
+            status: 200u16,
+            body: std.bytes.of_str(sim_statefulsets_json(path)),
+        }
+    }
+    if method == http.Method.Get && (path == "/apis/apps/v1/daemonsets" || (path.starts_with("/apis/apps/v1/namespaces/") && path.ends_with("/daemonsets"))) {
+        return RawResponse {
+            status: 200u16,
+            body: std.bytes.of_str(sim_daemonsets_json(path)),
+        }
+    }
+    if method == http.Method.Get && (path == "/apis/batch/v1/jobs" || (path.starts_with("/apis/batch/v1/namespaces/") && path.ends_with("/jobs"))) {
+        return RawResponse {
+            status: 200u16,
+            body: std.bytes.of_str(sim_jobs_json(path)),
         }
     }
     if method == http.Method.Get && (path == "/api/v1/pods" || (path.starts_with("/api/v1/namespaces/") && path.ends_with("/pods"))) {

@@ -390,3 +390,58 @@ pub fn format_deployments(deployments: [domain.DeploymentSummary]) -> str {
     }
     try { out.to_str()? } catch { std.Malformed { .. } => "<format error>\n" }
 }
+
+pub fn format_controllers(controllers: [domain.ControllerSummary], skipped: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    if !skipped.is_empty() {
+        out.push_str("Note: skipped ${std.text.join(skipped.to_vec(), ", ")}\n")
+    }
+    if controllers.is_empty() {
+        out.push_str("No Kubernetes controllers found.\n")
+        return try { out.to_str()? } catch { std.Malformed { .. } => "<format error>\n" }
+    }
+    for c in controllers {
+        let cond = if !c.condition_message.is_empty() { "  note=${c.condition_message}" } else { "" }
+        if c.kind == "Job" {
+            out.push_str("  ${c.prefix}/${c.id}  status=${c.status}  succeeded=${c.succeeded}/${c.desired}  active=${c.active}  failed=${c.failed}$cond\n")
+        } else {
+            out.push_str("  ${c.prefix}/${c.id}  status=${c.status}  ready=${c.ready}/${c.desired}  updated=${c.updated}  unavailable=${c.unavailable}$cond\n")
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "<format error>\n" }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StackMutationEntry {
+    pub id: str,
+    pub name: str,
+    pub ok: bool,
+    pub error: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StackMutationResult {
+    pub action: str,
+    pub stack: str,
+    pub total: u64,
+    pub succeeded: u64,
+    pub failed: u64,
+    pub results: Vec<StackMutationEntry>,
+}
+
+pub fn format_stack_mutation(r: StackMutationResult) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("${r.action} stack '${r.stack}': ${r.succeeded}/${r.total} succeeded")
+    if r.failed > 0u64 {
+        out.push_str(" (${r.failed} failed)")
+    }
+    out.push_str("\n")
+    for entry in r.results {
+        if entry.ok {
+            out.push_str("  [OK]   ${entry.name} (${entry.id})\n")
+        } else {
+            out.push_str("  [FAIL] ${entry.name} (${entry.id}): ${entry.error}\n")
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "<format error>\n" }
+}

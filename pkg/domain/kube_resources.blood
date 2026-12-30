@@ -60,6 +60,49 @@ pub struct DeploymentSummary {
     pub is_unhealthy: bool,
 }
 
+@derive(Eq, Show, std.Json)
+pub struct ControllerSummary {
+    pub kind: str,
+    pub prefix: str,
+    pub id: str,
+    @std.Json(rename: "namespace") pub ns: str,
+    pub name: str,
+    pub desired: u64,
+    pub ready: u64,
+    pub updated: u64,
+    pub unavailable: u64,
+    pub active: u64 = 0u64,
+    pub succeeded: u64 = 0u64,
+    pub failed: u64 = 0u64,
+    pub selector: Vec<LabelEntry>,
+    pub has_match_expressions: bool,
+    pub status: str,
+    pub condition_message: str,
+    pub is_unhealthy: bool,
+}
+
+pub fn deployment_to_controller(dep: DeploymentSummary) -> ControllerSummary {
+    ControllerSummary {
+        kind: "Deployment",
+        prefix: "deploy",
+        id: dep.id.clone(),
+        ns: dep.ns.clone(),
+        name: dep.name.clone(),
+        desired: dep.desired_replicas,
+        ready: dep.ready_replicas,
+        updated: dep.updated_replicas,
+        unavailable: dep.unavailable_replicas,
+        active: 0u64,
+        succeeded: 0u64,
+        failed: 0u64,
+        selector: dep.selector.clone(),
+        has_match_expressions: dep.has_match_expressions,
+        status: dep.rollout_status.clone(),
+        condition_message: dep.condition_message.clone(),
+        is_unhealthy: dep.is_unhealthy,
+    }
+}
+
 pub fn workload_has_label(w: Workload, key: str, value: str) -> bool {
     for lbl in w.labels {
         if lbl.key == key && lbl.value == value {
@@ -560,6 +603,43 @@ pub fn diagnose_kube_resources(
                 summary: "Deployment ${dep.name} ${dep.rollout_status}: ${dep.ready_replicas}/${dep.desired_replicas} ready$detail",
             })
         }
+    }
+    move issues
+}
+
+pub fn diagnose_kube_controllers(controllers: [ControllerSummary]) -> Vec<HealthIssue> {
+    let issues: Vec<HealthIssue> = []
+    for ctrl in controllers {
+        if !ctrl.is_unhealthy || ctrl.kind == "Deployment" {
+            continue
+        }
+        let detail = if !ctrl.condition_message.is_empty() {
+            " (${ctrl.condition_message})"
+        } else {
+            ""
+        }
+        let (sev, summary) = if ctrl.kind == "Job" {
+            let s = if ctrl.status == "Failed" {
+                IssueSeverity.Critical
+            } else {
+                IssueSeverity.Warning
+            }
+            (s, "Job ${ctrl.name} ${ctrl.status}: ${ctrl.succeeded}/${ctrl.desired} succeeded, ${ctrl.failed} failed$detail")
+        } else {
+            let s = if ctrl.ready == 0u64 && ctrl.desired > 0u64 {
+                IssueSeverity.Critical
+            } else {
+                IssueSeverity.Warning
+            }
+            (s, "${ctrl.kind} ${ctrl.name} ${ctrl.status}: ${ctrl.ready}/${ctrl.desired} ready$detail")
+        }
+        issues.push(HealthIssue {
+            workload_id: "${ctrl.prefix}/${ctrl.id}",
+            workload_name: "${ctrl.prefix}/${ctrl.name}",
+            stack_name: ctrl.ns.clone(),
+            severity: sev,
+            summary,
+        })
     }
     move issues
 }

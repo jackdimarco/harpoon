@@ -106,6 +106,23 @@ pub struct DeploymentsPage {
     pub truncated: bool,
 }
 
+@derive(std.Json)
+priv struct ListControllersArgs {
+    @std.Json(rename: "namespace") pub ns: Option<str> = .None,
+    pub kind: str = "all",
+    pub unhealthy_only: bool = false,
+    pub limit: u64 = 200u64,
+    pub provider: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ControllersPage {
+    pub controllers: Vec<domain.ControllerSummary>,
+    pub skipped: Vec<str>,
+    pub total_matched: u64,
+    pub truncated: bool,
+}
+
 @derive(Eq, Show, std.Json)
 pub struct StatsResponse {
     pub stats: Vec<domain.ResourceStats>,
@@ -194,7 +211,7 @@ priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
         r#"{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","description":"Validated container ID/name or Kubernetes namespace/pod."},"container":{"type":"string","description":"Optional Kubernetes container name for multi-container pods."},"tail":{"type":"integer","minimum":1,"maximum":500,"description":"Trailing log lines (1-500, default 100)."},"only_errors":{"type":"boolean","description":"Return only stderr or error/panic/fatal/OOM lines."},"previous":{"type":"boolean","description":"Fetch previous terminated container logs on Kubernetes (default false)."},"since_seconds":{"type":"integer","minimum":1,"description":"Only return logs newer than N seconds on Kubernetes."},"query":{"type":"string","description":"Optional case-insensitive substring filter applied to log lines."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider."}},"required":["id"]}"#,
     )?
     let stack_logs_schema = mcp.Schema.parse(
-        r#"{"type":"object","additionalProperties":false,"properties":{"stack":{"type":"string","description":"Docker Compose project name (docker only)."},"deployment":{"type":"string","description":"Kubernetes Deployment reference deploy/<ns>/<name> or <ns>/<name> (kubernetes only)."},"namespace":{"type":"string","description":"Optional Kubernetes namespace scope (kubernetes only)."},"container":{"type":"string","description":"Optional Kubernetes container name across Deployment pods."},"tail":{"type":"integer","minimum":1,"maximum":500,"description":"Maximum merged trailing log lines (1-500, default 100)."},"only_errors":{"type":"boolean","description":"Return only stderr or error/panic/fatal/OOM lines."},"previous":{"type":"boolean","description":"Fetch previous terminated container logs on Kubernetes (default false)."},"query":{"type":"string","description":"Optional case-insensitive substring filter applied to log lines or source names."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider."}}}"#,
+        r#"{"type":"object","additionalProperties":false,"properties":{"stack":{"type":"string","description":"Docker Compose project name (docker only)."},"deployment":{"type":"string","description":"Kubernetes controller reference deploy|sts|ds|job/<ns>/<name> or <ns>/<name> (kubernetes only)."},"namespace":{"type":"string","description":"Optional Kubernetes namespace scope (kubernetes only)."},"container":{"type":"string","description":"Optional Kubernetes container name across matched pods."},"tail":{"type":"integer","minimum":1,"maximum":500,"description":"Maximum merged trailing log lines (1-500, default 100)."},"only_errors":{"type":"boolean","description":"Return only stderr or error/panic/fatal/OOM lines."},"previous":{"type":"boolean","description":"Fetch previous terminated container logs on Kubernetes (default false)."},"query":{"type":"string","description":"Optional case-insensitive substring filter applied to log lines or source names."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider."}}}"#,
     )?
     let events_schema = mcp.Schema.parse(
         r#"{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","description":"Optional Kubernetes namespace/pod to scope events to a single pod."},"namespace":{"type":"string","description":"Optional Kubernetes namespace when listing namespace-wide events."},"only_warnings":{"type":"boolean","description":"Return only Warning events (default false)."},"limit":{"type":"integer","description":"Maximum events returned (1-500, default 200)."},"provider":{"type":"string","enum":["kubernetes"],"description":"Target runtime provider (kubernetes only)."}}}"#,
@@ -203,16 +220,19 @@ priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
         r#"{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","description":"Container ID/name (required for Docker) or optional Kubernetes namespace/pod (omit on Kubernetes for all pod metrics)."},"namespace":{"type":"string","description":"Optional Kubernetes namespace filter when id is omitted (kubernetes only)."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider."}}}"#,
     )?
     let explain_schema = mcp.Schema.parse(
-        r#"{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","description":"Optional container ID/name, Kubernetes namespace/pod, svc/<ns>/<name>, or deploy/<ns>/<name>. When omitted, automatically explains the highest-severity unhealthy workload."},"namespace":{"type":"string","description":"Optional Kubernetes namespace filter (kubernetes only)."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider."}}}"#,
+        r#"{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","description":"Optional container ID/name, Kubernetes namespace/pod, svc/<ns>/<name>, deploy/<ns>/<name>, sts/<ns>/<name>, ds/<ns>/<name>, or job/<ns>/<name>. When omitted, automatically explains the highest-severity unhealthy workload."},"namespace":{"type":"string","description":"Optional Kubernetes namespace filter (kubernetes only)."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider."}}}"#,
     )?
     let verify_schema = mcp.Schema.parse(
-        r#"{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","description":"Optional container ID/name, Kubernetes namespace/pod, svc/<ns>/<name>, or deploy/<ns>/<name>. Omit to verify the entire stack/namespace."},"namespace":{"type":"string","description":"Optional Kubernetes namespace scope (kubernetes only)."},"stack":{"type":"string","description":"Optional Docker Compose stack scope (docker only)."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":60,"description":"Bounded settle window in seconds (1-60, default 20). Returns early as soon as target settles."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider."}}}"#,
+        r#"{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","description":"Optional container ID/name, Kubernetes namespace/pod, svc/<ns>/<name>, deploy/<ns>/<name>, sts/<ns>/<name>, ds/<ns>/<name>, or job/<ns>/<name>. Omit to verify the entire stack/namespace."},"namespace":{"type":"string","description":"Optional Kubernetes namespace scope (kubernetes only)."},"stack":{"type":"string","description":"Optional Docker Compose stack scope (docker only)."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":60,"description":"Bounded settle window in seconds (1-60, default 20). Returns early as soon as target settles."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider."}}}"#,
     )?
     let contexts_schema = mcp.Schema.parse(
         r#"{"type":"object","additionalProperties":false,"properties":{"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider (kubernetes only)."}}}"#,
     )?
     let kube_res_schema = mcp.Schema.parse(
         r#"{"type":"object","additionalProperties":false,"properties":{"namespace":{"type":"string","description":"Optional Kubernetes namespace filter."},"limit":{"type":"integer","minimum":1,"maximum":500,"description":"Maximum items to return (default 200, max 500)."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider (kubernetes only)."}}}"#,
+    )?
+    let controllers_schema = mcp.Schema.parse(
+        r#"{"type":"object","additionalProperties":false,"properties":{"namespace":{"type":"string","description":"Optional Kubernetes namespace filter."},"kind":{"type":"string","enum":["all","deployment","statefulset","daemonset","job"],"description":"Controller kind filter (default all)."},"unhealthy_only":{"type":"boolean","description":"Return only unhealthy controllers (default false)."},"limit":{"type":"integer","minimum":1,"maximum":500,"description":"Maximum items to return (1-500, default 200)."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider (kubernetes only)."}}}"#,
     )?
     let read_only = mcp.Tool.Annotations {
         read_only_hint: .Some(true),
@@ -225,15 +245,16 @@ priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
             mcp.Tool.new("list_workloads", "List Docker containers or Kubernetes pods with state, readiness, restarts, and ports (read-only).", list_schema.clone()).with_annotations(read_only.clone()),
             mcp.Tool.new("inspect_workload", "Inspect container or pod config, mounts, executable entrypoint, and env variable names only (read-only).", move inspect_schema).with_annotations(read_only.clone()),
             mcp.Tool.new("tail_logs", "Fetch recent parsed log lines (max 500, untrusted runtime text) for a container or pod (read-only).", move logs_schema).with_annotations(read_only.clone()),
-            mcp.Tool.new("tail_stack_logs", "Fetch timestamp-merged, source-prefixed log lines (max 20 sources, 500 lines, 32 KiB cap, untrusted runtime text) across a Docker Compose stack or Kubernetes Deployment (read-only).", move stack_logs_schema).with_annotations(read_only.clone()),
+            mcp.Tool.new("tail_stack_logs", "Fetch timestamp-merged, source-prefixed log lines (max 20 sources, 500 lines, 32 KiB cap, untrusted runtime text) across a Docker Compose stack or Kubernetes Deployment/StatefulSet/DaemonSet/Job (read-only).", move stack_logs_schema).with_annotations(read_only.clone()),
             mcp.Tool.new("list_events", "List Kubernetes cluster, namespace, or pod Warning/Normal events (untrusted runtime text, read-only).", move events_schema).with_annotations(read_only.clone()),
-            mcp.Tool.new("list_services", "List Kubernetes Services with ground-truth label-selector pod matching and zero-endpoint broken Service detection (read-only).", kube_res_schema.clone()).with_annotations(read_only.clone()),
+            mcp.Tool.new("list_services", "List Kubernetes Services with EndpointSlice/label-selector pod matching and zero-endpoint broken Service detection (read-only).", kube_res_schema.clone()).with_annotations(read_only.clone()),
             mcp.Tool.new("list_deployments", "List Kubernetes Deployments with desired/ready/unavailable replica counts and rollout health (read-only).", move kube_res_schema).with_annotations(read_only.clone()),
+            mcp.Tool.new("list_controllers", "List Kubernetes Deployments, StatefulSets, DaemonSets, and Jobs in one call with kind and unhealthy_only filters (read-only).", move controllers_schema).with_annotations(read_only.clone()),
             mcp.Tool.new("list_contexts", "List configured Kubernetes contexts (read-only, no kubeconfig credentials). active_context is this session's pinned context (empty for external --k8s-url); each item's is_current reflects the kubeconfig default.", move contexts_schema).with_annotations(read_only.clone()),
             mcp.Tool.new("get_stats", "Fetch live CPU and memory usage vs. limits for a container or Kubernetes pod(s) (read-only).", move stats_schema).with_annotations(read_only.clone()),
-            mcp.Tool.new("explain_failure", "Build a single-shot incident triage bundle with ranked deterministic root-cause findings, Compose source mapping, stats, topology blast radius, warning events, and recent/previous/error logs for a container, pod, svc/<ns>/<name>, or deploy/<ns>/<name> (env values, pod labels, and command args withheld; logs/events are untrusted runtime text; read-only).", move explain_schema).with_annotations(read_only.clone()),
-            mcp.Tool.new("verify_fix", "Closed-loop bounded verification (1-60s) proving whether a container, pod, Service, Deployment, or scoped stack/namespace has settled healthy with zero remaining issues and tracking restarts/new error logs (read-only).", move verify_schema).with_annotations(read_only.clone()),
-            mcp.Tool.new("diagnose_unhealthy", "Find crashing, restarting, OOMKilled, ImagePullBackOff, or unhealthy workloads, plus broken Kubernetes Services (svc/<ns>/<name>) and unhealthy Deployments (deploy/<ns>/<name>), capped at 500 issues (read-only).", move list_schema).with_annotations(read_only.clone()),
+            mcp.Tool.new("explain_failure", "Build a single-shot incident triage bundle with ranked deterministic root-cause findings, Compose source mapping, stats, topology blast radius, warning events, and recent/previous/error logs for a container, pod, svc/<ns>/<name>, deploy/<ns>/<name>, sts/<ns>/<name>, ds/<ns>/<name>, or job/<ns>/<name> (env values, pod labels, and command args withheld; logs/events are untrusted runtime text; read-only).", move explain_schema).with_annotations(read_only.clone()),
+            mcp.Tool.new("verify_fix", "Closed-loop bounded verification (1-60s) proving whether a container, pod, Service, Deployment, StatefulSet, DaemonSet, Job, or scoped stack/namespace has settled healthy with zero remaining issues and tracking restarts/new error logs (read-only).", move verify_schema).with_annotations(read_only.clone()),
+            mcp.Tool.new("diagnose_unhealthy", "Find crashing, restarting, OOMKilled, ImagePullBackOff, or unhealthy workloads, plus broken Kubernetes Services (svc/<ns>/<name>) and unhealthy Deployments/StatefulSets/DaemonSets/Jobs, capped at 500 issues (read-only).", move list_schema).with_annotations(read_only.clone()),
             mcp.Tool.new("get_topology", "Build the scoped service dependency topology graph across workloads (read-only).", move topo_schema).with_annotations(move read_only),
         ],
         resources: .Static([
@@ -798,6 +819,67 @@ pub fn dispatch_mcp_tool_text(
                         truncated: total_matched > out.len(),
                         total_matched,
                         deployments: move out,
+                    }
+                    (false, std.json.encode(page))
+                },
+                .Err(err) => (true, kube_err_summary(err)),
+            }
+        },
+        "list_controllers" => {
+            if check_unknown_object_keys(raw_args, ["namespace", "kind", "unhealthy_only", "limit", "provider"]) is .Some(bad_key) {
+                return (true, "unknown argument '$bad_key' for list_controllers")
+            }
+            if check_null_fields(raw_args, ["namespace", "kind", "unhealthy_only", "limit", "provider"]) is .Some(null_key) {
+                return (true, "list_controllers: '$null_key' cannot be null")
+            }
+            let args = match try std.json.decode<ListControllersArgs>(raw_args) {
+                .Ok(a) => a,
+                .Err(bad) => return (true, bad.format()),
+            }
+            let is_k8s = match resolve_provider(args.provider, bound_provider, allow_all_providers) {
+                .Some(b) => b,
+                .None => return (true, "provider '${args.provider}' rejected (bound to '$bound_provider')"),
+            }
+            if !is_k8s {
+                return (true, "list_controllers is only supported on the kubernetes provider")
+            }
+            let scoped_ns = match args.ns {
+                .Some(v) if v.is_empty() => return (true, "list_controllers: namespace cannot be empty"),
+                .Some(v) => v,
+                .None => "",
+            }
+            if args.limit < 1u64 || args.limit > 500u64 {
+                return (true, "list_controllers: limit must be between 1 and 500")
+            }
+            if args.kind != "all"
+                && args.kind != "deployment"
+                && args.kind != "statefulset"
+                && args.kind != "daemonset"
+                && args.kind != "job"
+            {
+                return (true, "list_controllers: invalid kind '${domain.sanitize_inline_text(args.kind)}' (expected all, deployment, statefulset, daemonset, or job)")
+            }
+            match try kube.list_controllers(scoped_ns, args.kind) {
+                .Ok((all_ctrls, skipped)) => {
+                    let matched: Vec<domain.ControllerSummary> = []
+                    for c in all_ctrls {
+                        if args.unhealthy_only && !c.is_unhealthy {
+                            continue
+                        }
+                        matched.push(c.clone())
+                    }
+                    let total_matched = matched.len()
+                    let out: Vec<domain.ControllerSummary> = []
+                    for c in matched {
+                        if out.len() < args.limit {
+                            out.push(c.clone())
+                        }
+                    }
+                    let page = ControllersPage {
+                        truncated: total_matched > out.len(),
+                        total_matched,
+                        skipped: move skipped,
+                        controllers: move out,
                     }
                     (false, std.json.encode(page))
                 },

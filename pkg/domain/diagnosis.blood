@@ -504,3 +504,61 @@ pub fn analyze_deployment_root_causes(dep: DeploymentSummary, matching_pods: [Wo
     }
     move findings
 }
+
+pub fn analyze_controller_root_causes(ctrl: ControllerSummary, matching_pods: [Workload]) -> Vec<RootCauseFinding> {
+    let findings: Vec<RootCauseFinding> = []
+    if !ctrl.is_unhealthy {
+        return move findings
+    }
+    let reason = if !ctrl.condition_message.is_empty() { " (${ctrl.condition_message})" } else { "" }
+    let bad_pods: Vec<str> = []
+    let first_bad_id = ""
+    for p in matching_pods {
+        if is_workload_unhealthy(p) || !is_pod_endpoint_ready(p) {
+            if first_bad_id.is_empty() {
+                first_bad_id = p.id.clone()
+            }
+            if bad_pods.len() < 4u64 {
+                bad_pods.push("${p.name}: ${p.status_text}")
+            }
+        }
+    }
+    let (code, title, base_ev) = if ctrl.kind == "Job" {
+        let c = if ctrl.status == "Failed" { "JOB_FAILED" } else { "JOB_RETRYING_FAILURES" }
+        (
+            c,
+            "Job ${ctrl.id} is ${ctrl.status} (${ctrl.succeeded}/${ctrl.desired} succeeded, ${ctrl.failed} failed)",
+            "active=${ctrl.active}, succeeded=${ctrl.succeeded}/${ctrl.desired}, failed=${ctrl.failed}$reason",
+        )
+    } else if ctrl.kind == "DaemonSet" {
+        (
+            "DAEMONSET_UNAVAILABLE",
+            "DaemonSet ${ctrl.id} is ${ctrl.status} (${ctrl.ready}/${ctrl.desired} nodes ready)",
+            "ready=${ctrl.ready}/${ctrl.desired}, updated=${ctrl.updated}, unavailable=${ctrl.unavailable}$reason",
+        )
+    } else {
+        (
+            "STATEFULSET_DEGRADED",
+            "StatefulSet ${ctrl.id} is ${ctrl.status} (${ctrl.ready}/${ctrl.desired} replicas ready)",
+            "ready=${ctrl.ready}/${ctrl.desired}, updated=${ctrl.updated}, unavailable=${ctrl.unavailable}$reason",
+        )
+    }
+    let ev = if !bad_pods.is_empty() {
+        "$base_ev; failing pods: ${std.text.join(bad_pods, ", ")}"
+    } else {
+        base_ev
+    }
+    let next = if !first_bad_id.is_empty() {
+        "Explain failing pod $first_bad_id (harpoon --k8s explain $first_bad_id) or inspect ${ctrl.kind} events"
+    } else {
+        "Check ${ctrl.kind} events and pod scheduling in namespace ${ctrl.ns} (harpoon --k8s events -n ${ctrl.ns} --warnings)"
+    }
+    findings.push(RootCauseFinding {
+        code,
+        confidence: .High,
+        title,
+        evidence: ev,
+        next_step: next,
+    })
+    move findings
+}

@@ -725,3 +725,77 @@ test "merged stack and Deployment logs interleave timestamps chronologically and
         assert x5
     }
 }
+
+test "Docker stack mutations, K8s controllers MCP/explain/verify, and controller merged logs work end-to-end" {
+    // CLI target parser enforces mutual exclusion and non-empty stack values.
+    assert parse_docker_mutation_target("restart", ["--stack", "shop"]) is .Ok((_, "shop"))
+    assert parse_docker_mutation_target("restart", ["c1", "--confirm"]) is .Ok(("c1", ""))
+    assert parse_docker_mutation_target("stop", ["--stack=shop"]) is .Ok((_, "shop"))
+    assert parse_docker_mutation_target("stop", ["--stack", " shop "]) is .Err(_)
+    assert parse_docker_mutation_target("stop", ["--stack", "shop\x07"]) is .Err(_)
+    assert parse_docker_mutation_target("start", ["--stack", "shop", "c1"]) is .Err(_)
+    assert parse_docker_mutation_target("start", ["--stack="]) is .Err(_)
+    assert parse_docker_mutation_target("start", []) is .Err(_)
+
+    let clock = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move clock)
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), VerifyWaiter.Instant(clock) } {
+        // Docker stack mutation succeeds on known stack and fails closed on unknown stack.
+        match execute_docker_stack_mutation("restart", "shop") {
+            .Ok(res) => {
+                assert res.action == "restart"
+                assert res.stack == "shop"
+                assert res.total == 4u64
+                assert res.succeeded == 4u64
+                assert res.failed == 0u64
+            },
+            .Err(_) => assert false,
+        }
+        match execute_docker_stack_mutation("stop", "shop") {
+            .Ok(res) => {
+                assert res.total == 4u64
+                assert res.succeeded == 4u64
+                // Stop iterates in reverse service order.
+                assert res.results[0].name.cmp(res.results[3].name) == std.Ordering.Greater
+            },
+            .Err(_) => assert false,
+        }
+        assert execute_docker_stack_mutation("start", "no-such-stack") is .Err(_)
+
+        // MCP list_controllers enforces provider binding, strict args, kind validation, and unhealthy_only filter.
+        let (c_err, c_out) = dispatch_mcp_tool_text("list_controllers", r#"{"unhealthy_only":true}"#, "kubernetes", false)
+        assert !c_err
+        assert c_out.contains("ledger-reconcile")
+        assert c_out.contains("checkout-api")
+        assert !c_out.contains("node-agent")
+        assert dispatch_mcp_tool_text("list_controllers", "{}", "docker", false).0
+        assert dispatch_mcp_tool_text("list_controllers", r#"{"kind":"bad"}"#, "kubernetes", false).0
+        assert dispatch_mcp_tool_text("list_controllers", r#"{"limit":0}"#, "kubernetes", false).0
+        assert dispatch_mcp_tool_text("list_controllers", r#"{"extra":1}"#, "kubernetes", false).0
+
+        // explain_failure and verify_fix handle StatefulSets, DaemonSets, and Jobs cleanly.
+        let (ej_err, ej_out) = dispatch_mcp_tool_text("explain_failure", r#"{"id":"job/payments/ledger-reconcile","namespace":"payments"}"#, "kubernetes", false)
+        assert !ej_err
+        assert ej_out.contains("JOB_FAILED")
+        assert ej_out.contains("BackoffLimitExceeded")
+        assert dispatch_mcp_tool_text("explain_failure", r#"{"id":"job/payments/ledger-reconcile","namespace":"production"}"#, "kubernetes", false).0
+
+        let (vs_err, vs_out) = dispatch_mcp_tool_text("verify_fix", r#"{"id":"sts/production/postgres","timeout_seconds":2}"#, "kubernetes", false)
+        assert !vs_err
+        assert vs_out.contains("\"settled\":true")
+        let (vj_err, vj_out) = dispatch_mcp_tool_text("verify_fix", r#"{"id":"job/payments/ledger-reconcile","timeout_seconds":5}"#, "kubernetes", false)
+        assert !vj_err
+        assert vj_out.contains("\"settled\":false")
+        // Failed Job terminates immediately on poll 1 without wasting the full timeout window.
+        assert vj_out.contains("\"polls\":1")
+
+        // Merged controller logs support sts/<ns>/<name>.
+        match fetch_merged_stack_logs(true, "sts/production/postgres", "production", "", 20u64, false, false, "", false) {
+            .Ok(r) => {
+                assert r.target == "sts/production/postgres"
+                assert !r.sources_included.is_empty()
+            },
+            .Err(_) => assert false,
+        }
+    }
+}

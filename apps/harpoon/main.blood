@@ -13,21 +13,23 @@ Commands:
   topology [-a|--all] [-n|--namespace NS]
                                         Show scoped service dependency topology graph
   inspect <id> [--show-secrets]         Inspect container or pod config, mounts, networks, and env
-  logs <id|--stack S|deploy/NS/NAME> [--container C] [--tail N] [--errors] [-p|--previous] [-f|--follow]
-                                        Show or follow parsed container, pod, or merged stack/Deployment logs (--json -f emits NDJSON)
-  events [id] [--namespace NS] [--warnings]
-                                        Show Kubernetes cluster, namespace, or pod events
-  services [--namespace NS]             List Kubernetes Services with label-selector endpoint health
+  logs <id|--stack S|deploy|sts|ds|job/NS/NAME> [--container C] [--tail N] [--errors] [-p|--previous] [-f|--follow]
+                                        Show or follow parsed container, pod, or merged stack/controller logs (--json -f emits NDJSON)
+  events [id] [--namespace NS] [--warnings] [-f|--follow]
+                                        Show or follow Kubernetes cluster, namespace, or pod events (--json -f emits NDJSON)
+  services [--namespace NS]             List Kubernetes Services with EndpointSlice / selector endpoint health
   deployments [--namespace NS]          List Kubernetes Deployments with rollout replica status
+  controllers [--namespace NS] [--kind all|deployment|statefulset|daemonset|job]
+                                        List Kubernetes Deployments, StatefulSets, DaemonSets, and Jobs
   contexts                              List configured Kubernetes contexts (read-only, no credentials)
   stats <id> | --k8s stats [id] [-n NS] Show live CPU and memory usage vs. limits
   explain [id] [-n|--namespace NS]      Build a single-shot incident triage bundle with ranked root-cause findings and source mapping
   verify [id] [-n NS] [--stack S] [--timeout SEC]
                                         Bounded closed-loop check (1-60s) proving target settled healthy (exit 0=settled, 1=unsettled)
-  diagnose [-n|--namespace NS]          Flag unhealthy, crashing, OOMKilled, pending, or failing workloads
-  start <id>                            Start a stopped Docker container
-  stop <id>                             Stop a running Docker container
-  restart <id> [--confirm]              Restart a Docker container or delete a managed Kubernetes pod
+  diagnose [-n|--namespace NS]          Flag unhealthy, crashing, OOMKilled, pending, or failing workloads and controllers
+  start <id|--stack S>                  Start a stopped Docker container or Compose stack
+  stop <id|--stack S>                   Stop a running Docker container or Compose stack
+  restart <id|--stack S> [--confirm]    Restart a Docker container/stack or delete a managed Kubernetes pod
   mcp [--allow-all-providers]           Start read-only stdio MCP server for coding agents
   help                                  Show this help message
 """
@@ -219,6 +221,153 @@ priv fn sleep_cancellable_ms(flag: std.sync.Shared<std.sync.Atomic<bool>>, total
         std.sys.Clock.sleep(std.time.millis(50i64))
         elapsed += 50u64
     }
+}
+
+priv fn write_event_batch(batch: [domain.RuntimeEvent], as_json: bool) -> bool
+    needs { std.sys.Stdio }
+{
+    if batch.is_empty() {
+        return true
+    }
+    if as_json {
+        for ev in batch {
+            match try std.sys.Stdio.write_out("${std.json.encode(ev)}\n") {
+                .Ok(_) => (),
+                .Err(_) => return false,
+            }
+        }
+        true
+    } else {
+        match try std.sys.Stdio.write_out(format_events(batch)) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    }
+}
+
+priv fn parse_docker_mutation_target(cmd_name: str, rest: [str]) -> Result<(str, str), str> {
+    let id = ""
+    let stack_name = ""
+    let j: u64 = 0u64
+    while j < rest.len() {
+        let tok = rest[j]
+        if tok == "--confirm" && cmd_name == "restart" {
+            j += 1u64
+        } else if tok == "--stack" {
+            if !stack_name.is_empty() {
+                return .Err("harpoon $cmd_name: --stack specified more than once")
+            }
+            if j + 1u64 >= rest.len() || rest[j + 1u64].is_empty() {
+                return .Err("harpoon $cmd_name: --stack requires a non-empty value")
+            }
+            stack_name = rest[j + 1u64].clone()
+            j += 2u64
+        } else if tok.starts_with("--stack=") {
+            if !stack_name.is_empty() {
+                return .Err("harpoon $cmd_name: --stack specified more than once")
+            }
+            let val = if 8u64 < tok.len() { tok[8..tok.len()].clone() } else { "" }
+            if val.is_empty() {
+                return .Err("harpoon $cmd_name: --stack requires a non-empty value")
+            }
+            stack_name = val
+            j += 1u64
+        } else if !tok.starts_with("-") && id.is_empty() {
+            if tok.is_empty() {
+                return .Err("harpoon $cmd_name: container id cannot be empty")
+            }
+            id = tok.clone()
+            j += 1u64
+        } else {
+            return .Err("harpoon $cmd_name: unknown argument '${domain.sanitize_inline_text(tok)}'")
+        }
+    }
+    if !stack_name.is_empty() && !id.is_empty() {
+        return .Err("harpoon $cmd_name: cannot combine --stack with a container id")
+    }
+    if stack_name.is_empty() && id.is_empty() {
+        return .Err("harpoon $cmd_name: missing container id or --stack <project>")
+    }
+    if !stack_name.is_empty() && stack_name != domain.sanitize_inline_text(stack_name.trim()) {
+        return .Err("harpoon $cmd_name: invalid stack name '${domain.sanitize_inline_text(stack_name)}' (leading/trailing whitespace or control characters are not allowed)")
+    }
+    .Ok((id, stack_name))
+}
+
+priv fn execute_docker_stack_mutation(action: str, stack_name: str) -> Result<StackMutationResult, str>
+    needs { docker.Transport }
+{
+    if stack_name.is_empty() || stack_name != domain.sanitize_inline_text(stack_name.trim()) {
+        return .Err("invalid stack name '${domain.sanitize_inline_text(stack_name)}'")
+    }
+    let workloads = match try docker.list_workloads(true) {
+        .Ok(ws) => move ws,
+        .Err(err) => return .Err(docker_err_summary(err)),
+    }
+    let matched: Vec<domain.Workload> = []
+    for w in workloads {
+        if !w.is_oneoff && w.stack is .Some(st) && st == stack_name {
+            matched.push(w.clone())
+        }
+    }
+    if matched.is_empty() {
+        return .Err("Docker Compose stack '${domain.sanitize_inline_text(stack_name)}' not found (0 non-oneoff containers)")
+    }
+    matched.sort_by { a, b =>
+        let sa = match a.service_name {
+            .Some(v) if !v.is_empty() => v,
+            _ => a.name,
+        }
+        let sb = match b.service_name {
+            .Some(v) if !v.is_empty() => v,
+            _ => b.name,
+        }
+        let c = sa.cmp(sb)
+        if c != std.Ordering.Equal { c } else { a.name.cmp(b.name) }
+    }
+    if action == "stop" {
+        matched.reverse()
+    }
+    let results: Vec<StackMutationEntry> = []
+    let succeeded: u64 = 0u64
+    let failed: u64 = 0u64
+    for w in matched {
+        let mut_res: Result<(), docker.Error> = if action == "start" {
+            try docker.start_workload(w.id)
+        } else if action == "stop" {
+            try docker.stop_workload(w.id)
+        } else {
+            try docker.restart_workload(w.id)
+        }
+        match move mut_res {
+            .Ok(_) => {
+                succeeded += 1u64
+                results.push(StackMutationEntry {
+                    id: w.short_id.clone(),
+                    name: w.name.clone(),
+                    ok: true,
+                    error: "",
+                })
+            },
+            .Err(err) => {
+                failed += 1u64
+                results.push(StackMutationEntry {
+                    id: w.short_id.clone(),
+                    name: w.name.clone(),
+                    ok: false,
+                    error: docker_err_summary(err),
+                })
+            },
+        }
+    }
+    .Ok(StackMutationResult {
+        action: action.clone(),
+        stack: stack_name.clone(),
+        total: succeeded + failed,
+        succeeded,
+        failed,
+        results: move results,
+    })
 }
 
 priv fn write_log_batch(batch: [domain.LogLine], as_json: bool) -> bool
@@ -537,9 +686,9 @@ priv fn run_command(cfg: CliConfig, stop_flag: std.sync.Shared<std.sync.Atomic<b
                     std.sys.Stdio.eprintln("harpoon logs: missing workload id or --stack")
                     return 2u8
                 }
-                if cfg.k8s && id.starts_with("deploy/") {
+                if cfg.k8s && (id.starts_with("deploy/") || id.starts_with("sts/") || id.starts_with("ds/") || id.starts_with("job/")) {
                     if tail > 2000u64 {
-                        std.sys.Stdio.eprintln("harpoon logs: --tail for merged Deployment logs must be between 1 and 2000")
+                        std.sys.Stdio.eprintln("harpoon logs: --tail for merged controller logs must be between 1 and 2000")
                         return 2u8
                     }
                     if follow {
@@ -684,9 +833,12 @@ priv fn run_command(cfg: CliConfig, stop_flag: std.sync.Shared<std.sync.Atomic<b
                 }
                 let target_id = ""
                 let warnings_only = false
+                let follow = false
                 for tok in rem {
                     if tok == "--warnings" || tok == "-w" {
                         warnings_only = true
+                    } else if tok == "--follow" || tok == "-f" {
+                        follow = true
                     } else if !tok.starts_with("-") && target_id.is_empty() {
                         if tok.is_empty() {
                             std.sys.Stdio.eprintln("harpoon events: pod id cannot be empty")
@@ -709,12 +861,76 @@ priv fn run_command(cfg: CliConfig, stop_flag: std.sync.Shared<std.sync.Atomic<b
                         filtered.push(ev.clone())
                     }
                 }
-                let body = if cfg.json {
-                    "${std.json.encode(filtered)}\n"
-                } else {
-                    format_events(filtered)
+                if !follow {
+                    let body = if cfg.json {
+                        "${std.json.encode(filtered)}\n"
+                    } else {
+                        format_events(filtered)
+                    }
+                    std.sys.Stdio.write_out(body)?
+                    return 0u8
                 }
-                std.sys.Stdio.write_out(body)?
+                let init_chrono: Vec<domain.RuntimeEvent> = []
+                let idx_r = filtered.len()
+                while idx_r > 0u64 {
+                    idx_r -= 1u64
+                    init_chrono.push(filtered[idx_r].clone())
+                }
+                if !write_event_batch(init_chrono, cfg.json) {
+                    return 0u8
+                }
+                let seen_count: Map<str, u64> = std.Map.new()
+                let seen_ts: Map<str, str> = std.Map.new()
+                domain.seed_event_watermarks(mut seen_count, mut seen_ts, filtered)
+                let backoff_ms: u64 = 2000u64
+                let in_transient_err = false
+                while !stop_flag_set(stop_flag) {
+                    sleep_cancellable_ms(stop_flag, backoff_ms)
+                    if stop_flag_set(stop_flag) {
+                        break
+                    }
+                    let poll_res: Result<Vec<domain.RuntimeEvent>, (bool, str)> = match pod_opt {
+                        .Some(pod_ref) => match try kube.list_pod_events(pod_ref) {
+                            .Ok(evs) => .Ok(move evs),
+                            .Err(kube.Error.Api { status, message }) if status == 429u16 || status >= 500u16 => .Err((true, "HTTP $status: $message")),
+                            .Err(kube.Error.Transport { detail }) => .Err((true, detail)),
+                            .Err(err) => .Err((false, "$err")),
+                        },
+                        .None => match try kube.list_events(scoped_ns) {
+                            .Ok(evs) => .Ok(move evs),
+                            .Err(kube.Error.Api { status, message }) if status == 429u16 || status >= 500u16 => .Err((true, "HTTP $status: $message")),
+                            .Err(kube.Error.Transport { detail }) => .Err((true, detail)),
+                            .Err(err) => .Err((false, "$err")),
+                        },
+                    }
+                    match move poll_res {
+                        .Ok(next_raw) => {
+                            backoff_ms = 2000u64
+                            in_transient_err = false
+                            let next_filtered: Vec<domain.RuntimeEvent> = []
+                            for ev in next_raw {
+                                if !warnings_only || ev.severity == domain.EventSeverity.Warning {
+                                    next_filtered.push(ev.clone())
+                                }
+                            }
+                            let delta = domain.advance_event_watermarks(mut seen_count, mut seen_ts, next_filtered)
+                            if !write_event_batch(delta, cfg.json) {
+                                break
+                            }
+                        },
+                        .Err((true, msg)) => {
+                            if !in_transient_err {
+                                std.sys.Stdio.eprintln("harpoon events: transient poll error ($msg); retrying...")
+                                in_transient_err = true
+                            }
+                            backoff_ms = if backoff_ms < 4000u64 { backoff_ms * 2u64 } else { 5000u64 }
+                        },
+                        .Err((false, msg)) => {
+                            std.sys.Stdio.eprintln("harpoon events: $msg")
+                            return 1u8
+                        },
+                    }
+                }
                 0u8
             },
             "services" => {
@@ -722,25 +938,16 @@ priv fn run_command(cfg: CliConfig, stop_flag: std.sync.Shared<std.sync.Atomic<b
                     std.sys.Stdio.eprintln("harpoon services: Kubernetes services require --k8s")
                     return 2u8
                 }
-                let ns = cfg.kube_namespace.clone()
-                let j: u64 = 0
-                while j < cfg.rest.len() {
-                    let tok = cfg.rest[j]
-                    if tok == "--namespace" || tok == "-n" {
-                        if !ns.is_empty() {
-                            std.sys.Stdio.eprintln("harpoon services: --namespace specified more than once")
-                            return 2u8
-                        }
-                        if j + 1 >= cfg.rest.len() || cfg.rest[j + 1].is_empty() {
-                            std.sys.Stdio.eprintln("harpoon services: --namespace requires a non-empty value")
-                            return 2u8
-                        }
-                        ns = cfg.rest[j + 1].clone()
-                        j += 2
-                    } else {
-                        std.sys.Stdio.eprintln("harpoon services: unknown argument '$tok'")
+                let (ns, rem) = match extract_ns_arg("services", cfg.kube_namespace, cfg.rest) {
+                    .Ok(v) => v,
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln(msg)
                         return 2u8
-                    }
+                    },
+                }
+                if !rem.is_empty() {
+                    std.sys.Stdio.eprintln("harpoon services: unknown argument '${rem[0]}'")
+                    return 2u8
                 }
                 let svcs = kube.list_services(ns)?
                 let body = if cfg.json {
@@ -756,31 +963,73 @@ priv fn run_command(cfg: CliConfig, stop_flag: std.sync.Shared<std.sync.Atomic<b
                     std.sys.Stdio.eprintln("harpoon deployments: Kubernetes deployments require --k8s")
                     return 2u8
                 }
-                let ns = cfg.kube_namespace.clone()
-                let j: u64 = 0
-                while j < cfg.rest.len() {
-                    let tok = cfg.rest[j]
-                    if tok == "--namespace" || tok == "-n" {
-                        if !ns.is_empty() {
-                            std.sys.Stdio.eprintln("harpoon deployments: --namespace specified more than once")
-                            return 2u8
-                        }
-                        if j + 1 >= cfg.rest.len() || cfg.rest[j + 1].is_empty() {
-                            std.sys.Stdio.eprintln("harpoon deployments: --namespace requires a non-empty value")
-                            return 2u8
-                        }
-                        ns = cfg.rest[j + 1].clone()
-                        j += 2
-                    } else {
-                        std.sys.Stdio.eprintln("harpoon deployments: unknown argument '$tok'")
+                let (ns, rem) = match extract_ns_arg("deployments", cfg.kube_namespace, cfg.rest) {
+                    .Ok(v) => v,
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln(msg)
                         return 2u8
-                    }
+                    },
+                }
+                if !rem.is_empty() {
+                    std.sys.Stdio.eprintln("harpoon deployments: unknown argument '${rem[0]}'")
+                    return 2u8
                 }
                 let deps = kube.list_deployments(ns)?
                 let body = if cfg.json {
                     "${std.json.encode(deps)}\n"
                 } else {
                     format_deployments(deps)
+                }
+                std.sys.Stdio.write_out(body)?
+                0u8
+            },
+            "controllers" => {
+                if !cfg.k8s {
+                    std.sys.Stdio.eprintln("harpoon controllers: Kubernetes controllers require --k8s")
+                    return 2u8
+                }
+                let (ns, rem) = match extract_ns_arg("controllers", cfg.kube_namespace, cfg.rest) {
+                    .Ok(v) => v,
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln(msg)
+                        return 2u8
+                    },
+                }
+                let kind_filter = "all"
+                let j: u64 = 0u64
+                while j < rem.len() {
+                    let tok = rem[j]
+                    if tok == "--kind" {
+                        if j + 1u64 >= rem.len() || rem[j + 1u64].is_empty() {
+                            std.sys.Stdio.eprintln("harpoon controllers: --kind requires a value (all|deployment|statefulset|daemonset|job)")
+                            return 2u8
+                        }
+                        kind_filter = rem[j + 1u64].clone()
+                        j += 2u64
+                    } else if tok.starts_with("--kind=") {
+                        let val = if 7u64 < tok.len() { tok[7..tok.len()].clone() } else { "" }
+                        if val.is_empty() {
+                            std.sys.Stdio.eprintln("harpoon controllers: --kind requires a value (all|deployment|statefulset|daemonset|job)")
+                            return 2u8
+                        }
+                        kind_filter = val
+                        j += 1u64
+                    } else {
+                        std.sys.Stdio.eprintln("harpoon controllers: unknown argument '$tok'")
+                        return 2u8
+                    }
+                }
+                let (ctrls, skipped) = kube.list_controllers(ns, kind_filter)?
+                let body = if cfg.json {
+                    let page = ControllersPage {
+                        total_matched: ctrls.len(),
+                        truncated: false,
+                        controllers: move ctrls,
+                        skipped: move skipped,
+                    }
+                    "${std.json.encode(page)}\n"
+                } else {
+                    format_controllers(ctrls, skipped)
                 }
                 std.sys.Stdio.write_out(body)?
                 0u8
@@ -961,12 +1210,28 @@ priv fn run_command(cfg: CliConfig, stop_flag: std.sync.Shared<std.sync.Atomic<b
                     std.sys.Stdio.eprintln("harpoon: Kubernetes pods do not support start; use 'harpoon --k8s restart <ns/pod> --confirm'")
                     return 2u8
                 }
-                if cfg.rest.is_empty() {
-                    std.sys.Stdio.eprintln("harpoon start: missing container id")
-                    return 2u8
+                let (id, stack_name) = match parse_docker_mutation_target("start", cfg.rest) {
+                    .Ok(p) => p,
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln(msg)
+                        return 2u8
+                    },
                 }
-                docker.start_workload(cfg.rest[0])?
-                std.sys.Stdio.write_out("started ${cfg.rest[0]}\n")?
+                if !stack_name.is_empty() {
+                    match execute_docker_stack_mutation("start", stack_name) {
+                        .Ok(res) => {
+                            let body = if cfg.json { "${std.json.encode(res)}\n" } else { format_stack_mutation(res) }
+                            std.sys.Stdio.write_out(body)?
+                            return if res.failed == 0u64 { 0u8 } else { 1u8 }
+                        },
+                        .Err(msg) => {
+                            std.sys.Stdio.eprintln("harpoon start: $msg")
+                            return 1u8
+                        },
+                    }
+                }
+                docker.start_workload(id)?
+                std.sys.Stdio.write_out("started $id\n")?
                 0u8
             },
             "stop" => {
@@ -974,20 +1239,42 @@ priv fn run_command(cfg: CliConfig, stop_flag: std.sync.Shared<std.sync.Atomic<b
                     std.sys.Stdio.eprintln("harpoon: Kubernetes pods do not support stop; use 'harpoon --k8s restart <ns/pod> --confirm'")
                     return 2u8
                 }
-                if cfg.rest.is_empty() {
-                    std.sys.Stdio.eprintln("harpoon stop: missing container id")
-                    return 2u8
+                let (id, stack_name) = match parse_docker_mutation_target("stop", cfg.rest) {
+                    .Ok(p) => p,
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln(msg)
+                        return 2u8
+                    },
                 }
-                docker.stop_workload(cfg.rest[0])?
-                std.sys.Stdio.write_out("stopped ${cfg.rest[0]}\n")?
+                if !stack_name.is_empty() {
+                    match execute_docker_stack_mutation("stop", stack_name) {
+                        .Ok(res) => {
+                            let body = if cfg.json { "${std.json.encode(res)}\n" } else { format_stack_mutation(res) }
+                            std.sys.Stdio.write_out(body)?
+                            return if res.failed == 0u64 { 0u8 } else { 1u8 }
+                        },
+                        .Err(msg) => {
+                            std.sys.Stdio.eprintln("harpoon stop: $msg")
+                            return 1u8
+                        },
+                    }
+                }
+                docker.stop_workload(id)?
+                std.sys.Stdio.write_out("stopped $id\n")?
                 0u8
             },
             "restart" => {
-                if cfg.rest.is_empty() {
-                    std.sys.Stdio.eprintln("harpoon restart: missing workload id")
-                    return 2u8
-                }
                 if cfg.k8s {
+                    if cfg.rest.is_empty() {
+                        std.sys.Stdio.eprintln("harpoon restart: missing workload id")
+                        return 2u8
+                    }
+                    for tok in cfg.rest {
+                        if tok == "--stack" || tok.starts_with("--stack=") {
+                            std.sys.Stdio.eprintln("harpoon restart: --stack is only supported on Docker Compose")
+                            return 2u8
+                        }
+                    }
                     if !cfg.rest.contains("--confirm") {
                         std.sys.Stdio.eprintln("harpoon restart: deleting a Kubernetes pod requires --confirm (only controller-managed pods are allowed)")
                         return 2u8
@@ -995,8 +1282,28 @@ priv fn run_command(cfg: CliConfig, stop_flag: std.sync.Shared<std.sync.Atomic<b
                     kube.restart_workload(cfg.rest[0])?
                     std.sys.Stdio.write_out("deleted managed pod ${cfg.rest[0]} for controller recreation\n")?
                 } else {
-                    docker.restart_workload(cfg.rest[0])?
-                    std.sys.Stdio.write_out("restarted ${cfg.rest[0]}\n")?
+                    let (id, stack_name) = match parse_docker_mutation_target("restart", cfg.rest) {
+                        .Ok(p) => p,
+                        .Err(msg) => {
+                            std.sys.Stdio.eprintln(msg)
+                            return 2u8
+                        },
+                    }
+                    if !stack_name.is_empty() {
+                        match execute_docker_stack_mutation("restart", stack_name) {
+                            .Ok(res) => {
+                                let body = if cfg.json { "${std.json.encode(res)}\n" } else { format_stack_mutation(res) }
+                                std.sys.Stdio.write_out(body)?
+                                return if res.failed == 0u64 { 0u8 } else { 1u8 }
+                            },
+                            .Err(msg) => {
+                                std.sys.Stdio.eprintln("harpoon restart: $msg")
+                                return 1u8
+                            },
+                        }
+                    }
+                    docker.restart_workload(id)?
+                    std.sys.Stdio.write_out("restarted $id\n")?
                 }
                 0u8
             },

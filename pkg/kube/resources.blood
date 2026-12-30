@@ -612,3 +612,496 @@ pub fn list_deployments(ns: str) -> Vec<domain.DeploymentSummary>
     check_resource_status(resp, "deployments", ns)?
     decode_deployment_list(resp.body)?
 }
+
+@derive(std.Json)
+priv struct RawStatefulSetSpec {
+    pub replicas: Option<i64> = .None,
+    pub selector: Option<RawLabelSelector> = .None,
+}
+
+@derive(std.Json)
+priv struct RawStatefulSetStatus {
+    @std.Json(rename: "observedGeneration") pub observed_generation: Option<i64> = .None,
+    @std.Json(rename: "readyReplicas") pub ready_replicas: Option<i64> = .None,
+    @std.Json(rename: "currentReplicas") pub current_replicas: Option<i64> = .None,
+    @std.Json(rename: "updatedReplicas") pub updated_replicas: Option<i64> = .None,
+    @std.Json(rename: "availableReplicas") pub available_replicas: Option<i64> = .None,
+    pub conditions: Option<Vec<RawDeploymentCondition>> = .None,
+}
+
+@derive(std.Json)
+priv struct RawStatefulSet {
+    pub metadata: Option<RawResourceMeta> = .None,
+    pub spec: Option<RawStatefulSetSpec> = .None,
+    pub status: Option<RawStatefulSetStatus> = .None,
+}
+
+@derive(std.Json)
+priv struct RawStatefulSetList {
+    pub items: Option<Vec<RawStatefulSet>> = .None,
+}
+
+@derive(std.Json)
+priv struct RawDaemonSetSpec {
+    pub selector: Option<RawLabelSelector> = .None,
+}
+
+@derive(std.Json)
+priv struct RawDaemonSetStatus {
+    @std.Json(rename: "observedGeneration") pub observed_generation: Option<i64> = .None,
+    @std.Json(rename: "desiredNumberScheduled") pub desired_number_scheduled: Option<i64> = .None,
+    @std.Json(rename: "numberReady") pub number_ready: Option<i64> = .None,
+    @std.Json(rename: "updatedNumberScheduled") pub updated_number_scheduled: Option<i64> = .None,
+    @std.Json(rename: "numberUnavailable") pub number_unavailable: Option<i64> = .None,
+    pub conditions: Option<Vec<RawDeploymentCondition>> = .None,
+}
+
+@derive(std.Json)
+priv struct RawDaemonSet {
+    pub metadata: Option<RawResourceMeta> = .None,
+    pub spec: Option<RawDaemonSetSpec> = .None,
+    pub status: Option<RawDaemonSetStatus> = .None,
+}
+
+@derive(std.Json)
+priv struct RawDaemonSetList {
+    pub items: Option<Vec<RawDaemonSet>> = .None,
+}
+
+@derive(std.Json)
+priv struct RawJobSpec {
+    pub completions: Option<i64> = .None,
+    pub suspend: Option<bool> = .None,
+    pub selector: Option<RawLabelSelector> = .None,
+}
+
+@derive(std.Json)
+priv struct RawJobStatus {
+    pub active: Option<i64> = .None,
+    pub succeeded: Option<i64> = .None,
+    pub failed: Option<i64> = .None,
+    pub conditions: Option<Vec<RawDeploymentCondition>> = .None,
+}
+
+@derive(std.Json)
+priv struct RawJob {
+    pub metadata: Option<RawResourceMeta> = .None,
+    pub spec: Option<RawJobSpec> = .None,
+    pub status: Option<RawJobStatus> = .None,
+}
+
+@derive(std.Json)
+priv struct RawJobList {
+    pub items: Option<Vec<RawJob>> = .None,
+}
+
+priv fn extract_selector(ls_opt: Option<RawLabelSelector>) -> (Vec<domain.LabelEntry>, bool) {
+    match ls_opt {
+        .Some(ls) => {
+            let has_me = match ls.match_expressions {
+                .Some(me) => !me.is_empty(),
+                .None => false,
+            }
+            (map_to_label_entries(ls.match_labels), has_me)
+        },
+        .None => ([], false),
+    }
+}
+
+pub fn decode_statefulset_list(raw: [u8]) -> Vec<domain.ControllerSummary> fails { Error } {
+    let parsed = try std.json.decode_bytes<RawStatefulSetList>(raw)
+    let list = match move parsed {
+        .Ok(v) => move v,
+        .Err(bad) => fail Error.Decode { detail: bad.format() },
+    }
+    let out: Vec<domain.ControllerSummary> = []
+    if list.items is .Some(items) {
+        for item in items {
+            let (ns, name, generation) = match item.metadata {
+                .Some(m) => {
+                    let ns_v = sanitize_capped(m.ns.clone() ?? "default", 63u64)
+                    let n_v = sanitize_capped(m.name.clone() ?? "", 253u64)
+                    let gen_v = clamp_nonneg_i64(m.generation, 0u64)
+                    (if ns_v.is_empty() { "default" } else { ns_v }, n_v, gen_v)
+                },
+                .None => ("default", "", 0u64),
+            }
+            if name.is_empty() {
+                continue
+            }
+            let (desired, selector, has_exprs): (u64, Vec<domain.LabelEntry>, bool) = match item.spec {
+                .Some(sp) => {
+                    if sp.replicas is .Some(raw_rep) && raw_rep < 0i64 {
+                        fail Error.Decode { detail: "negative spec.replicas on statefulset '$ns/$name'" }
+                    }
+                    let (sel, exprs) = extract_selector(sp.selector.clone())
+                    (clamp_nonneg_i64(sp.replicas, 1u64), move sel, exprs)
+                },
+                .None => (1u64, [], false),
+            }
+            let (obs_gen, ready, updated, cond_msg) = match item.status {
+                .Some(st) => {
+                    let og = clamp_nonneg_i64(st.observed_generation, 0u64)
+                    let r = clamp_nonneg_i64(st.ready_replicas, 0u64)
+                    // Kubernetes omitempty omits updatedReplicas when 0 updated pods exist.
+                    let u = clamp_nonneg_i64(st.updated_replicas, 0u64)
+                    let msg = ""
+                    if st.conditions is .Some(conds) {
+                        for c in conds {
+                            if (c.status.clone() ?? "") == "False" {
+                                let creason = sanitize_capped(c.reason.clone() ?? "", 64u64)
+                                if !creason.is_empty() && msg.is_empty() {
+                                    msg = creason
+                                }
+                            }
+                        }
+                    }
+                    (og, r, u, msg)
+                },
+                .None => (0u64, 0u64, 0u64, ""),
+            }
+            let unavailable = if desired > ready { desired - ready } else { 0u64 }
+            let stale_gen = generation > 0u64 && obs_gen < generation
+            let (status, is_unhealthy) = if stale_gen {
+                ("Progressing", false)
+            } else if desired == 0u64 {
+                ("ScaledToZero", false)
+            } else if ready < desired {
+                ("Degraded", true)
+            } else if updated < desired {
+                ("Progressing", false)
+            } else {
+                ("Healthy", false)
+            }
+            out.push(domain.ControllerSummary {
+                kind: "StatefulSet",
+                prefix: "sts",
+                id: "$ns/$name",
+                ns,
+                name,
+                desired,
+                ready,
+                updated,
+                unavailable,
+                selector: move selector,
+                has_match_expressions: has_exprs,
+                status,
+                condition_message: cond_msg,
+                is_unhealthy,
+            })
+        }
+    }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    move out
+}
+
+pub fn decode_daemonset_list(raw: [u8]) -> Vec<domain.ControllerSummary> fails { Error } {
+    let parsed = try std.json.decode_bytes<RawDaemonSetList>(raw)
+    let list = match move parsed {
+        .Ok(v) => move v,
+        .Err(bad) => fail Error.Decode { detail: bad.format() },
+    }
+    let out: Vec<domain.ControllerSummary> = []
+    if list.items is .Some(items) {
+        for item in items {
+            let (ns, name, generation) = match item.metadata {
+                .Some(m) => {
+                    let ns_v = sanitize_capped(m.ns.clone() ?? "default", 63u64)
+                    let n_v = sanitize_capped(m.name.clone() ?? "", 253u64)
+                    let gen_v = clamp_nonneg_i64(m.generation, 0u64)
+                    (if ns_v.is_empty() { "default" } else { ns_v }, n_v, gen_v)
+                },
+                .None => ("default", "", 0u64),
+            }
+            if name.is_empty() {
+                continue
+            }
+            let (selector, has_exprs): (Vec<domain.LabelEntry>, bool) = match item.spec {
+                .Some(sp) => extract_selector(sp.selector.clone()),
+                .None => ([], false),
+            }
+            let (obs_gen, desired, ready, updated, unavailable, cond_msg) = match item.status {
+                .Some(st) => {
+                    let og = clamp_nonneg_i64(st.observed_generation, 0u64)
+                    let d = clamp_nonneg_i64(st.desired_number_scheduled, 0u64)
+                    let r = clamp_nonneg_i64(st.number_ready, 0u64)
+                    // Kubernetes omitempty omits updatedNumberScheduled when 0 updated pods exist.
+                    let u = clamp_nonneg_i64(st.updated_number_scheduled, 0u64)
+                    let un = clamp_nonneg_i64(st.number_unavailable, if d > r { d - r } else { 0u64 })
+                    let msg = ""
+                    if st.conditions is .Some(conds) {
+                        for c in conds {
+                            if (c.status.clone() ?? "") == "False" {
+                                let creason = sanitize_capped(c.reason.clone() ?? "", 64u64)
+                                if !creason.is_empty() && msg.is_empty() {
+                                    msg = creason
+                                }
+                            }
+                        }
+                    }
+                    (og, d, r, u, un, msg)
+                },
+                .None => (0u64, 0u64, 0u64, 0u64, 0u64, ""),
+            }
+            let stale_gen = generation > 0u64 && obs_gen < generation
+            let (status, is_unhealthy) = if stale_gen {
+                ("Progressing", false)
+            } else if desired == 0u64 {
+                ("ScaledToZero", false)
+            } else if ready < desired || unavailable > 0u64 {
+                ("Degraded", true)
+            } else if updated < desired {
+                ("Progressing", false)
+            } else {
+                ("Healthy", false)
+            }
+            out.push(domain.ControllerSummary {
+                kind: "DaemonSet",
+                prefix: "ds",
+                id: "$ns/$name",
+                ns,
+                name,
+                desired,
+                ready,
+                updated,
+                unavailable,
+                selector: move selector,
+                has_match_expressions: has_exprs,
+                status,
+                condition_message: cond_msg,
+                is_unhealthy,
+            })
+        }
+    }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    move out
+}
+
+pub fn decode_job_list(raw: [u8]) -> Vec<domain.ControllerSummary> fails { Error } {
+    let parsed = try std.json.decode_bytes<RawJobList>(raw)
+    let list = match move parsed {
+        .Ok(v) => move v,
+        .Err(bad) => fail Error.Decode { detail: bad.format() },
+    }
+    let out: Vec<domain.ControllerSummary> = []
+    if list.items is .Some(items) {
+        for item in items {
+            let (ns, name) = match item.metadata {
+                .Some(m) => {
+                    let ns_v = sanitize_capped(m.ns.clone() ?? "default", 63u64)
+                    let n_v = sanitize_capped(m.name.clone() ?? "", 253u64)
+                    (if ns_v.is_empty() { "default" } else { ns_v }, n_v)
+                },
+                .None => ("default", ""),
+            }
+            if name.is_empty() {
+                continue
+            }
+            let (has_completions, desired, suspended, selector, has_exprs): (bool, u64, bool, Vec<domain.LabelEntry>, bool) = match item.spec {
+                .Some(sp) => {
+                    if sp.completions is .Some(raw_c) && raw_c < 0i64 {
+                        fail Error.Decode { detail: "negative spec.completions on job '$ns/$name'" }
+                    }
+                    let (sel, exprs) = extract_selector(sp.selector.clone())
+                    let has_c = sp.completions is .Some(_)
+                    (has_c, clamp_nonneg_i64(sp.completions, 0u64), sp.suspend ?? false, move sel, exprs)
+                },
+                .None => (false, 0u64, false, [], false),
+            }
+            let (active, succeeded, failed, cond_failed, cond_complete, cond_suspended, cond_msg) = match item.status {
+                .Some(st) => {
+                    let act = clamp_nonneg_i64(st.active, 0u64)
+                    let suc = clamp_nonneg_i64(st.succeeded, 0u64)
+                    let fl = clamp_nonneg_i64(st.failed, 0u64)
+                    let cf = false
+                    let cc = false
+                    let cs = false
+                    let msg = ""
+                    if st.conditions is .Some(conds) {
+                        for c in conds {
+                            let ctype = c.cond_type.clone() ?? ""
+                            let cstat = c.status.clone() ?? ""
+                            // Only forward structured condition reason (never free-form message) so secrets never leak.
+                            let creason = sanitize_capped(c.reason.clone() ?? "", 64u64)
+                            if ctype == "Failed" && cstat == "True" {
+                                cf = true
+                                msg = if !creason.is_empty() { creason } else { "JobFailed" }
+                            } else if ctype == "Complete" && cstat == "True" {
+                                cc = true
+                            } else if ctype == "Suspended" && cstat == "True" {
+                                cs = true
+                            }
+                        }
+                    }
+                    (act, suc, fl, cf, cc, cs, msg)
+                },
+                .None => (0u64, 0u64, 0u64, false, false, false, ""),
+            }
+            // Only Failed=True is terminal; work-queue Jobs (null completions) require Complete=True.
+            let (status, is_unhealthy) = if cond_failed {
+                ("Failed", true)
+            } else if cond_complete || (has_completions && desired > 0u64 && succeeded >= desired && active == 0u64) {
+                ("Complete", false)
+            } else if cond_suspended || (suspended && active == 0u64) {
+                ("Suspended", false)
+            } else if failed > 0u64 {
+                ("Retrying", true)
+            } else {
+                ("Running", false)
+            }
+            let unavailable = if desired > succeeded { desired - succeeded } else { 0u64 }
+            out.push(domain.ControllerSummary {
+                kind: "Job",
+                prefix: "job",
+                id: "$ns/$name",
+                ns,
+                name,
+                desired,
+                ready: succeeded,
+                updated: succeeded,
+                unavailable,
+                active,
+                succeeded,
+                failed,
+                selector: move selector,
+                has_match_expressions: has_exprs,
+                status,
+                condition_message: cond_msg,
+                is_unhealthy,
+            })
+        }
+    }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    move out
+}
+
+pub fn list_statefulsets(ns: str) -> Vec<domain.ControllerSummary>
+    needs { Transport }
+    fails { Error }
+{
+    let path = if ns.is_empty() {
+        "/apis/apps/v1/statefulsets"
+    } else {
+        if !validate_dns_label(ns, 63u64) {
+            fail Error.Api { status: 400u16, message: "invalid namespace: '$ns'" }
+        }
+        "/apis/apps/v1/namespaces/$ns/statefulsets"
+    }
+    let resp = Transport.request(http.Method.Get, path)?
+    check_resource_status(resp, "statefulsets", ns)?
+    decode_statefulset_list(resp.body)?
+}
+
+pub fn list_daemonsets(ns: str) -> Vec<domain.ControllerSummary>
+    needs { Transport }
+    fails { Error }
+{
+    let path = if ns.is_empty() {
+        "/apis/apps/v1/daemonsets"
+    } else {
+        if !validate_dns_label(ns, 63u64) {
+            fail Error.Api { status: 400u16, message: "invalid namespace: '$ns'" }
+        }
+        "/apis/apps/v1/namespaces/$ns/daemonsets"
+    }
+    let resp = Transport.request(http.Method.Get, path)?
+    check_resource_status(resp, "daemonsets", ns)?
+    decode_daemonset_list(resp.body)?
+}
+
+pub fn list_jobs(ns: str) -> Vec<domain.ControllerSummary>
+    needs { Transport }
+    fails { Error }
+{
+    let path = if ns.is_empty() {
+        "/apis/batch/v1/jobs"
+    } else {
+        if !validate_dns_label(ns, 63u64) {
+            fail Error.Api { status: 400u16, message: "invalid namespace: '$ns'" }
+        }
+        "/apis/batch/v1/namespaces/$ns/jobs"
+    }
+    let resp = Transport.request(http.Method.Get, path)?
+    check_resource_status(resp, "jobs", ns)?
+    decode_job_list(resp.body)?
+}
+
+pub fn list_controllers(ns: str, kind_filter: str) -> (Vec<domain.ControllerSummary>, Vec<str>)
+    needs { Transport }
+    fails { Error }
+{
+    let norm = domain.ascii_lower_str(kind_filter.trim())
+    let want_all = norm.is_empty() || norm == "all"
+    let want_dep = want_all || norm == "deployment" || norm == "deployments" || norm == "deploy"
+    let want_sts = want_all || norm == "statefulset" || norm == "statefulsets" || norm == "sts"
+    let want_ds = want_all || norm == "daemonset" || norm == "daemonsets" || norm == "ds"
+    let want_job = want_all || norm == "job" || norm == "jobs"
+    if !want_dep && !want_sts && !want_ds && !want_job {
+        let safe = domain.sanitize_inline_text(kind_filter)
+        fail Error.Api {
+            status: 400u16,
+            message: "invalid controller kind '$safe' (expected all, deployment, statefulset, daemonset, or job)",
+        }
+    }
+    let out: Vec<domain.ControllerSummary> = []
+    let skipped: Vec<str> = []
+    if want_dep {
+        if !want_all {
+            for d in list_deployments(ns)? {
+                out.push(domain.deployment_to_controller(d))
+            }
+        } else {
+            match try list_deployments(ns) {
+                .Ok(ds) => for d in ds { out.push(domain.deployment_to_controller(d)) },
+                .Err(err) => match is_rbac_or_missing(err) {
+                    .Some(code) => skipped.push("Deployments (HTTP $code)"),
+                    .None => fail err,
+                },
+            }
+        }
+    }
+    if want_sts {
+        if !want_all {
+            for s in list_statefulsets(ns)? { out.push(s.clone()) }
+        } else {
+            match try list_statefulsets(ns) {
+                .Ok(ss) => for s in ss { out.push(s.clone()) },
+                .Err(err) => match is_rbac_or_missing(err) {
+                    .Some(code) => skipped.push("StatefulSets (HTTP $code)"),
+                    .None => fail err,
+                },
+            }
+        }
+    }
+    if want_ds {
+        if !want_all {
+            for d in list_daemonsets(ns)? { out.push(d.clone()) }
+        } else {
+            match try list_daemonsets(ns) {
+                .Ok(ds) => for d in ds { out.push(d.clone()) },
+                .Err(err) => match is_rbac_or_missing(err) {
+                    .Some(code) => skipped.push("DaemonSets (HTTP $code)"),
+                    .None => fail err,
+                },
+            }
+        }
+    }
+    if want_job {
+        if !want_all {
+            for j in list_jobs(ns)? { out.push(j.clone()) }
+        } else {
+            match try list_jobs(ns) {
+                .Ok(js) => for j in js { out.push(j.clone()) },
+                .Err(err) => match is_rbac_or_missing(err) {
+                    .Some(code) => skipped.push("Jobs (HTTP $code)"),
+                    .None => fail err,
+                },
+            }
+        }
+    }
+    out.sort_by { a, b =>
+        let kc = a.kind.cmp(b.kind)
+        if kc != std.Ordering.Equal { kc } else { a.id.cmp(b.id) }
+    }
+    (move out, move skipped)
+}

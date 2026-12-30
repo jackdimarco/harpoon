@@ -15,6 +15,7 @@ pub struct RuntimeEvent {
     pub last_seen: str,
     pub source: str,
     pub object_ref: str,
+    pub uid: str = "",
 }
 
 pub fn parse_event_severity(raw: str) -> EventSeverity {
@@ -381,4 +382,102 @@ pub fn diff_new_log_lines_with_gap(prev: [LogLine], next: [LogLine]) -> (Vec<Log
 pub fn diff_new_log_lines(prev: [LogLine], next: [LogLine]) -> Vec<LogLine> {
     let (lines, _) = diff_new_log_lines_with_gap(prev, next)
     move lines
+}
+
+pub fn event_identity_key(ev: RuntimeEvent) -> str {
+    if !ev.uid.is_empty() {
+        return "uid\x1f${ev.uid}"
+    }
+    let sev = if ev.severity == EventSeverity.Warning { "W" } else { "N" }
+    "$sev\x1f${ev.object_ref}\x1f${ev.reason}\x1f${ev.source}\x1f${ev.message}"
+}
+
+pub fn is_event_newer(prev_count: u64, prev_ts: str, ev: RuntimeEvent) -> bool {
+    if ev.count > prev_count {
+        return true
+    }
+    if ev.last_seen != prev_ts && compare_timestamps_desc(ev.last_seen, prev_ts) == std.Ordering.Less {
+        return true
+    }
+    false
+}
+
+pub fn seed_event_watermarks(
+    mut seen_count: Map<str, u64>,
+    mut seen_ts: Map<str, str>,
+    events: [RuntimeEvent],
+) {
+    for e in events {
+        let k = event_identity_key(e)
+        match seen_count.lookup(k) {
+            .Some(pc) => {
+                let pts = seen_ts.lookup(k) ?? ""
+                let nc = if e.count > pc { e.count } else { pc }
+                let nts = if compare_timestamps_desc(e.last_seen, pts) == std.Ordering.Less {
+                    e.last_seen.clone()
+                } else {
+                    pts
+                }
+                seen_count.insert(k.clone(), nc)
+                seen_ts.insert(k, nts)
+            },
+            .None => {
+                seen_count.insert(k.clone(), e.count)
+                seen_ts.insert(k, e.last_seen.clone())
+            },
+        }
+    }
+}
+
+pub fn advance_event_watermarks(
+    mut seen_count: Map<str, u64>,
+    mut seen_ts: Map<str, str>,
+    next: [RuntimeEvent],
+) -> Vec<RuntimeEvent> {
+    let out: Vec<RuntimeEvent> = []
+    for e in next {
+        let k = event_identity_key(e)
+        let emit = match seen_count.lookup(k) {
+            .None => {
+                seen_count.insert(k.clone(), e.count)
+                seen_ts.insert(k, e.last_seen.clone())
+                true
+            },
+            .Some(pc) => {
+                let pts = seen_ts.lookup(k) ?? ""
+                if is_event_newer(pc, pts, e) {
+                    let nc = if e.count > pc { e.count } else { pc }
+                    let nts = if compare_timestamps_desc(e.last_seen, pts) == std.Ordering.Less {
+                        e.last_seen.clone()
+                    } else {
+                        pts
+                    }
+                    seen_count.insert(k.clone(), nc)
+                    seen_ts.insert(k, nts)
+                    true
+                } else {
+                    false
+                }
+            },
+        }
+        if emit {
+            out.push(e.clone())
+        }
+    }
+    out.sort_by { a, b =>
+        let ts_cmp = compare_timestamps_desc(b.last_seen, a.last_seen)
+        if ts_cmp != std.Ordering.Equal {
+            ts_cmp
+        } else {
+            a.object_ref.cmp(b.object_ref)
+        }
+    }
+    move out
+}
+
+pub fn diff_new_events(prev: [RuntimeEvent], next: [RuntimeEvent]) -> Vec<RuntimeEvent> {
+    let seen_count: Map<str, u64> = std.Map.new()
+    let seen_ts: Map<str, str> = std.Map.new()
+    seed_event_watermarks(mut seen_count, mut seen_ts, prev)
+    advance_event_watermarks(mut seen_count, mut seen_ts, next)
 }

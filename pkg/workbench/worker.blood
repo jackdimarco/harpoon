@@ -14,6 +14,7 @@ pub enum VerifyTargetKind {
     KubePod,
     KubeService,
     KubeDeployment,
+    KubeController,
 }
 
 pub struct RefreshSnapshot {
@@ -22,6 +23,7 @@ pub struct RefreshSnapshot {
     pub workloads: Vec<domain.Workload>,
     pub kube_services: Vec<domain.ServiceSummary>,
     pub kube_deployments: Vec<domain.DeploymentSummary>,
+    pub kube_controllers: Vec<domain.ControllerSummary>,
     pub kube_resources_error: str,
     pub topology: Option<domain.TopologyGraph>,
     pub contexts_loaded: bool,
@@ -373,7 +375,7 @@ priv fn fetch_topology_sync(provider: ProviderKind, kube_namespace: str) -> Opti
 priv fn fetch_kube_resources_for_workloads(
     ns: str,
     workloads: [domain.Workload],
-) -> (Vec<domain.ServiceSummary>, Vec<domain.DeploymentSummary>, str)
+) -> (Vec<domain.ServiceSummary>, Vec<domain.DeploymentSummary>, Vec<domain.ControllerSummary>, str)
     needs { kube.Transport }
 {
     let err_parts: Vec<str> = []
@@ -405,8 +407,33 @@ priv fn fetch_kube_resources_for_workloads(
             []
         },
     }
+    let controllers: Vec<domain.ControllerSummary> = []
+    match try kube.list_statefulsets(ns) {
+        .Ok(ss) => for s in ss { controllers.push(s.clone()) },
+        .Err(err) => match err {
+            .Api { status: 404u16, .. } => (),
+            .NotFound { .. } => (),
+            _ => err_parts.push("statefulsets: ${format_kube_err(err)}"),
+        },
+    }
+    match try kube.list_daemonsets(ns) {
+        .Ok(ds) => for d in ds { controllers.push(d.clone()) },
+        .Err(err) => match err {
+            .Api { status: 404u16, .. } => (),
+            .NotFound { .. } => (),
+            _ => err_parts.push("daemonsets: ${format_kube_err(err)}"),
+        },
+    }
+    match try kube.list_jobs(ns) {
+        .Ok(js) => for j in js { controllers.push(j.clone()) },
+        .Err(err) => match err {
+            .Api { status: 404u16, .. } => (),
+            .NotFound { .. } => (),
+            _ => err_parts.push("jobs: ${format_kube_err(err)}"),
+        },
+    }
     let err_summary = std.text.join(err_parts, "; ")
-    (move services, move deployments, err_summary)
+    (move services, move deployments, move controllers, err_summary)
 }
 
 pub fn verify_target_once(
@@ -493,6 +520,55 @@ pub fn verify_target_once(
                 .Err(err) => (false, "Verify failed: ${format_kube_err(err)}"),
             }
         },
+        .KubeController => {
+            let (kind_key, rest) = if target_id.starts_with("sts/") {
+                ("statefulset", target_id[4..target_id.len()].clone())
+            } else if target_id.starts_with("ds/") {
+                ("daemonset", target_id[3..target_id.len()].clone())
+            } else if target_id.starts_with("job/") {
+                ("job", target_id[4..target_id.len()].clone())
+            } else {
+                return (false, "Verify failed: invalid controller target '$target_id'")
+            }
+            let (ns, _) = match try kube.parse_pod_ref(rest) {
+                .Ok(p) => p,
+                .Err(err) => return (false, "Verify failed: ${format_kube_err(err)}"),
+            }
+            let scope_ns = if !kube_namespace.is_empty() { kube_namespace } else { ns }
+            match try kube.list_controllers(scope_ns, kind_key) {
+                .Ok((ctrls, _)) => {
+                    for c in ctrls {
+                        if c.id == rest {
+                            let ok = if c.kind == "Job" {
+                                !c.is_unhealthy && c.status == "Complete"
+                            } else {
+                                !c.is_unhealthy
+                                    && c.status != "Progressing"
+                                    && c.ready >= c.desired
+                                    && c.updated >= c.desired
+                            }
+                            if ok {
+                                let msg = if c.kind == "Job" {
+                                    "Job $target_id settled (${c.succeeded}/${c.desired} succeeded, Complete)"
+                                } else {
+                                    "${c.kind} $target_id settled (${c.ready}/${c.desired} ready, ${c.status})"
+                                }
+                                return (true, msg)
+                            }
+                            let detail = if !c.condition_message.is_empty() { " (${c.condition_message})" } else { "" }
+                            let msg = if c.kind == "Job" {
+                                "Job $target_id unsettled: ${c.status} ${c.succeeded}/${c.desired} succeeded, ${c.failed} failed$detail"
+                            } else {
+                                "${c.kind} $target_id unsettled: ${c.status} ${c.ready}/${c.desired} ready$detail"
+                            }
+                            return (false, msg)
+                        }
+                    }
+                    (false, "Controller $target_id not found")
+                },
+                .Err(err) => (false, "Verify failed: ${format_kube_err(err)}"),
+            }
+        },
     }
 }
 
@@ -572,6 +648,7 @@ priv fn build_refresh_snapshot(
                 workloads: [],
                 kube_services: [],
                 kube_deployments: [],
+                kube_controllers: [],
                 kube_resources_error: "",
                 topology: .None,
                 contexts_loaded,
@@ -643,10 +720,10 @@ priv fn build_refresh_snapshot(
         chosen_running,
         want_prev,
     )
-    let (kube_services, kube_deployments, kube_resources_error): (Vec<domain.ServiceSummary>, Vec<domain.DeploymentSummary>, str) = if provider == ProviderKind.Kubernetes {
+    let (kube_services, kube_deployments, kube_controllers, kube_resources_error): (Vec<domain.ServiceSummary>, Vec<domain.DeploymentSummary>, Vec<domain.ControllerSummary>, str) = if provider == ProviderKind.Kubernetes {
         fetch_kube_resources_for_workloads(kube_namespace, workloads)
     } else {
-        ([], [], "")
+        ([], [], [], "")
     }
     let topology: Option<domain.TopologyGraph> = if need_topology { fetch_topology_sync(provider, kube_namespace) } else { .None }
 
@@ -656,6 +733,7 @@ priv fn build_refresh_snapshot(
         workloads: move workloads,
         kube_services: move kube_services,
         kube_deployments: move kube_deployments,
+        kube_controllers: move kube_controllers,
         kube_resources_error,
         topology: move topology,
         contexts_loaded,

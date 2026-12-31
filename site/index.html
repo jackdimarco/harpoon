@@ -1,0 +1,389 @@
+<!doctype html>
+<html lang="en" data-theme="obsidian">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Harpoon</title>
+    <meta name="description" content="Inspect containers, trace cluster failures, and verify fixes in a native GPU app, CLI, or read-only MCP server.">
+    <meta property="og:title" content="Harpoon">
+    <meta property="og:description" content="Docker and Kubernetes diagnostics for your desktop, terminal, and coding agent.">
+    <meta property="og:image" content="https://raw.githubusercontent.com/jackdimarco/harpoon/main/site/assets/social/open-graph.png">
+    <meta property="og:type" content="website">
+    <meta property="og:image:width" content="1200">
+    <meta property="og:image:height" content="630">
+    <meta property="og:image:alt" content="Harpoon, native diagnostics for Docker and Kubernetes">
+    <meta name="twitter:card" content="summary_large_image">
+    <link rel="icon" href="assets/web/favicon.ico" sizes="any">
+    <link rel="icon" href="assets/web/favicon.svg" type="image/svg+xml">
+    <link rel="apple-touch-icon" href="assets/web/apple-touch-icon.png">
+    <link rel="preload" href="assets/fonts/SpaceGrotesk-SemiBold.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="assets/fonts/SpaceGrotesk-Regular.woff2" as="font" type="font/woff2" crossorigin>
+    <script>try{if(localStorage.getItem("harpoon-theme")==="bone")document.documentElement.dataset.theme="bone"}catch{}</script>
+    <link rel="stylesheet" href="styles.css">
+    <link rel="stylesheet" href="home.css">
+    <script defer src="app.js"></script>
+    <script defer src="showcase.js"></script>
+    <script defer src="canvases.js" fetchpriority="low"></script>
+</head>
+<body id="top">
+    <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+        <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
+        <symbol id="external" viewBox="0 0 24 24"><path d="M5 19 19 5M7 5h12v12"/></symbol>
+        <symbol id="expand" viewBox="0 0 24 24"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></symbol>
+        <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v10a1 1 0 0 0 1 1h1"/></symbol>
+        <symbol id="contrast" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path fill="currentColor" d="M12 3a9 9 0 0 0 0 18Z"/></symbol>
+    </svg>
+    <a class="skip" href="#headline">Skip to content</a>
+    <header class="wrap">
+        <a class="logo" href="#top" aria-label="Harpoon home">
+            <img class="dark" src="assets/logos/bare-horizontal-on-dark.svg" alt="Harpoon">
+            <img class="light" src="assets/logos/bare-horizontal-on-light.svg" alt="Harpoon">
+        </a>
+        <nav class="site-nav" aria-label="Main">
+            <a href="docs/"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 6C9 4 6 4 2 5v14c4-1 7-1 10 1 3-2 6-2 10-1V5c-4-1-7-1-10 1Zm0 0v14"/></svg>Docs</a>
+            <button id="theme" aria-keyshortcuts="Alt+m" aria-label="Switch to Bone" title="Switch theme (Alt+M)">
+                <svg aria-hidden="true"><use href="#contrast"/></svg>
+            </button>
+        </nav>
+    </header>
+    <main>
+        <section class="hero" aria-labelledby="headline">
+            <canvas data-scene="currents" aria-hidden="true"></canvas>
+            <div class="pitch wrap">
+                <h1 id="headline">Native diagnostics for <span>Docker &amp; Kubernetes.</span></h1>
+                <p>Inspect containers, trace cluster failures, and verify fixes in a native GPU app, CLI, or read&#8209;only MCP server.</p>
+                <div class="actions">
+                    <a class="download" href="https://github.com/jackdimarco/harpoon/releases/latest"><svg aria-hidden="true"><use href="#download"/></svg> Download Harpoon</a>
+                    <a class="github" href="https://github.com/jackdimarco/harpoon">GitHub <svg aria-hidden="true"><use href="#external"/></svg></a>
+                </div>
+                <div class="platforms">macOS Apple Silicon &amp; Linux x86_64</div>
+                <a class="start-link" href="docs/">Getting started <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 10h15m-6-6 6 6-6 6"/></svg></a>
+            </div>
+        </section>
+
+        <section class="features wrap" aria-label="Harpoon features">
+            <article>
+                <canvas data-scene="draft" role="img" aria-label="Harpoon, the red skiff, uses 14.15 MiB on disk and 170 MiB of memory. Podman Desktop, the cargo ship, uses 448.41 MiB on disk and 898 MiB of memory."></canvas>
+                <h2>Skip Electron</h2>
+                <p class="stat"><strong>96.8%</strong> less disk space</p>
+                <p>The Linux install takes <span>14.15 MiB</span> for Harpoon and <span>448.41 MiB</span> for Podman Desktop.</p>
+            </article>
+            <article>
+                <canvas data-scene="sonar" role="img" aria-label="One sonar sweep represents listing 500 pods. Median time was 7.13 ms for Harpoon and 59.84 ms for kubectl."></canvas>
+                <h2>Built in <a href="https://blood-lang.org/">Blood</a></h2>
+                <p class="stat"><strong>7.13 ms</strong> to list 500 pods</p>
+                <p>On a local mock API, kubectl took <span>59.84 ms</span> to list the same pods. Harpoon returned less JSON.</p>
+            </article>
+            <article>
+                <canvas data-scene="cargo" role="img" aria-label="For the same Compose failure, four raw API calls returned 14,292 tokens. One read-only MCP tool call returned 1,256 tokens."></canvas>
+                <h2>Read-only MCP</h2>
+                <p class="stat"><strong>91.2%</strong> fewer output tokens</p>
+                <p>For a failing Compose worker, Harpoon returned <span>1,256 tokens</span>. The raw Docker responses used 14,292.</p>
+            </article>
+            <article>
+                <canvas data-scene="beacon" role="img" aria-label="Explain links a refused connection to an unhealthy API. After a manual fix, verify checks the health of the containers in the stack."></canvas>
+                <h2>Explain &amp; verify</h2>
+                <p class="stat"><strong>1 call</strong> to identify a failing peer</p>
+                <p><code>explain</code> matched a refused connection to an unhealthy API. After a repair, <code>verify</code> checked the stack.</p>
+            </article>
+        </section>
+
+        <section id="workstation" class="wrap">
+            <div class="section-head">
+                <h2>Using Harpoon</h2>
+                <div class="interfaces" role="radiogroup" aria-label="Interface">
+                    <label><input type="radio" name="interface" value="desktop" checked>Desktop</label>
+                    <label><input type="radio" name="interface" value="cli">CLI</label>
+                    <label><input type="radio" name="interface" value="mcp">Agent (MCP)</label>
+                </div>
+            </div>
+            <div role="tablist" aria-label="Workstation tasks">
+                <button role="tab" id="tab-crash" aria-controls="crash" aria-selected="true">Explain failure</button>
+                <button role="tab" id="tab-topology" aria-controls="topology" aria-selected="false" tabindex="-1">Kubernetes topology</button>
+                <button role="tab" id="tab-logs" aria-controls="logs" aria-selected="false" tabindex="-1">Filter logs</button>
+            </div>
+            <div id="crash" role="tabpanel" aria-labelledby="tab-crash">
+                <figure data-interface="desktop">
+                    <noscript><a class="frame" href="assets/screens/explain-docker.png"><img src="assets/screens/explain-docker.png" width="2560" height="1640" loading="lazy" alt="Harpoon shows shop-api-1 as unhealthy with HTTP 503 evidence"></a></noscript>
+                    <button class="frame" data-focus="0.42" aria-label="Enlarge explain crash screenshot">
+                        <img data-src="assets/screens/explain-docker.png" width="2560" height="1640" decoding="async" alt="Harpoon shows shop-api-1 as unhealthy with HTTP 503 evidence">
+                        <svg aria-hidden="true"><use href="#expand"/></svg>
+                    </button>
+                    <figcaption>
+                        <ol>
+                            <li>Select an unhealthy container in the Docker list.</li>
+                            <li>Press <kbd>x</kbd> to explain the failure. The last of four failed checks returned HTTP 503.</li>
+                            <li>After fixing the service, press <kbd>v</kbd> to verify that it recovered.</li>
+                        </ol>
+                    </figcaption>
+                </figure>
+                <div class="example" data-interface="cli" hidden>
+                    <div class="run" data-copy="Copy CLI command"><code>./harpoon explain</code></div>
+                    <div class="transcript">
+                        <p>Harpoon checks Docker and explains the most severe issue it finds.</p>
+                        <h3>Example output</h3>
+                        <pre>Source:     /workspace/shop/compose.yaml (service: api)
+
+Root-Cause Findings (1):
+  [HIGH:DOCKER_HEALTHCHECK_FAILING] Healthcheck failing for shop-api-1 (<mark>4 consecutive failures</mark>)
+    evidence: exit 22: curl: (22) The requested URL returned error: <mark>503 Service Unavailable</mark>
+    next:     Fix the failing health endpoint or upstream dependency blocking readiness</pre>
+                    </div>
+                </div>
+                <div class="example" data-interface="mcp" hidden>
+                    <div class="run" data-copy="Copy question"><code>Which Docker workload needs attention first, and why?</code></div>
+                    <div class="answer">
+                        <p>Harpoon tool <code>explain_failure</code></p>
+                        <h3>Example answer</h3>
+                        <p><code>shop-api-1</code> failed four health checks in a row. The latest returned <mark>503 Service Unavailable</mark>. Check the endpoint and its upstream dependencies.</p>
+                    </div>
+                    <details class="exchange">
+                        <summary>View tool call and result</summary>
+                        <div class="transcript">
+                            <p>Tool call · parameters</p>
+                            <pre>{
+  "name": "explain_failure",
+  "arguments": {}
+}</pre>
+                            <p>Tool result · excerpt</p>
+                            <pre>{
+  "findings": [
+    {
+      "code": "DOCKER_HEALTHCHECK_FAILING",
+      "confidence": "High",
+      "title": "Healthcheck failing for shop-api-1 (4 consecutive failures)",
+      "evidence": "exit 22: curl: (22) The requested URL returned error: 503 Service Unavailable",
+      "next_step": "Fix the failing health endpoint or upstream dependency blocking readiness"
+    }
+  ]
+}</pre>
+                        </div>
+                    </details>
+                </div>
+            </div>
+            <div id="topology" role="tabpanel" aria-labelledby="tab-topology" hidden>
+                <figure data-interface="desktop">
+                    <button class="frame" data-focus="0.59" aria-label="Enlarge kubernetes topology screenshot">
+                        <img data-src="assets/screens/topology-k8s.png" width="2560" height="1640" decoding="async" alt="Kubernetes dependency graph linking broken Services and Deployments to failing pods">
+                        <svg aria-hidden="true"><use href="#expand"/></svg>
+                    </button>
+                    <figcaption>
+                        <ol>
+                            <li>Select Kubernetes and press <kbd>t</kbd> to open the topology map.</li>
+                            <li>Select a Service alert to see why traffic cannot reach its pods.</li>
+                            <li>Look for pod failures such as <code>OOMKilled</code> or <code>ImagePullBackOff</code>.</li>
+                        </ol>
+                    </figcaption>
+                </figure>
+                <div class="example" data-interface="cli" hidden>
+                    <div class="run" data-copy="Copy CLI command"><code>./harpoon --k8s topology</code></div>
+                    <div class="transcript">
+                        <p>Check Services and their endpoints in your current Kubernetes context.</p>
+                        <h3>Example output</h3>
+                        <pre>Broken Services (2):
+  [BROKEN] payments/fraud-scoring (ClusterIP): <mark>selector matches 0 pods</mark> (0 endpoints)
+  [BROKEN] production/checkout-api (ClusterIP): <mark>0/1 endpoints ready</mark> (EndpointSlice)</pre>
+                    </div>
+                </div>
+                <div class="example" data-interface="mcp" hidden>
+                    <div class="run" data-copy="Copy question"><code>Which Kubernetes Services have no ready endpoints?</code></div>
+                    <div class="answer">
+                        <p>Harpoon tool <code>get_topology</code></p>
+                        <h3>Example answer</h3>
+                        <p>The selector for <code>payments/fraud-scoring</code> matches <mark>no pods</mark>. The one endpoint for <code>production/checkout-api</code> is <mark>not ready</mark>.</p>
+                    </div>
+                    <details class="exchange">
+                        <summary>View tool call and result</summary>
+                        <div class="transcript">
+                            <p>Tool call · parameters</p>
+                            <pre>{
+  "name": "get_topology",
+  "arguments": {}
+}</pre>
+                            <p>Tool result · excerpt</p>
+                            <pre>{
+  "broken_services": [
+    {
+      "id": "payments/fraud-scoring",
+      "issue_summary": "selector matches 0 pods (0 endpoints)"
+    },
+    {
+      "id": "production/checkout-api",
+      "issue_summary": "0/1 endpoints ready (EndpointSlice)"
+    }
+  ]
+}</pre>
+                        </div>
+                    </details>
+                </div>
+            </div>
+            <div id="logs" role="tabpanel" aria-labelledby="tab-logs" hidden>
+                <figure data-interface="desktop">
+                    <button class="frame" data-focus="0.42" aria-label="Enlarge live log grep screenshot">
+                        <img data-src="assets/screens/logs-grep-docker.png" width="2560" height="1640" decoding="async" alt="Logs for shop-api-1 with two database errors highlighted">
+                        <svg aria-hidden="true"><use href="#expand"/></svg>
+                    </button>
+                    <figcaption>
+                        <ol>
+                            <li>Select a container and open the Logs tab.</li>
+                            <li>Press <kbd>e</kbd> to show only errors or <kbd>g</kbd> to search for a message.</li>
+                            <li>Press <kbd>f</kbd> to follow new lines as they arrive.</li>
+                        </ol>
+                    </figcaption>
+                </figure>
+                <div class="example" data-interface="cli" hidden>
+                    <div class="run" data-copy="Copy CLI command"><code>./harpoon logs --stack shop --errors</code></div>
+                    <div class="transcript">
+                        <p>Use <code>./harpoon ps</code> to find your Compose project name, then replace <code>shop</code> with it.</p>
+                        <h3>Example output</h3>
+                        <pre>[worker] [ERR] 2026-12-29T18:00:05.118Z ERROR dial tcp 172.22.0.5:8080: connect: <mark>connection refused</mark>
+[worker] [ERR] 2026-12-29T18:00:05.120Z FATAL unrecoverable startup failure (exit code 1)
+[api] [ERR] 2026-12-29T18:00:12.405Z ERROR <mark>db pool exhausted</mark>: max_conns=10 waited=5000ms
+[api] [ERR] 2026-12-29T18:00:15.002Z ERROR GET /healthz <mark>503 database ping failed</mark></pre>
+                    </div>
+                </div>
+                <div class="example" data-interface="mcp" hidden>
+                    <div class="run" data-copy="Copy question"><code>Show me the recent errors across the shop Compose project.</code></div>
+                    <div class="answer">
+                        <p>Harpoon tool <code>tail_stack_logs</code> · Replace <code>shop</code> with your project name.</p>
+                        <h3>Example answer</h3>
+                        <p>The worker exited during startup. The API then reported an <mark>exhausted database connection pool</mark> and returned HTTP 503 when its database check failed.</p>
+                    </div>
+                    <details class="exchange">
+                        <summary>View tool call and result</summary>
+                        <div class="transcript">
+                            <p>Tool call · parameters</p>
+                            <pre>{
+  "name": "tail_stack_logs",
+  "arguments": {
+    "stack": "shop",
+    "only_errors": true
+  }
+}</pre>
+                            <p>Tool result · excerpt</p>
+                            <pre>{
+  "target": "stack/shop",
+  "lines": [
+    {
+      "source": "worker",
+      "text": "FATAL unrecoverable startup failure (exit code 1)"
+    },
+    {
+      "source": "api",
+      "text": "ERROR db pool exhausted: max_conns=10 waited=5000ms"
+    },
+    {
+      "source": "api",
+      "text": "ERROR GET /healthz 503 database ping failed"
+    }
+  ]
+}</pre>
+                        </div>
+                    </details>
+                </div>
+            </div>
+        </section>
+
+        <section id="benchmarks" class="wrap">
+            <div class="section-head">
+                <h2>Benchmarks</h2>
+            </div>
+            <div class="highlights">
+                <p><strong>14.15 <small>MiB</small></strong> Linux install size</p>
+                <p><strong>1,256</strong> output tokens for a Compose failure</p>
+                <p><strong>4.20 <small>ms</small></strong> to list pods on kind with a warm proxy</p>
+                <p><strong>57.7 <small>ms</small></strong> to diagnose 10,000 simulated pods</p>
+            </div>
+            <div class="charts">
+                <article>
+                    <h3>Pod listing speed</h3>
+                    <p>Summaries vs full JSON · median ms, lower is better · each row scaled to kubectl</p>
+                    <div class="legend"><span>Harpoon</span><span>kubectl</span></div>
+                    <dl>
+                        <div style="--max:24.82"><dt>50 pods (local mock)</dt><dd style="--value:3.03">3.03</dd><dd>24.82</dd></div>
+                        <div style="--max:59.84"><dt>500 pods (local mock)</dt><dd style="--value:7.13">7.13</dd><dd>59.84</dd></div>
+                        <div style="--max:212.57"><dt>2,500 pods (local mock)</dt><dd style="--value:31.11">31.11</dd><dd>212.57</dd></div>
+                        <div style="--max:390.12"><dt>5,000 pods (local mock)</dt><dd style="--value:87.73">87.73</dd><dd>390.12</dd></div>
+                        <div style="--max:30.29"><dt>Live kind cluster (warm proxy)</dt><dd style="--value:4.20">4.20</dd><dd>30.29</dd></div>
+                    </dl>
+                </article>
+                <article>
+                    <h3>Coding agent token usage</h3>
+                    <p>Tool output and definitions · o200k_base tokens · lower is better</p>
+                    <div class="legend"><span>Harpoon MCP</span><span>Baseline</span></div>
+                    <dl style="--max:14292">
+                        <div><dt>Compose stack crash</dt><dd style="--value:1256">1,256</dd><dd style="--value:14292">14,292</dd></div>
+                        <div><dt>30-pod cluster triage</dt><dd style="--value:2476">2,476</dd><dd style="--value:12592">12,592</dd></div>
+                        <div><dt>Noisy pod (200 log lines)</dt><dd style="--value:2170">2,170</dd><dd style="--value:8917">8,917</dd></div>
+                        <div><dt>MCP tool definitions</dt><dd style="--value:2817">2,817</dd><dd style="--value:5340">5,340</dd></div>
+                    </dl>
+                    <p class="baseline">The first three rows compare tool output with raw API data. The last compares 15 Harpoon tools with 23 in mcp-server-kubernetes.</p>
+                </article>
+                <article>
+                    <h3>Desktop app footprint</h3>
+                    <p>Linux x86_64 · MiB · lower is better</p>
+                    <h4>Install size on disk (extracted MiB)</h4>
+                    <dl class="single" style="--max:448.41">
+                        <div class="native"><dt>Harpoon</dt><dd style="--value:14.15">14.15</dd></div>
+                        <div><dt>Headlamp</dt><dd style="--value:441.09">441.09</dd></div>
+                        <div><dt>Podman Desktop</dt><dd style="--value:448.41">448.41</dd></div>
+                    </dl>
+                    <h4>Running memory (WSLg PSS, MiB)</h4>
+                    <dl class="single" style="--max:897.96">
+                        <div class="native"><dt>Harpoon · Docker</dt><dd style="--value:170.11">170.11</dd></div>
+                        <div class="native"><dt>Harpoon · K8s + proxy</dt><dd style="--value:215.90">215.90</dd></div>
+                        <div><dt>Headlamp</dt><dd style="--value:470.17">470.17</dd></div>
+                        <div><dt>Podman Desktop</dt><dd style="--value:897.96">897.96</dd></div>
+                    </dl>
+                </article>
+                <article>
+                    <h3>Cluster scale &amp; endurance</h3>
+                    <p>Persistent MCP server · local mock · median ms · lower is better</p>
+                    <h4>Health checks across 7 Kubernetes API collections</h4>
+                    <dl class="single" style="--max:57.74">
+                        <div class="native"><dt>500 pods · 101 Services</dt><dd style="--value:5.40">5.40</dd></div>
+                        <div class="native"><dt>2,500 pods · 501 Services</dt><dd style="--value:15.33">15.33</dd></div>
+                        <div class="native"><dt>5,000 pods · 1,001 Services</dt><dd style="--value:28.96">28.96</dd></div>
+                        <div class="native"><dt>10,000 pods · 2,001 Services</dt><dd style="--value:57.74">57.74</dd></div>
+                    </dl>
+                    <div class="endurance">
+                        <h4>3,000 consecutive MCP calls</h4>
+                        <p>0 errors · 2.24 ms median · 5 open FDs before and after</p>
+                        <p>11.75 MiB peak RAM · 0.133% idle CPU</p>
+                    </div>
+                </article>
+            </div>
+            <details>
+                <summary>Benchmark methodology</summary>
+                <div class="notes">
+                    <p><b>Test machine.</b> Harpoon v0.2 on a Ryzen 7 9800X3D, Ubuntu 24.04 on WSL2. Timings are medians.</p>
+                    <p><b>Pod lists.</b> Each tool returned the same pod count over 20–30 paired runs. Harpoon returned less JSON.</p>
+                    <p><b>Live cluster.</b> The kind test excludes proxy startup. In a separate cold-start triage test, Harpoon took 78.75 ms versus 72.82 ms for kubectl.</p>
+                    <p><b>Agent tokens.</b> Local fixtures exclude prompts and replies. For a known worker, one MCP call made six Docker requests. A separate test against filtered CLI output saved 5.4% including tool definitions.</p>
+                    <p><b>Desktop.</b> Disk totals exclude system libraries. Memory is one idle process-tree PSS snapshot per app on WSLg. Harpoon used software rendering.</p>
+                    <p><b>Scale.</b> A local server replayed Kubernetes responses over 7–15 runs, excluding API server, TLS and etcd costs. Endurance used 50 pods.</p>
+                </div>
+            </details>
+        </section>
+    </main>
+
+    <footer id="seabed">
+        <canvas data-scene="seabed" aria-hidden="true"></canvas>
+        <nav class="wrap" aria-label="Footer">
+            <a href="https://github.com/jackdimarco/harpoon/blob/main/LICENSE">MIT</a>
+            <span aria-hidden="true"></span>
+            <a href="https://blood-lang.org/">Written in Blood</a>
+            <span aria-hidden="true"></span>
+            <a href="https://github.com/jackdimarco/harpoon">GitHub</a>
+            <span aria-hidden="true"></span>
+            <a href="#benchmarks">Benchmarks</a>
+            <span aria-hidden="true"></span>
+            <a href="docs/">Docs</a>
+        </nav>
+    </footer>
+    <dialog aria-label="Workstation screenshot">
+        <button aria-label="Close screenshot" autofocus>×</button>
+        <div class="pan"><div class="screen"><img width="2560" height="1640" alt=""></div></div>
+    </dialog>
+</body>
+</html>

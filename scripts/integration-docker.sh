@@ -160,16 +160,18 @@ proc.wait(timeout=5)
 print("ok: live Docker MCP confidentiality verified across 4 tools")
 PY
 
-echo "==> Testing harpoon verify (healthy settle, unhealthy fail, and live unhealthy -> settled transition)"
+expect_unsettled() {
+  local output rc=0
+  output="$("$BIN" verify "$@" 2>&1)" || rc=$?
+  if [ "$rc" -ne 1 ] || ! grep -q '\[UNSETTLED\]' <<< "$output"; then
+    echo "error: expected verify $* to stay unsettled, got rc=$rc: $output" >&2
+    exit 1
+  fi
+}
+
+echo "==> Testing healthy and unhealthy containers and recovery"
 "$BIN" verify "$GOOD_ID" --timeout 10
-set +e
-BAD_VERIFY_OUT="$("$BIN" verify "$API_ID" --timeout 2 2>&1)"
-BAD_VERIFY_RC=$?
-set -e
-if [ "$BAD_VERIFY_RC" -ne 1 ] || ! printf '%s' "$BAD_VERIFY_OUT" | grep -q "\[UNSETTLED\]"; then
-  echo "error: expected bad-api verify to exit 1 with [UNSETTLED], got rc=$BAD_VERIFY_RC: $BAD_VERIFY_OUT" >&2
-  exit 1
-fi
+expect_unsettled "$API_ID" --timeout 2
 
 "$BIN" verify "$API_ID" --timeout 20 > "$TMP_DIR/verify_live.out" &
 V_PID=$!
@@ -178,6 +180,10 @@ docker exec "$API_ID" touch /tmp/healthy
 wait "$V_PID"
 cat "$TMP_DIR/verify_live.out"
 grep -q "\[SETTLED\]" "$TMP_DIR/verify_live.out"
+
+echo "==> Checking the crash loop between restarts, alone and with healthy peers"
+expect_unsettled "$WORKER_ID" --timeout 4
+expect_unsettled --stack "$PROJECT" --timeout 4
 
 echo "==> Live ABBA head-to-head receipt: harpoon vs official docker CLI"
 python3 - "$BIN" "$WORKER_ID" "$API_ID" << 'PY'
@@ -237,4 +243,11 @@ abba(
     [["docker", "inspect", worker_id, api_id], ["docker", "logs", "--tail", "200", worker_id], ["docker", "logs", "--tail", "200", api_id]],
 )
 PY
+echo "==> Checking stopped services and successful Compose one-off jobs"
+docker stop -t 1 "$WORKER_ID" >/dev/null
+expect_unsettled --stack "$PROJECT" --timeout 3
+docker rm "$WORKER_ID" >/dev/null
+API_IP="$API_IP" docker compose -p "$PROJECT" -f "$TMP_DIR/compose.yaml" run --no-deps -T good-web true
+"$BIN" verify --stack "$PROJECT" --timeout 5 | tee "$TMP_DIR/verify_stack.out"
+grep -q '1 completed one-off' "$TMP_DIR/verify_stack.out"
 echo "ok: live Docker Compose integration suite passed"

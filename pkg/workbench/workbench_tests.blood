@@ -785,6 +785,18 @@ test "GUI opens cleanly when Docker transport is unavailable and can switch to K
     }
 }
 
+test "desktop Docker verification waits for a stable run and resets after a failed poll" {
+    provide { docker.Transport.Sim, kube.Transport.Sim } {
+        let window = docker.StabilityWindow {}
+        assert !verify_target_once(.DockerContainer, "shop-web-1", "", mut window, 0u64).0
+        assert !verify_target_once(.DockerContainer, "shop-api-1", "", mut window, 1000u64).0
+        assert !verify_target_once(.DockerContainer, "shop-web-1", "", mut window, 2000u64).0
+        assert verify_target_once(.DockerContainer, "shop-web-1", "", mut window, 3000u64).0
+        assert !verify_target_once(.DockerContainer, "gone", "", mut window, 4000u64).0
+        assert !verify_target_once(.DockerContainer, "shop-web-1", "", mut window, 5000u64).0
+    }
+}
+
 test "GUI Previous logs toggle, clickable K8s Service/Deployment alerts, and VerifySelected work end-to-end" {
     let clip = std.sync.Shared.new_mutex<str>("")
     defer std.sync.Shared.release_mutex(move clip)

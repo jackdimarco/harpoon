@@ -463,6 +463,8 @@ pub fn verify_target_once(
     target_kind: VerifyTargetKind,
     target_id: str,
     kube_namespace: str,
+    mut window: docker.StabilityWindow,
+    sampled_ms: u64,
 ) -> (bool, str)
     needs { docker.Transport, kube.Transport }
 {
@@ -470,16 +472,20 @@ pub fn verify_target_once(
         .DockerContainer => match try docker.inspect_workload(target_id, true) {
             .Ok(detail) => {
                 let w = detail.workload
-                let issues = domain.diagnose_workloads([w.clone()])
-                if w.state == domain.WorkloadState.Running && issues.is_empty() {
-                    (true, "Container ${w.name} settled (running)")
-                } else if !issues.is_empty() {
+                let issues = docker.verification_issues(w)
+                if !issues.is_empty() {
+                    window = docker.StabilityWindow {}
                     (false, "Container ${w.name} unsettled: ${issues[0].summary}")
+                } else if docker.observe_runs(mut window, [docker.container_run(detail)], sampled_ms) {
+                    (true, "Container ${w.name} settled (running)")
                 } else {
-                    (false, "Container ${w.name} is ${w.status_text} (not running)")
+                    (false, "Waiting for ${w.name} to run without restarts")
                 }
             },
-            .Err(err) => (false, "Verify failed: ${format_docker_err(err)}"),
+            .Err(err) => {
+                window = docker.StabilityWindow {}
+                (false, "Verify failed: ${format_docker_err(err)}")
+            },
         },
         .KubePod => match try kube.inspect_workload(target_id, true) {
             .Ok(detail) => {
@@ -802,6 +808,7 @@ pub fn run_io_worker(
 )
     needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession, std.sys.Clock }
 {
+    let window = docker.StabilityWindow {}
     while !worker_stop_requested(stop_flag) {
         match req_rx.recv_timeout(50_000_000u64) {
             .Err(std.sync.RecvTimeoutError.Timeout) => continue,
@@ -927,7 +934,10 @@ pub fn run_io_worker(
                         })
                     },
                     .VerifyTarget { session_gen, verify_gen, target_kind, target_id, kube_namespace, attempt } => {
-                        let (settled, summary) = verify_target_once(target_kind, target_id, kube_namespace)
+                        if attempt == 0u64 { window = docker.StabilityWindow {} }
+                        let (settled, summary) = verify_target_once(
+                            target_kind, target_id, kube_namespace, mut window, std.sys.Clock.now() / 1_000_000u64,
+                        )
                         send_resp_cancellable(resp_tx, stop_flag, .Verified {
                             session_gen,
                             verify_gen,

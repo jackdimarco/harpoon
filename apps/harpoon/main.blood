@@ -25,7 +25,8 @@ Commands:
   stats <id> | --k8s stats [id] [-n NS] Show live CPU and memory usage vs. limits
   explain [id] [-n|--namespace NS]      Build a single-shot incident triage bundle with ranked root-cause findings and source mapping
   verify [id] [-n NS] [--stack S] [--timeout SEC]
-                                        Bounded closed-loop check (1-60s) proving target settled healthy (exit 0=settled, 1=unsettled)
+                                        Poll health until settled or timeout (1-60s). Exit 0 if settled, 1 otherwise.
+                                        Individual container and pod checks also report restarts and new log errors.
   diagnose [-n|--namespace NS]          Flag unhealthy, crashing, OOMKilled, pending, or failing workloads and controllers
   start <id|--stack S>                  Start a stopped Docker container or Compose stack
   stop <id|--stack S>                   Stop a running Docker container or Compose stack

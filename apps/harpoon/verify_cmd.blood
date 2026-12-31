@@ -573,12 +573,22 @@ pub fn run_verify_fix(
             let last_issues: Vec<domain.HealthIssue> = []
             let last_summary = "container $raw did not settle"
             let resolved_target = raw.clone()
+            let window = docker.StabilityWindow {}
+            let base_id = ""
             loop {
+                let sampled_ms = if polls == 0u64 { start_ms } else { VerifyWaiter.now_ms() }
                 polls += 1u64
                 match try docker.inspect_workload(raw, true) {
                     .Ok(detail) => {
                         let w = detail.workload
                         resolved_target = w.name.clone()
+                        if w.id != base_id {
+                            base_id = w.id.clone()
+                            base_restarts = .None
+                            restart_delta = 0u64
+                            has_base_logs = false
+                            last_new_errs = []
+                        }
                         match base_restarts {
                             .None => base_restarts = .Some(detail.restart_count),
                             .Some(b) => {
@@ -602,13 +612,12 @@ pub fn run_verify_fix(
                             },
                             .Err(lerr) => log_read_err = docker_err_summary(lerr),
                         }
-                        let issues = domain.diagnose_workloads([w.clone()])
-                        let settled_ok = w.state == domain.WorkloadState.Running
-                            && w.health != domain.HealthStatus.Starting
-                            && w.health != domain.HealthStatus.Unhealthy
-                            && issues.is_empty()
-                            && log_read_err.is_empty()
-                        if settled_ok {
+                        let issues = docker.verification_issues(w)
+                        if !log_read_err.is_empty() {
+                            issues.push(docker.verification_issue(w, "Logs unavailable during verification ($log_read_err)"))
+                        }
+                        let runs: Vec<docker.ContainerRun> = if issues.is_empty() { [docker.container_run(detail)] } else { [] }
+                        if docker.observe_runs(mut window, move runs, sampled_ms) {
                             return (false, .Some(VerifyResult {
                                 settled: true,
                                 target: w.name.clone(),
@@ -620,38 +629,14 @@ pub fn run_verify_fix(
                                 new_error_logs: move last_new_errs,
                             }), "")
                         }
-                        if !log_read_err.is_empty() {
-                            last_summary = "Container ${w.name} logs unavailable ($log_read_err)"
-                            issues.push(domain.HealthIssue {
-                                workload_id: w.short_id.clone(),
-                                workload_name: w.name.clone(),
-                                stack_name: match w.stack {
-                                    .Some(st) => st.clone(),
-                                    .None => "standalone",
-                                },
-                                severity: .Warning,
-                                summary: "Logs unavailable during verification ($log_read_err)",
-                            })
-                            last_issues = move issues
-                        } else {
-                            last_summary = "Container ${w.name} not settled (${w.status_text})"
-                            last_issues = if !issues.is_empty() {
-                                move issues
-                            } else {
-                                [domain.HealthIssue {
-                                    workload_id: w.short_id.clone(),
-                                    workload_name: w.name.clone(),
-                                    stack_name: match w.stack {
-                                        .Some(st) => st.clone(),
-                                        .None => "standalone",
-                                    },
-                                    severity: .Warning,
-                                    summary: "Container ${w.name} is still ${w.status_text}",
-                                }]
-                            }
+                        if issues.is_empty() {
+                            issues.push(docker.verification_issue(w, "Waiting for a stable run without restarts"))
                         }
+                        last_summary = "Container ${w.name} not settled: ${issues[0].summary}"
+                        last_issues = move issues
                     },
                     .Err(docker.Error.NotFound { .. }) => {
+                        window = docker.StabilityWindow {}
                         last_summary = "Container $raw not found (waiting for recreation)"
                         last_issues = [domain.HealthIssue {
                             workload_id: raw.clone(),
@@ -688,7 +673,9 @@ pub fn run_verify_fix(
             let polls: u64 = 0u64
             let last_issues: Vec<domain.HealthIssue> = []
             let last_summary = "Docker runtime not settled"
+            let window = docker.StabilityWindow {}
             loop {
+                let sampled_ms = if polls == 0u64 { start_ms } else { VerifyWaiter.now_ms() }
                 polls += 1u64
                 let all_ws = match try docker.list_workloads(true) {
                     .Ok(ws) => move ws,
@@ -708,6 +695,7 @@ pub fn run_verify_fix(
                     matched_ws.push(w.clone())
                 }
                 if matched_ws.is_empty() {
+                    window = docker.StabilityWindow {}
                     last_summary = "No containers found in $target_lbl"
                     last_issues = [domain.HealthIssue {
                         workload_id: target_lbl.clone(),
@@ -717,19 +705,34 @@ pub fn run_verify_fix(
                         summary: "No containers matched scope '$target_lbl' (check stack name or wait for compose up)",
                     }]
                 } else {
-                    let scoped = domain.diagnose_workloads(matched_ws)
-                    if scoped.is_empty() {
+                    let (runs, scoped, completed) = match try docker.inspect_services(matched_ws) {
+                        .Ok(result) => move result,
+                        .Err(err) => return (true, .None, docker_err_summary(err)),
+                    }
+                    let running = runs.len()
+                    if !scoped.is_empty() {
+                        window = docker.StabilityWindow {}
+                        last_summary = "${scoped.len()} issue(s) remaining across ${matched_ws.len()} container(s) in $target_lbl"
+                        last_issues = cap_health_issues(scoped, 25u64)
+                    } else if docker.observe_runs(mut window, move runs, sampled_ms) {
                         return (false, .Some(VerifyResult {
                             settled: true,
                             target: target_lbl,
                             provider: "docker",
                             elapsed_ms: elapsed_since_ms(start_ms),
                             polls,
-                            summary: "All ${matched_ws.len()} container(s) in $target_lbl are healthy and settled",
+                            summary: "$running running container(s) settled in $target_lbl, $completed completed one-off job(s)",
                         }), "")
+                    } else {
+                        last_summary = "Waiting for stable services in $target_lbl without restarts"
+                        last_issues = [domain.HealthIssue {
+                            workload_id: target_lbl.clone(),
+                            workload_name: target_lbl.clone(),
+                            stack_name: if scope_filter.is_empty() { "all" } else { scope_filter.clone() },
+                            severity: .Warning,
+                            summary: last_summary.clone(),
+                        }]
                     }
-                    last_summary = "${scoped.len()} issue(s) remaining across ${matched_ws.len()} container(s) in $target_lbl"
-                    last_issues = cap_health_issues(scoped, 25u64)
                 }
                 if !verify_poll_wait(start_ms, timeout_ms) {
                     break

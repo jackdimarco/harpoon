@@ -1,0 +1,8 @@
+*
+!*/
+!/index.html
+!/*.css
+!/*.js
+!/docs/index.html
+!/docs/guide.css
+!/assets/**

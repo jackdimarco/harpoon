@@ -1,6 +1,7 @@
 # Blood build outputs and local stores
 .blood/
 .build/
+.wrangler/
 target/
 *.k2
 *.o

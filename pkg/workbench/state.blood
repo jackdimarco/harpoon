@@ -1486,7 +1486,8 @@ priv fn dispatch_verify_selected(mut s: State, mut cmds: ui.Cmds<Msg>)
         }
     }
     if !IoWorker.is_async() {
-        let (ok, summary) = verify_target_once(kind, target_id, s.kube_namespace)
+        let window = docker.StabilityWindow {}
+        let (ok, summary) = verify_target_once(kind, target_id, s.kube_namespace, mut window, 0u64)
         s.verify_in_flight = false
         s.verify_settled = .Some(ok)
         s.verify_summary = summary.clone()
@@ -1814,10 +1815,12 @@ priv fn handle_worker_resp(mut s: State, mut cmds: ui.Cmds<Msg>, move resp: Work
         .Verified { session_gen, verify_gen, target_kind, target_id, attempt, settled, summary } => {
             if session_gen == s.session_gen && verify_gen == s.verify_gen {
                 let matches_target = verify_target_matches_current(s, target_kind, target_id)
-                if !settled && attempt < 2u64 && matches_target && s.verify_in_flight {
-                    s.verify_summary = "Checking... (attempt ${attempt + 2u64}/3)"
+                let is_docker = target_kind == VerifyTargetKind.DockerContainer
+                let retries = if is_docker { 4u64 } else { 2u64 }
+                if !settled && attempt < retries && matches_target && s.verify_in_flight {
+                    s.verify_summary = "Checking... (attempt ${attempt + 2u64}/${retries + 1u64})"
                     cmds.after(
-                        std.time.millis(500i64),
+                        std.time.millis(if is_docker { 1000i64 } else { 500i64 }),
                         .VerifyRetry(session_gen, verify_gen, target_kind, target_id, attempt + 1u64),
                     )
                 } else {

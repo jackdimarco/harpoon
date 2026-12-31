@@ -1,0 +1,95 @@
+namespace docker
+
+@derive(Eq)
+pub struct ContainerRun {
+    pub id: str,
+    pub started_at: str,
+    pub restarts: u64,
+    pub checked: bool,
+}
+
+pub struct StabilityWindow {
+    pub runs: Vec<ContainerRun> = [],
+    pub since_ms: u64 = 0u64,
+}
+
+pub fn container_run(detail: domain.WorkloadDetail) -> ContainerRun {
+    ContainerRun {
+        id: detail.workload.id.clone(),
+        started_at: detail.started_at.clone(),
+        restarts: detail.restart_count,
+        checked: detail.workload.health == domain.HealthStatus.Healthy,
+    }
+}
+
+pub fn observe_runs(mut window: StabilityWindow, move runs: Vec<ContainerRun>, now_ms: u64) -> bool {
+    runs.sort_by { a, b => a.id.cmp(b.id) }
+    if runs.is_empty() || runs != window.runs || now_ms < window.since_ms {
+        window.runs = move runs
+        window.since_ms = now_ms
+        return false
+    }
+    let required_ms = for run in runs {
+        if !run.checked { break 2000u64 }
+    } else {
+        1000u64
+    }
+    now_ms - window.since_ms >= required_ms
+}
+
+pub fn completed_oneoff(w: domain.Workload) -> bool {
+    w.is_oneoff && w.state == domain.WorkloadState.Exited && w.exit_code == .Some(0i64) && !w.oom_killed
+}
+
+pub fn verification_issue(w: domain.Workload, summary: str) -> domain.HealthIssue {
+    domain.HealthIssue {
+        workload_id: w.short_id.clone(),
+        workload_name: w.name.clone(),
+        stack_name: (w.stack ?? "standalone").clone(),
+        severity: .Warning,
+        summary: summary.clone(),
+    }
+}
+
+pub fn verification_issues(w: domain.Workload) -> Vec<domain.HealthIssue> {
+    let issues = domain.diagnose_workloads([w.clone()])
+    if issues.is_empty() && w.state != domain.WorkloadState.Running {
+        issues.push(verification_issue(w, "Container ${w.name} is not running (${w.status_text})"))
+    }
+    move issues
+}
+
+pub fn inspect_services(workloads: [domain.Workload]) -> (Vec<ContainerRun>, Vec<domain.HealthIssue>, u64)
+    needs { Transport }
+    fails { Error }
+{
+    let services: Vec<ContainerRun> = []
+    let issues: Vec<domain.HealthIssue> = []
+    let completed = 0u64
+    for w in workloads {
+        if completed_oneoff(w) {
+            completed += 1u64
+        } else if w.is_oneoff && w.state == domain.WorkloadState.Running {
+            issues.push(verification_issue(w, "Waiting for one-off job ${w.name} to finish"))
+        } else {
+            for issue in verification_issues(w) { issues.push(issue.clone()) }
+        }
+    }
+    if completed == workloads.len() && !workloads.is_empty() {
+        issues.push(verification_issue(workloads[0], "No running services, only completed one-off jobs"))
+    }
+    if issues.is_empty() {
+        for w in workloads {
+            if completed_oneoff(w) { continue }
+            match try inspect_workload(w.id, true) {
+                .Ok(detail) => {
+                    for issue in verification_issues(detail.workload) { issues.push(issue.clone()) }
+                    services.push(container_run(detail))
+                },
+                .Err(Error.NotFound { .. }) => issues.push(verification_issue(w, "Container ${w.name} disappeared during verification")),
+                .Err(err) => fail err,
+            }
+        }
+    }
+    (move services, move issues, completed)
+}

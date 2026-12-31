@@ -446,7 +446,8 @@ test "mcp list_services and list_deployments enforce provider binding, strict ar
         )
         assert !vf_ok_err
         assert vf_ok_body.contains(r#""settled":true"#)
-        assert vf_ok_body.contains(r#""polls":1"#)
+        assert vf_ok_body.contains(r#""polls":2"#)
+        assert vf_ok_body.contains(r#""elapsed_ms":1000"#)
 
         let (vf_bad_err, vf_bad_body) = dispatch_mcp_tool_text(
             "verify_fix",

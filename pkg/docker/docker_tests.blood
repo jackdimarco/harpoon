@@ -65,6 +65,53 @@ test "sim transport groups compose stacks and diagnoses failing workloads" {
     }
 }
 
+test "only successful Compose one-offs may exit in an otherwise running stack" {
+    provide { Transport.Sim } {
+        let web = inspect_workload("shop-web-1", true)?.workload
+        let job = domain.Workload {
+            state: .Exited, exit_code: .Some(0i64), is_oneoff: true, ..web.clone()
+        }
+        let (runs, issues, completed) = inspect_services([web.clone(), job.clone()])?
+        assert issues.is_empty() && completed == 1u64 && runs.len() == 1u64
+        assert !inspect_services([job.clone()])?.1.is_empty()
+        let bad: Vec<domain.Workload> = [
+            domain.Workload { state: .Paused, ..web.clone() },
+            domain.Workload { state: .Created, ..web.clone() },
+            domain.Workload { state: .Unknown, ..web.clone() },
+            domain.Workload { state: .Exited, exit_code: .Some(0i64), ..web.clone() },
+            domain.Workload { state: .Exited, exit_code: .Some(143i64), ..web.clone() },
+            domain.Workload { exit_code: .Some(1i64), ..job.clone() },
+            domain.Workload { exit_code: .None, ..job.clone() },
+            domain.Workload { oom_killed: true, ..job.clone() },
+        ]
+        for w in bad {
+            assert !inspect_services([web.clone(), w.clone()])?.1.is_empty()
+        }
+    }
+}
+
+test "stability requires the same running instances across healthy samples" {
+    let state = StabilityWindow {}
+    let web = ContainerRun { id: "a", started_at: "start", restarts: 0u64, checked: true }
+    let job = ContainerRun { id: "b", checked: false, ..web.clone() }
+    assert !observe_runs(mut state, [web.clone()], 0u64)
+    assert !observe_runs(mut state, [web.clone()], 999u64)
+    assert observe_runs(mut state, [web.clone()], 1000u64)
+    assert !observe_runs(mut state, [web.clone(), job.clone()], 2000u64)
+    assert !observe_runs(mut state, [job.clone(), web.clone()], 3000u64)
+    assert observe_runs(mut state, [job.clone(), web.clone()], 4000u64)
+    assert !observe_runs(mut state, [job.clone()], 5000u64)
+    let restart = ContainerRun { restarts: 1u64, ..job.clone() }
+    assert !observe_runs(mut state, [restart.clone()], 7000u64)
+    let manual = ContainerRun { started_at: "again", ..restart.clone() }
+    assert !observe_runs(mut state, [manual.clone()], 9000u64)
+    let recreated = ContainerRun { id: "c", ..manual.clone() }
+    assert !observe_runs(mut state, [recreated.clone()], 11000u64)
+    assert !observe_runs(mut state, [], 12000u64)
+    assert !observe_runs(mut state, [recreated.clone()], 13000u64)
+    assert observe_runs(mut state, [recreated.clone()], 15000u64)
+}
+
 test "sim transport inspect redacts secrets by default and parses logs" {
     provide { Transport.Sim } {
         let detail = inspect_workload("b2c3d4e5f678", true)?

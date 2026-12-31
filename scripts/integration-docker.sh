@@ -181,9 +181,15 @@ grep -q "\[SETTLED\]" "$TMP_DIR/verify_live.out"
 
 echo "==> Live ABBA head-to-head receipt: harpoon vs official docker CLI"
 python3 - "$BIN" "$WORKER_ID" "$API_ID" << 'PY'
-import os, statistics, subprocess, sys, time
+import json, os, statistics, subprocess, sys, time
 
 bin_path, worker_id, api_id = sys.argv[1], sys.argv[2], sys.argv[3]
+
+# Enforce identical container-ID coverage between `harpoon ps -a` and `docker ps -a` before timing.
+dk_ids = set(subprocess.check_output(["docker", "ps", "-a", "--no-trunc", "-q"], text=True).split())
+hp_stacks = json.loads(subprocess.check_output([bin_path, "--json", "ps", "-a"], text=True))
+hp_ids = {w["id"] for s in hp_stacks for w in s["workloads"]}
+assert hp_ids == dk_ids, f"container ID mismatch: harpoon={len(hp_ids)} docker={len(dk_ids)}"
 
 def run_measured(cmds):
     t0 = time.perf_counter()
@@ -224,7 +230,7 @@ def abba(label, cmds_a, cmds_b, rounds=3):
     a_b, b_b = wa[-1][3], wb[-1][3]
     print(f"  {label}: harpoon={a_ms}ms wall / {a_cpu}ms cpu ({a_rss} MiB, {a_b} B) vs docker={b_ms}ms wall / {b_cpu}ms cpu ({b_rss} MiB, {b_b} B) | speedup={round(b_ms/max(a_ms,0.01),2)}x, payload={round((1 - a_b/max(b_b,1))*100,1)}%")
 
-abba("list (`ps`)", [[bin_path, "ps"]], [["docker", "ps", "-a"]])
+abba("list (`ps -a`)", [[bin_path, "ps", "-a"]], [["docker", "ps", "-a"]])
 abba(
     "triage (`explain` vs inspect+logs)",
     [[bin_path, "--json", "explain", worker_id]],

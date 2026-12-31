@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 
 
 def percentile(vals, p):
@@ -201,7 +202,7 @@ def bench_persistent_mcp(bin_path):
         proc.stdin.flush()
 
         tools_resp, _ = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
-        tools_list_raw = json.dumps(tools_resp["result"])
+        tools_list_raw = json.dumps(tools_resp["result"], separators=(",", ":"))
         tools_list_bytes = len(tools_list_raw.encode("utf-8"))
         tools_list_tokens = est_tokens(tools_list_raw)
 
@@ -381,18 +382,28 @@ def bench_docker_token_savings(bin_path):
             p = self.path.split("?", 1)[0]
             if p == "/containers/json":
                 self.send_raw(200, json.dumps(containers_list).encode())
-            elif p.startswith(f"/containers/{worker_id[:12]}") and p.endswith("/json") or p == f"/containers/{worker_id}/json":
-                self.send_raw(200, json.dumps(worker_inspect).encode())
-            elif p.startswith(f"/containers/{api_id[:12]}") and p.endswith("/json") or p == f"/containers/{api_id}/json":
-                self.send_raw(200, json.dumps(api_inspect).encode())
-            elif p.startswith(f"/containers/{pg_id[:12]}") and p.endswith("/json") or p == f"/containers/{pg_id}/json":
-                self.send_raw(200, json.dumps(make_inspect(pg_id, "shop-postgres-1", "postgres:17-alpine", "postgres", "172.22.0.2", {"Status": "running", "Running": True, "ExitCode": 0, "OOMKilled": False}, 0, [])).encode())
-            elif "/logs" in p and worker_id[:12] in p:
-                self.send_raw(200, worker_frames, "application/octet-stream")
-            elif "/logs" in p and api_id[:12] in p:
-                self.send_raw(200, api_frames, "application/octet-stream")
-            else:
-                self.send_raw(404, b'{"message":"not found"}')
+                return
+            parts = [seg for seg in p.split("/") if seg]
+            if len(parts) == 3 and parts[0] == "containers":
+                cid, action = parts[1], parts[2]
+                if action == "json":
+                    if cid == worker_id or worker_id.startswith(cid):
+                        self.send_raw(200, json.dumps(worker_inspect).encode())
+                        return
+                    if cid == api_id or api_id.startswith(cid):
+                        self.send_raw(200, json.dumps(api_inspect).encode())
+                        return
+                    if cid == pg_id or pg_id.startswith(cid):
+                        self.send_raw(200, json.dumps(make_inspect(pg_id, "shop-postgres-1", "postgres:17-alpine", "postgres", "172.22.0.2", {"Status": "running", "Running": True, "ExitCode": 0, "OOMKilled": False}, 0, [])).encode())
+                        return
+                elif action == "logs":
+                    if cid == worker_id or worker_id.startswith(cid):
+                        self.send_raw(200, worker_frames, "application/octet-stream")
+                        return
+                    if cid == api_id or api_id.startswith(cid):
+                        self.send_raw(200, api_frames, "application/octet-stream")
+                        return
+            self.send_raw(404, b'{"message":"not found"}')
 
     class UnixServer(socketserver.UnixStreamServer):
         pass
@@ -589,7 +600,20 @@ def bench_k8s_tokens_and_scale(bin_path):
             elif p == "/api/v1/namespaces/ns-0/pods/svc-0-pod-0":
                 self.send_body(200, json.dumps(target_pod).encode())
             elif p == "/api/v1/namespaces/ns-0/pods/svc-0-pod-0/log":
-                body = prev_logs if "previous=true" in self.path else state["pod_logs"]
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                raw_log = prev_logs if qs.get("previous") == ["true"] else state["pod_logs"]
+                if "tailLines" in qs:
+                    try:
+                        n_tail = int(qs["tailLines"][0])
+                        if n_tail <= 0:
+                            body = ""
+                        else:
+                            lines = raw_log.splitlines()
+                            body = ("\n".join(lines[-n_tail:]) + "\n") if lines else ""
+                    except ValueError:
+                        body = raw_log
+                else:
+                    body = raw_log
                 self.send_body(200, body.encode(), "text/plain")
             elif p.endswith("/events"):
                 self.send_body(200, json.dumps(events_30).encode())
@@ -697,6 +721,9 @@ def bench_k8s_tokens_and_scale(bin_path):
                 "crash_line_preserved": "panic: runtime error: out of memory" in noisy_txt,
             },
         }
+
+        # Reset pod logs to normal 50-line fixture before scaling & GUI 500-pod checks.
+        state["pod_logs"] = normal_logs
 
         # 2. Scaling curve: 50, 250, 500, 1000, 2500 pods (pre-encoded JSON) over local HTTP.
         scaling = []

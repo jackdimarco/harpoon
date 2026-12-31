@@ -1,10 +1,10 @@
 # Harpoon Benchmarks & Methodology
 
-All benchmarks below were collected on the stripped `--release` binary (`Linux x86_64`, Blood `0.0.26`, `clang-19` / `lld-19`) and independently audited across raw JSON receipts. Every section explicitly separates simulated `--demo` fixtures, local loopback HTTP / Unix-socket fixtures, and live runtime runs against real Docker Engine and `kind` Kubernetes clusters.
+These measurements cover Harpoon v0.2 on Linux x86_64. Timings describe individual workloads on the test machine. A pod summary contains fewer fields than a full Kubernetes object, and a filtered diagnostic report omits much of the input. Choose the comparison that matches how you work.
 
 ## Reproduce Locally
 
-The repository script [`scripts/bench.py`](../scripts/bench.py) reproduces the standard core benchmark subset (footprint, cold start, persistent MCP, `bytes / 4` token estimates, headless UI up to `500` pods, and scaling up to `2,500` pods). Extended `tiktoken 0.14.0` (`o200k_base` / `cl100k_base`) token audits, proportional `10,000`-pod scaling, direct `kubectl` ABBA, 3,000-call marathon, and live Docker / `kind` measurements come from the extended audit scripts and archived JSON receipts.
+[scripts/bench.py](../scripts/bench.py) measures footprint, cold start, persistent MCP, token estimates, headless UI up to 500 pods and scaling up to 2,500 pods. The separate token audit below uses the same fixtures. Larger sweeps, desktop comparisons, direct CLI timings and the 3,000-call run are snapshots from a separate measurement session. The two integration scripts run live checks against Docker Compose and a disposable Kubernetes cluster.
 
 ```sh
 mkdir -p /tmp/harpoon-build
@@ -19,7 +19,12 @@ strip /tmp/harpoon-build/harpoon-release
 python3 scripts/bench.py --bin /tmp/harpoon-build/harpoon-release --iters 15
 ```
 
-Pass `--json` for machine-readable output.
+Pass `--json` for machine-readable output. The default run estimates token counts using bytes divided by four. To reproduce the exact tool output counts in section 2, install `tiktoken` in a Python environment and run the audit separately.
+
+```sh
+python3 -m pip install tiktoken==0.14.0
+python3 scripts/bench.py --bin /tmp/harpoon-build/harpoon-release --token-audit
+```
 
 ## Reference Measurement Environment & Fine Print
 
@@ -40,8 +45,8 @@ Harpoon ships as a native executable dynamically linked against system libraries
 
 | Artifact / Tool (`Linux x86_64`) | On-Disk Size | Compressed / Notes |
 |---|---:|---|
-| `harpoon` stripped executable (pre-`patchelf`) | **6.24 MiB** (`6,541,688 B`) | **2.92 MiB** (`gzip -9`); `6.26 MiB` (`6,564,441 B`) after `patchelf --set-rpath '$ORIGIN:/usr/local/lib'` |
-| `harpoon` complete Linux release bundle (`release.yml` layout, `14` files) | **14.14 MiB** extracted (`14,822,652 B`) | **5.98 MiB** `.tar.gz` (`6,271,603 B`, `gzip -9`); includes `$ORIGIN`-patched `harpoon` + stripped `libwgpu_native.so` (`7.32 MiB`) + 5 fonts (`0.52 MiB`) + `README.md` + `LICENSE` + `THIRD_PARTY_NOTICES.txt` + `wgpu-native` MIT/Apache licenses |
+| `harpoon` stripped executable (pre-`patchelf`) | **6.26 MiB** (`6,565,688 B`) | **2.93 MiB** (`gzip -9`); `6.28 MiB` (`6,584,921 B`) after `patchelf --set-rpath '$ORIGIN:/usr/local/lib'` |
+| `harpoon` complete Linux release bundle (`release.yml` layout, `14` files) | **14.15 MiB** extracted (`14,833,073 B`) | **5.98 MiB** `.tar.gz` (`6,275,289 B`, `gzip -9`); includes `$ORIGIN`-patched `harpoon` + stripped `libwgpu_native.so` (`7.32 MiB`) + 5 fonts (`0.52 MiB`) + `README.md` + `LICENSE` + `THIRD_PARTY_NOTICES.txt` + `wgpu-native` MIT/Apache licenses |
 | `lazydocker` `0.25.2` binary | `12.26 MiB` (`12,853,432 B`) | Docker-only TUI binary |
 | `docker` CLI `29.10.2` binary | `33.04 MiB` (`34,649,073 B`) | Official Docker CLI client |
 | `kubectl` `v1.38.0` binary | `58.01 MiB` (`60,825,760 B`) | Official Kubernetes CLI client |
@@ -66,26 +71,26 @@ Harpoon ships as a native executable dynamically linked against system libraries
 
 ## 2. Coding Agent Context Efficiency, Schema Overhead & Seeded Canary Safety
 
-Measured with `tiktoken` `0.14.0` (`o200k_base` and `cl100k_base`) against local Unix-socket Docker and HTTP Kubernetes fixtures using exact container-ID segment routing and verified workload/log assertions. Raw and compact CLI baselines are constructed fixture serializations representing structured API/JSON outputs returned by CLI workflows (`docker inspect`/`logs`, `kubectl get -o json`/`logs`), not recorded live LLM sessions.
+The audit counts the text returned by MCP on local Docker and Kubernetes fixtures. The baseline concatenates the corresponding fixture JSON and log text. Neither side includes a prompt or a model reply. The last percentage includes the runtime’s tool definitions once. The Kubernetes fixture exercises selector fallback when EndpointSlices are unavailable.
 
 ### MCP `tools/list` Schema Overhead (Sent Once Per Session)
 
 | MCP Server | Tools Advertised | Compact JSON Bytes | `o200k_base` Tokens | `cl100k_base` Tokens |
 |---|---:|---:|---:|---:|
-| **Harpoon Docker mode** (`harpoon mcp`) | `10` | **9,548 B** (`9,582 B` wire) | **2,084** | **2,054** |
-| **Harpoon Kubernetes mode** (`harpoon --k8s mcp`) | `15` | **13,038 B** (`13,072 B` wire) | **2,835** | **2,786** |
-| `mcp-server-kubernetes` `4.2.5` (npm) | `23` | `24,151 B` (`24,185 B` wire) | `5,340` (`-46.9%` w/ Harpoon K8s) | `5,145` (`-45.9%` w/ Harpoon K8s) |
+| **Harpoon Docker mode** (`harpoon mcp`) | `10` | **9,469 B** (`9,503 B` wire) | **2,066** | **2,036** |
+| **Harpoon Kubernetes mode** (`harpoon --k8s mcp`) | `15` | **12,959 B** (`12,993 B` wire) | **2,817** | **2,768** |
+| `mcp-server-kubernetes` `4.2.5` (npm) | `23` | `24,151 B` (`24,185 B` wire) | `5,340` (`-47.2%` w/ Harpoon K8s) | `5,145` (`-46.2%` w/ Harpoon K8s) |
 
 ### Returned Tool Output & 1-Shot Schema-Inclusive Context (`tiktoken` `0.14.0`, `o200k_base`)
 
 | Scenario (Local Fixture) | Raw / Baseline Workflow | Harpoon MCP Workflow | Backend HTTP Reqs | Output Token Savings (`o200k` / `cl100k`) | 1-Shot w/ `tools/list` (`o200k`) | Seeded Canaries Exposed |
 |---|---|---|---:|---:|---:|---|
-| **Docker Compose cascade (known target)** `worker` -> unhealthy `api`, 200-line logs | `4` calls, `14,297` tok (`38,514 B`) | **`1` call** (`explain_failure`), **`1,254` tok** (`4,195 B`) | `6` | **-91.2%** / `-91.3%` | **-76.7%** | `2` -> **0** |
-| **Docker Compose cascade vs compact CLI** (`--format` + `--tail=50`, excludes peer/net mapping) | `4` calls, `3,530` tok (`9,399 B`) | **`1` call**, **`1,254` tok** (`4,195 B`) | `6` | **-64.5%** / `-64.9%` | **-5.4%** | `0` -> **0** |
-| **Docker Compose cascade (zero prior knowledge)** | `5` calls, `14,886` tok (`40,370 B`) | **`2` calls** (`diagnose` + `explain`), **`1,358` tok** (`4,544 B`) | `7` | **-90.9%** / `-91.0%` | **-76.9%** | `2` -> **0** |
-| **K8s 30-pod cluster triage** (OOM pod + broken Service + events + 50-line logs) | `6` calls, `14,909` tok (`40,777 B`) | **`2` calls** (`diagnose` + `explain`), **`2,510` tok** (`7,314 B`) | `17` | **-83.2%** / `-83.3%` | **-64.1%** | `30` -> **0** |
-| **K8s noisy pod (tailed `--tail=200`)** crash at line `1,999` | `3` calls, `8,982` tok (`24,096 B`) | **`1` call** (`explain_failure`), **`2,204` tok** (`6,323 B`) | `10` | **-75.5%** / `-75.6%` | **-43.9%** | `1` -> **0** |
-| **K8s noisy pod stress (untailed `2,000` lines)** crash at line `1,999` | `3` calls, `86,382` tok (`231,096 B`) | **`1` call** (`explain_failure`), **`2,204` tok** (`6,323 B`) | `10` | **-97.4%** / `-97.5%` | **-94.2%** | `1` -> **0** |
+| **Docker Compose cascade (known target)** `worker` -> unhealthy `api`, 200 log lines per container | `4` calls, `14,292` tok (`38,514 B`) | **`1` call** (`explain_failure`), **`1,256` tok** (`4,195 B`) | `6` | **-91.2%** / `-91.3%` | **-76.8%** | `2` -> **0** |
+| **K8s 30-pod cluster triage** (OOM pod, broken Service, events, 50 log lines) | `6` calls, `12,592` tok (`35,073 B`) | **`2` calls** (`diagnose` + `explain`), **`2,476` tok** (`7,109 B`) | `17` | **-80.3%** / `-80.4%` | **-58.0%** | `30` -> **0** |
+| **K8s noisy pod (tailed `--tail=200`)** crash at line `1,999` | `3` calls, `8,917` tok (`23,938 B`) | **`1` call** (`explain_failure`), **`2,170` tok** (`6,119 B`) | `10` | **-75.7%** / `-75.9%` | **-44.1%** | `1` -> **0** |
+| **K8s noisy pod stress (untailed `2,000` lines)** crash at line `1,999` | `3` calls, `86,317` tok (`230,938 B`) | **`1` call** (`explain_failure`), **`2,170` tok** (`6,119 B`) | `10` | **-97.5%** / `-97.5%` | **-94.2%** | `1` -> **0** |
+
+The Compose test starts with the worker ID. Its baseline includes two inspect responses and two logs. Harpoon reads the engine six times to correlate the failure. A separate earlier comparison used formatted CLI fields and 50-line tails with no peer mapping. That baseline took 3,530 tokens versus 3,338 for the earlier MCP result including definitions, a 5.4% saving. Starting without a target also requires discovery. In that earlier run, listing and inspecting the workloads took 14,886 output tokens versus 1,358 for two MCP calls. These two historical comparisons are outside `--token-audit`.
 
 *Fine print:* "Backend HTTP Reqs" shows the internal loopback API requests Harpoon executes on the agent's behalf so the agent does not ingest raw JSON; fewer MCP tool calls does not mean fewer backend API calls. Seeded canary counts (`0` exposed) verify that seeded container/pod environment secret values were withheld from structured responses; logs and events remain untrusted runtime text and carry an explicit untrusted-text notice.
 
@@ -168,10 +173,10 @@ Measured on the exact same `Ubuntu 24.04` WSL2 + WSLg host (`DISPLAY=:0`, `WAYLA
 
 | Desktop GUI Workstation (`Linux x86_64`) | `.tar.gz` Download | Extracted Files | Live Processes | Live Tree PSS | Summed RSS | Open FDs | 10s Idle CPU |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **Harpoon `v0.2.0` (Docker UI)** | **5.98 MiB** (`1.00x`) | **14.14 MiB** (`1.00x`) | **1** | **170.11 MiB** | `181.15 MiB` | **14** | `0.30%` (`30 ms`) |
-| **Harpoon `v0.2.0` (K8s UI + managed proxy)** | **5.98 MiB** (`1.00x`) | **14.14 MiB** (`1.00x`) | **2** (`harpoon` + `kubectl`) | **215.90 MiB** (`168.50` + `47.39`) | `226.51 MiB` | **24** | `0.30%` (`30 ms`) |
-| **CNCF Headlamp `v0.47.0`** (K8s Electron GUI) | `156.84 MiB` (**26.22x**) | `441.09 MiB` (**31.20x**) | `7` | `470.17 MiB` (**2.18x** vs Harpoon K8s) | `764.47 MiB` | `294` | `0.50%` (`50 ms`) |
-| **Podman Desktop `v1.31.0`** (Container + K8s Electron GUI) | `156.04 MiB` (**26.09x**) | `448.41 MiB` (**31.72x**) | `6` | `897.96 MiB` (**5.28x** vs Harpoon Docker) | `1,193.93 MiB` | `236` | `0.90%` (`90 ms`) |
+| **Harpoon `v0.2.0` (Docker UI)** | **5.98 MiB** (`1.00x`) | **14.15 MiB** (`1.00x`) | **1** | **170.11 MiB** | `181.15 MiB` | **14** | `0.30%` (`30 ms`) |
+| **Harpoon `v0.2.0` (K8s UI + managed proxy)** | **5.98 MiB** (`1.00x`) | **14.15 MiB** (`1.00x`) | **2** (`harpoon` + `kubectl`) | **215.90 MiB** (`168.50` + `47.39`) | `226.51 MiB` | **24** | `0.30%` (`30 ms`) |
+| **CNCF Headlamp `v0.47.0`** (K8s Electron GUI) | `156.84 MiB` (**26.21x**) | `441.09 MiB` (**31.18x**) | `7` | `470.17 MiB` (**2.18x** vs Harpoon K8s) | `764.47 MiB` | `294` | `0.50%` (`50 ms`) |
+| **Podman Desktop `v1.31.0`** (Container + K8s Electron GUI) | `156.04 MiB` (**26.07x**) | `448.41 MiB` (**31.70x**) | `6` | `897.96 MiB` (**5.28x** vs Harpoon Docker) | `1,193.93 MiB` | `236` | `0.90%` (`90 ms`) |
 
 *Live GUI fine print:* Extracted sizes are summed file bytes excluding external system libraries and runtime data. Live WSLg memory rows are single-run (`N = 1`) process-tree snapshots taken after settling (`5 s` Harpoon Docker, `6 s` Harpoon K8s, `12 s` Electron apps) followed by `10 s` of inactivity; process survival was verified rather than automated active-screen inspection. Harpoon rendered via Mesa `lavapipe` software Vulkan on WSLg; Headlamp and Podman Desktop launched with `--no-sandbox`, fresh `--user-data-dir`, and three stock-missing Electron shared libraries (`libnspr4`, `libnss3`, `libasound2t64`) unpacked in `/tmp`. Idle CPU percentages are of one logical core and small (`30-90 ms`) differences are descriptive only.
 
@@ -190,7 +195,7 @@ Measured on the exact same `Ubuntu 24.04` WSL2 + WSLg host (`DISPLAY=:0`, `WAYLA
 
 ### Local Live `kind` (`v1.37.0`) Cluster ABBA (`Ryzen 7 9800X3D`, WSL2)
 
-Comparing all three Harpoon Kubernetes operating modes honestly against official `kubectl v1.38.0` on a live namespace containing a 2-replica Deployment, healthy Service, broken Service selector, and CrashLooping pod with previous crash logs and 2 seeded env secrets:
+Comparing three Harpoon Kubernetes operating modes against official `kubectl v1.38.0` on a live namespace containing a 2-replica Deployment, healthy Service, broken Service selector, and CrashLooping pod with previous crash logs and 2 seeded env secrets:
 
 | Live `kind` Workload | Harpoon | `kubectl v1.38.0` | Comparison & Disclosure |
 |---|---:|---:|---|

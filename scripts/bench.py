@@ -254,7 +254,12 @@ def docker_frame(stream_id, line):
     return hdr + b
 
 
-def bench_docker_token_savings(bin_path):
+def tool_schema(rpc):
+    response = rpc({"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}})
+    return json.dumps(response["result"], separators=(",", ":"))
+
+
+def bench_docker_token_savings(bin_path, audit=None):
     tmp = tempfile.mkdtemp(prefix="harpoon-bench-docker-")
     sock_path = os.path.join(tmp, "docker.sock")
 
@@ -370,6 +375,8 @@ def bench_docker_token_savings(bin_path):
     api_log_lines.append("2026-12-29T18:00:15.002Z ERROR GET /healthz 503 database ping failed")
     api_frames = b"".join(docker_frame(2 if "ERROR" in l else 1, l) for l in api_log_lines)
 
+    request_count = 0
+
     class UnixHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *a): pass
         def send_raw(self, code, body, ct="application/json"):
@@ -379,6 +386,8 @@ def bench_docker_token_savings(bin_path):
             self.end_headers()
             self.wfile.write(body)
         def do_GET(self):
+            nonlocal request_count
+            request_count += 1
             p = self.path.split("?", 1)[0]
             if p == "/containers/json":
                 self.send_raw(200, json.dumps(containers_list).encode())
@@ -412,17 +421,14 @@ def bench_docker_token_savings(bin_path):
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     try:
-        # Raw baseline: 5 calls an agent must run to diagnose shop-worker -> shop-api.
         raw_payload = (
-            json.dumps(containers_list)
-            + json.dumps(worker_inspect)
+            json.dumps(worker_inspect)
             + "\n".join(worker_log_lines)
             + json.dumps(api_inspect)
             + "\n".join(api_log_lines)
         )
         raw_leaked = sum(1 for s in secret_tokens if s in raw_payload)
 
-        # Harpoon MCP: 1 single explain_failure call.
         proc = subprocess.Popen(
             [bin_path, "--socket", sock_path, "mcp"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -435,6 +441,7 @@ def bench_docker_token_savings(bin_path):
         rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "b", "version": "1"}}})
         proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
         proc.stdin.flush()
+        schema = tool_schema(rpc)
         t0 = time.perf_counter()
         res = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "explain_failure", "arguments": {"id": worker_id[:12]}}})
         dt_ms = (time.perf_counter() - t0) * 1000.0
@@ -446,10 +453,13 @@ def bench_docker_token_savings(bin_path):
         hp_leaked = sum(1 for s in secret_tokens if s in hp_text)
         assert hp_leaked == 0, "Harpoon leaked a secret!"
 
+        if audit:
+            return {"requests": request_count, **audit(schema=schema, compose_raw=raw_payload, compose_mcp=hp_text)}
         raw_tok = est_tokens(raw_payload)
         hp_tok = est_tokens(hp_text)
         return {
-            "raw_calls": 5,
+            "raw_calls": 4,
+            "tools_list_tokens_est": est_tokens(schema),
             "harpoon_calls": 1,
             "raw_bytes": len(raw_payload.encode("utf-8")),
             "harpoon_bytes": len(hp_text.encode("utf-8")),
@@ -550,7 +560,7 @@ def make_synthetic_k8s_cluster(num_pods):
     return {"items": pods}, {"items": services}, {"items": deployments}
 
 
-def bench_k8s_tokens_and_scale(bin_path):
+def bench_k8s_tokens_and_scale(bin_path, audit=None):
     # 1. Separate fixtures: (a) 30-pod cluster with normal 50-line pod logs, and (b) 2,000-line noisy pod burst.
     pods_30, svcs_30, deps_30 = make_synthetic_k8s_cluster(30)
     target_pod = pods_30["items"][0]
@@ -585,6 +595,8 @@ def bench_k8s_tokens_and_scale(bin_path):
         "pod_logs": normal_logs,
     }
 
+    request_count = 0
+
     class K8sHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *a): pass
         def send_body(self, code, body, ct="application/json"):
@@ -594,6 +606,8 @@ def bench_k8s_tokens_and_scale(bin_path):
             self.end_headers()
             self.wfile.write(body)
         def do_GET(self):
+            nonlocal request_count
+            request_count += 1
             p = self.path.split("?", 1)[0]
             if p == "/api/v1/pods" or p.endswith("/pods"):
                 self.send_body(200, state["pods_b"])
@@ -621,6 +635,8 @@ def bench_k8s_tokens_and_scale(bin_path):
                 self.send_body(200, state["svcs_b"])
             elif p.endswith("/deployments"):
                 self.send_body(200, state["deps_b"])
+            elif p.endswith(("/statefulsets", "/daemonsets", "/jobs")):
+                self.send_body(200, b'{"items":[]}')
             else:
                 self.send_body(404, b'{"message":"not found"}')
 
@@ -655,11 +671,12 @@ def bench_k8s_tokens_and_scale(bin_path):
         proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
         proc.stdin.flush()
 
-        # Scenario A: 30-pod cluster triage with 50-line normal logs.
+        schema = tool_schema(rpc)
         t0 = time.perf_counter()
         r_diag = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "diagnose_unhealthy", "arguments": {}}})
         r_exp = rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "explain_failure", "arguments": {"id": "ns-0/svc-0-pod-0"}}})
         dt_ms = (time.perf_counter() - t0) * 1000.0
+        cluster_requests = request_count
 
         # Scenario B: 2,000-line noisy pod burst.
         state["pod_logs"] = noisy_logs
@@ -682,6 +699,13 @@ def bench_k8s_tokens_and_scale(bin_path):
         hp_noisy_leaks = sum(1 for c in all_canaries if c in noisy_txt)
         assert hp_cluster_leaks == 0, f"leaked {hp_cluster_leaks} secrets in cluster triage"
         assert hp_noisy_leaks == 0, f"leaked {hp_noisy_leaks} secrets in noisy pod explain"
+
+        if audit:
+            return {
+                "cluster_requests": cluster_requests, "noisy_requests": request_count - cluster_requests,
+                **audit(schema=schema, cluster_raw=raw_cluster_payload, cluster_mcp=hp_cluster_txt,
+                        tailed_raw=raw_tailed_payload, untailed_raw=raw_noisy_payload, noisy_mcp=noisy_txt),
+            }
 
         k8s_tokens = {
             "cluster_triage": {
@@ -745,6 +769,7 @@ def bench_k8s_tokens_and_scale(bin_path):
         http_cpu_before_ms = read_proc_cpu_ms(mcp_scale.pid)
         rid = 2
         http_calls = 0
+        http_gets = 0
         gui_500_list = None
         gui_500_topo = None
         try:
@@ -758,6 +783,7 @@ def bench_k8s_tokens_and_scale(bin_path):
                 # Warm + time persistent MCP diagnose & topology (shows pure parse + index + HTTP latency).
                 mcp_diag_ms = []
                 mcp_topo_ms = []
+                requests_before_mcp = request_count
                 for i in range(6):
                     r_d, dt_d = rpc_s({"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": "diagnose_unhealthy", "arguments": {}}})
                     rid += 1
@@ -775,6 +801,7 @@ def bench_k8s_tokens_and_scale(bin_path):
                         mcp_diag_ms.append(dt_d)
                         mcp_topo_ms.append(dt_t)
 
+                http_gets += request_count - requests_before_mcp
                 if n == 500:
                     gui_500_list = bench_gui_render([bin_path, "--k8s", "--k8s-url", url, "ui"], launches=10)
                     gui_500_topo = bench_gui_render([bin_path, "--k8s", "--k8s-url", url, "ui", "--topology"], launches=10)
@@ -815,6 +842,7 @@ def bench_k8s_tokens_and_scale(bin_path):
 
         k8s_tokens["http_runtime_check"] = {
             "mcp_calls_over_http": http_calls,
+            "backend_gets": http_gets,
             "open_fds_before": http_fds_before,
             "open_fds_after": http_fds_after,
             "active_cpu_ms": active_cpu_delta_ms,
@@ -852,11 +880,11 @@ def print_markdown(res):
         print(f"| Persistent MCP Peak RSS (simulated `--demo`, 60 calls) | **{m['peak_rss_mib']} MiB** |")
     rt = kt.get("http_runtime_check", {})
     if rt.get("open_fds_before") is not None:
-        print(f"| Persistent MCP open FDs over real HTTP (`{rt['mcp_calls_over_http']}` calls = `180` GETs) | **{rt['open_fds_before']} -> {rt['open_fds_after']} FDs** |")
+        print(f"| Persistent MCP open FDs over real HTTP (`{rt['mcp_calls_over_http']}` calls = `{rt['backend_gets']}` GETs) | **{rt['open_fds_before']} -> {rt['open_fds_after']} FDs** |")
     if rt.get("peak_rss_through_2500_pods_mib") is not None:
         print(f"| Persistent MCP Peak RSS through `2,500`-pod HTTP scaling | **{rt['peak_rss_through_2500_pods_mib']} MiB** |")
     if rt.get("active_cpu_ms") is not None:
-        print(f"| Persistent MCP OS CPU time (`60` real-HTTP calls / `3s` idle) | **{rt['active_cpu_ms']} ms** active / **{rt['idle_3s_cpu_ms']} ms** idle |")
+        print(f"| Persistent MCP OS CPU time (`{rt['mcp_calls_over_http']}` real-HTTP calls / `3s` idle) | **{rt['active_cpu_ms']} ms** active / **{rt['idle_3s_cpu_ms']} ms** idle |")
 
     print("\n#### 1b. Native UI Headless Launch, RSS & 500-Pod Stress Rendering (`1280x820@2x`, p50 of 10 launches)")
     print("| UI Workload | Launch-to-First-Frame (p50) | Peak RSS | First-Frame Submit (p50) | Primitives (quads / text / strokes) |")
@@ -881,7 +909,7 @@ def print_markdown(res):
     print("\n#### 2. Coding Agent Token, Tool-Call & Secret-Exposure Reduction (Real Local Unix-Socket / HTTP Fixtures)")
     print("| Scenario (Raw API/JSON Baseline) | Raw Workflow | Harpoon MCP | Per-Diagnosis Savings | 1-Shot w/ `tools/list` | Secrets (Raw -> Harpoon) |")
     print("|---|---|---|---|---|---|")
-    dt_1shot = round((1.0 - (dt["harpoon_tokens_est"] + s_tok) / dt["raw_tokens_est"]) * 100.0, 1)
+    dt_1shot = round((1.0 - (dt["harpoon_tokens_est"] + dt["tools_list_tokens_est"]) / dt["raw_tokens_est"]) * 100.0, 1)
     print(f"| Docker Compose cascade (`worker` -> unhealthy `api`, 200-line logs) | {dt['raw_calls']} calls, ~{dt['raw_tokens_est']:,} tok | **{dt['harpoon_calls']} call**, ~{dt['harpoon_tokens_est']:,} tok | **-{dt['token_reduction_pct']}%** | -{dt_1shot}% | {dt['raw_secrets_exposed']} -> **{dt['harpoon_secrets_exposed']}** |")
     ct = kt["cluster_triage"]
     ct_1shot = round((1.0 - (ct["harpoon_tokens_est"] + s_tok) / ct["raw_tokens_est"]) * 100.0, 1)
@@ -905,10 +933,26 @@ def main():
     ap.add_argument("--bin", default="/tmp/harpoon-build/harpoon-release")
     ap.add_argument("--iters", type=int, default=15)
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--token-audit", action="store_true", help="Count fixture tokens with tiktoken and exit")
     args = ap.parse_args()
 
     if not os.path.exists(args.bin):
         sys.exit(f"binary not found: {args.bin}")
+
+    if args.token_audit:
+        import tiktoken
+        encodings = [tiktoken.get_encoding(name) for name in ("o200k_base", "cl100k_base")]
+
+        def audit(**samples):
+            return {name: {"bytes": len(text.encode()), **{enc.name: len(enc.encode(text)) for enc in encodings}}
+                    for name, text in samples.items()}
+
+        print(json.dumps({
+            "tiktoken": tiktoken.__version__,
+            "docker": bench_docker_token_savings(args.bin, audit),
+            "kubernetes": bench_k8s_tokens_and_scale(args.bin, audit),
+        }, indent=2))
+        return
 
     res = {
         "host": f"{platform.system()} {platform.machine()} ({platform.release()})",

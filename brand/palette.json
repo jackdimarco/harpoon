@@ -1,0 +1,184 @@
+{
+  "name": "Harpoon",
+  "background": {
+    "name": "Deep Garnet",
+    "type": "radial",
+    "units": "fraction of canvas width and height",
+    "center": [
+      0.485,
+      0.47
+    ],
+    "radii": [
+      0.64,
+      0.66
+    ],
+    "degrees": 0,
+    "stops": [
+      {
+        "at": 0,
+        "color": "#4B0611"
+      },
+      {
+        "at": 0.43,
+        "color": "#3A040E"
+      },
+      {
+        "at": 0.8,
+        "color": "#220308"
+      },
+      {
+        "at": 1,
+        "color": "#100205"
+      }
+    ]
+  },
+  "accent": {
+    "onLight": "#5C0816"
+  },
+  "iconBackground": {
+    "name": "App tile",
+    "type": "radial",
+    "units": "128 x 128",
+    "center": [
+      59,
+      53
+    ],
+    "radii": [
+      95,
+      87
+    ],
+    "degrees": -34,
+    "stops": [
+      {
+        "at": 0,
+        "color": "#7C0F20"
+      },
+      {
+        "at": 0.3,
+        "color": "#6B0A1B"
+      },
+      {
+        "at": 0.67,
+        "color": "#3B050F"
+      },
+      {
+        "at": 1,
+        "color": "#140307"
+      }
+    ]
+  },
+  "foreground": {
+    "name": "Bone",
+    "type": "linear",
+    "units": "128 x 128",
+    "from": [
+      64,
+      22.75
+    ],
+    "to": [
+      64,
+      109.25
+    ],
+    "stops": [
+      {
+        "at": 0,
+        "color": "#EDE4D2"
+      },
+      {
+        "at": 0.48,
+        "color": "#E2D4BC"
+      },
+      {
+        "at": 1,
+        "color": "#D0C0A4"
+      }
+    ]
+  },
+  "wordmark": {
+    "onDark": "#EDE4D2",
+    "onLight": "#211E20"
+  },
+  "themes": {
+    "obsidian": {
+      "name": "Obsidian Dark",
+      "canvas": "#0B0A0B",
+      "sidebar": "#0F0D0E",
+      "surface": "#151314",
+      "border": "#221E20",
+      "text": "#EDE4D2",
+      "secondary": "#C6BAA8",
+      "muted": "#988E84",
+      "crimson": "#5C0816",
+      "sidebarMark": {
+        "name": "Bone",
+        "type": "linear",
+        "units": "128 x 128",
+        "from": [
+          64,
+          22.75
+        ],
+        "to": [
+          64,
+          109.25
+        ],
+        "stops": [
+          {
+            "at": 0,
+            "color": "#EDE4D2"
+          },
+          {
+            "at": 0.48,
+            "color": "#E2D4BC"
+          },
+          {
+            "at": 1,
+            "color": "#D0C0A4"
+          }
+        ]
+      }
+    },
+    "bone": {
+      "name": "Bone Light",
+      "canvas": "#F6F5F2",
+      "sidebar": "#EFEDE8",
+      "surface": "#FFFFFF",
+      "border": "#E2E0DB",
+      "text": "#211E20",
+      "secondary": "#484649",
+      "muted": "#6B6968",
+      "crimson": "#5C0816",
+      "sidebarMark": {
+        "name": "Deep Garnet",
+        "type": "linear",
+        "units": "128 x 128",
+        "from": [
+          64,
+          22.75
+        ],
+        "to": [
+          64,
+          109.25
+        ],
+        "stops": [
+          {
+            "at": 0,
+            "color": "#5C0816"
+          },
+          {
+            "at": 0.48,
+            "color": "#4B0611"
+          },
+          {
+            "at": 1,
+            "color": "#220308"
+          }
+        ]
+      }
+    }
+  },
+  "flatBackground": {
+    "name": "Blood Red",
+    "type": "solid",
+    "color": "#42050F"
+  }
+}

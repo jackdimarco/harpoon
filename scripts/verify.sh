@@ -57,6 +57,9 @@ echo "==> smoke run (demo Kubernetes mode)"
 /tmp/harpoon-build/harpoon --demo --k8s logs production/checkout-api-7f9b8c-xk2p9 --errors
 
 if command -v python3 >/dev/null 2>&1; then
+  echo "==> site assets, budgets and CLI/MCP examples"
+  python3 site/verify.py --bin /tmp/harpoon-build/harpoon
+
   echo "==> managed proxy signal cleanup & context pinning check"
   python3 - << 'PY'
 import json, os, shutil, signal, stat, subprocess, tempfile, time

@@ -105,10 +105,22 @@ jobs:
             strip -x "$PKG_DIR/harpoon"
             printf 'Bundled fonts (fonts/) are licensed under the SIL Open Font License 1.1\n(Space Grotesk and JetBrains Mono; see fonts/*-OFL.txt).\n' > "$PKG_DIR/THIRD_PARTY_NOTICES.txt"
           fi
-          "$PKG_DIR/harpoon" --version >/dev/null
+          version=$("$PKG_DIR/harpoon" --version)
+          release="${TAG#v}"
+          if [ "$EVENT_NAME" = push ] && [ "$version" != "harpoon ${release%%-*}" ] && [ "$version" != "harpoon $release" ]; then
+            echo "error: $TAG does not match $version" >&2
+            exit 1
+          fi
           "$PKG_DIR/harpoon" help >/dev/null
           "$PKG_DIR/harpoon" --demo ps >/dev/null
-          cp README.md LICENSE "$PKG_DIR/"
+          cp LICENSE "$PKG_DIR/"
+          {
+            printf '# Harpoon\n\n'
+            awk '/^## Quickstart$/ { copy=1 } /^## Architecture and tradeoffs$/ { exit } copy' README.md
+            printf '[Source, benchmarks and screenshots](https://github.com/jackdimarco/harpoon)\n'
+          } > "$PKG_DIR/README.md"
+          grep -q '^## Quickstart$' "$PKG_DIR/README.md"
+          grep -q '^## MCP setup$' "$PKG_DIR/README.md"
           tar -C dist -cf - "harpoon-${TAG}-${{ matrix.host }}" | gzip -9 > "dist/harpoon-${TAG}-${{ matrix.host }}.tar.gz"
           ls -lh "dist/harpoon-${TAG}-${{ matrix.host }}.tar.gz"
 

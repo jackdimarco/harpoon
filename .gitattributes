@@ -1,3 +1,5 @@
 * text=auto eol=lf
 *.sh text eol=lf
 *.blood text eol=lf
+brand/** -text
+*.woff2 binary

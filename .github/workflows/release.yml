@@ -9,7 +9,7 @@ on:
       tag:
         description: "Release tag label (dry-run packaging only; never publishes)"
         required: false
-        default: "v0.1.0-dryrun"
+        default: "v0.2.0-dryrun"
 
 permissions:
   contents: read
@@ -76,7 +76,7 @@ jobs:
             export BLOOD_CC="$PWD/scripts/wgpu-clang"
           fi
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            TAG="${INPUT_TAG:-v0.1.0-dryrun}"
+            TAG="${INPUT_TAG:-v0.2.0-dryrun}"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
@@ -89,22 +89,27 @@ jobs:
           PKG_DIR="dist/harpoon-${TAG}-${{ matrix.host }}"
           mkdir -p "$PKG_DIR"
           blood build harpoon.main --release -o "$PKG_DIR/harpoon"
+          mkdir -p "$PKG_DIR/fonts"
+          cp assets/fonts/*.ttf assets/fonts/*.txt "$PKG_DIR/fonts/"
           if [ "${{ runner.os }}" = "Linux" ]; then
             strip "$PKG_DIR/harpoon"
             patchelf --set-rpath '$ORIGIN:/usr/local/lib' "$PKG_DIR/harpoon"
             readelf -d "$PKG_DIR/harpoon" | grep -F '$ORIGIN'
             cp /usr/local/lib/libwgpu_native.so "$PKG_DIR/"
+            strip --strip-unneeded "$PKG_DIR/libwgpu_native.so"
             mkdir -p "$PKG_DIR/third_party/wgpu-native"
             curl -fsSL https://raw.githubusercontent.com/gfx-rs/wgpu-native/v29.0.1.1/LICENSE.MIT -o "$PKG_DIR/third_party/wgpu-native/LICENSE.MIT"
             curl -fsSL https://raw.githubusercontent.com/gfx-rs/wgpu-native/v29.0.1.1/LICENSE.APACHE -o "$PKG_DIR/third_party/wgpu-native/LICENSE.APACHE"
-            printf 'This Linux archive bundles wgpu-native (libwgpu_native.so, v29.0.1.1),\ndual-licensed under MIT and Apache-2.0 (see third_party/wgpu-native/).\n' > "$PKG_DIR/THIRD_PARTY_NOTICES.txt"
+            printf 'This Linux archive bundles wgpu-native (libwgpu_native.so, v29.0.1.1),\ndual-licensed under MIT and Apache-2.0 (see third_party/wgpu-native/).\n\nBundled fonts (fonts/) are licensed under the SIL Open Font License 1.1\n(Space Grotesk and JetBrains Mono; see fonts/*-OFL.txt).\n' > "$PKG_DIR/THIRD_PARTY_NOTICES.txt"
           else
             strip -x "$PKG_DIR/harpoon"
+            printf 'Bundled fonts (fonts/) are licensed under the SIL Open Font License 1.1\n(Space Grotesk and JetBrains Mono; see fonts/*-OFL.txt).\n' > "$PKG_DIR/THIRD_PARTY_NOTICES.txt"
           fi
+          "$PKG_DIR/harpoon" --version >/dev/null
           "$PKG_DIR/harpoon" help >/dev/null
           "$PKG_DIR/harpoon" --demo ps >/dev/null
           cp README.md LICENSE "$PKG_DIR/"
-          tar -C dist -czf "dist/harpoon-${TAG}-${{ matrix.host }}.tar.gz" "harpoon-${TAG}-${{ matrix.host }}"
+          tar -C dist -cf - "harpoon-${TAG}-${{ matrix.host }}" | gzip -9 > "dist/harpoon-${TAG}-${{ matrix.host }}.tar.gz"
           ls -lh "dist/harpoon-${TAG}-${{ matrix.host }}.tar.gz"
 
       - name: Upload release tarball

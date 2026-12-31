@@ -52,6 +52,112 @@ priv fn first_diff_byte(a: str, b: str) -> u64 {
     lim
 }
 
+pub fn format_kube_context_name(raw: str) -> str {
+    // Parse AWS EKS ARNs: arn:aws:eks:<region>:<acct>:cluster/<name> -> "<name> (<region>)"
+    if raw.starts_with("arn:") && raw.contains(":eks:") && raw.contains(":cluster/") {
+        let parts = raw.split(":")
+        if parts.len() >= 6u64 {
+            let aws_region = parts[3]
+            let tail = parts[5]
+            let cluster = if tail.starts_with("cluster/") && tail.len() > 8u64 {
+                tail[8..tail.len()].clone()
+            } else {
+                tail.clone()
+            }
+            if !cluster.is_empty() && !aws_region.is_empty() {
+                return "$cluster ($aws_region)"
+            }
+        }
+    }
+    raw.clone()
+}
+
+priv fn format_kube_context_with_account(raw: str) -> str {
+    if raw.starts_with("arn:") && raw.contains(":eks:") && raw.contains(":cluster/") {
+        let parts = raw.split(":")
+        if parts.len() >= 6u64 {
+            let aws_region = parts[3]
+            let acct = parts[4]
+            let tail = parts[5]
+            let cluster = if tail.starts_with("cluster/") && tail.len() > 8u64 {
+                tail[8..tail.len()].clone()
+            } else {
+                tail.clone()
+            }
+            let acct_short = if acct.len() > 4u64 {
+                acct[acct.len() - 4u64..acct.len()].clone()
+            } else {
+                acct.clone()
+            }
+            if !cluster.is_empty() && !aws_region.is_empty() && !acct_short.is_empty() {
+                return "$cluster ($aws_region·$acct_short)"
+            }
+        }
+    }
+    raw.clone()
+}
+
+pub fn format_kube_context_labels(raws: [str], max_bytes: u64) -> Vec<str> {
+    let base: Vec<str> = []
+    for r in raws {
+        base.push(format_kube_context_name(r))
+    }
+    let resolved: Vec<str> = []
+    for i in 0..raws.len() {
+        let dup = for j in 0..raws.len() {
+            if i != j && base[i] == base[j] && raws[i] != raws[j] {
+                break true
+            }
+        } else {
+            false
+        }
+        if dup {
+            resolved.push(format_kube_context_with_account(raws[i]))
+        } else {
+            resolved.push(base[i].clone())
+        }
+    }
+    disambiguate_container_labels(resolved, max_bytes)
+}
+
+pub fn format_image_compact(img: str, max_bytes: u64) -> str {
+    if img.len() <= max_bytes {
+        return img.clone()
+    }
+    // Strip long registry hostname prefix (e.g. 123456789012.dkr.ecr.us-east-1.amazonaws.com/) so repo:tag survives.
+    let display = match try img.find("/") {
+        .Ok(slash) if slash > 0u64 && slash + 1u64 < img.len() => {
+            let host = img[0..slash].clone()
+            if host.contains(".") || host.contains(":") || host == "localhost" {
+                img[slash + 1u64..img.len()].clone()
+            } else {
+                img.clone()
+            }
+        },
+        _ => img.clone(),
+    }
+    truncate_middle_label(display, max_bytes)
+}
+
+priv fn format_event_ts_compact(ts: str) -> str {
+    if ts.is_empty() {
+        return "-"
+    }
+    // Compact RFC3339: "2026-04-02T14:22:09.123456Z" -> "04-02 14:22:09"
+    let base = match try ts.find(".") {
+        .Ok(dot) if dot > 0u64 => ts[0..dot].clone(),
+        _ => if ts.ends_with("Z") && ts.len() > 1u64 {
+            ts[0..ts.len() - 1u64].clone()
+        } else {
+            ts.clone()
+        },
+    }
+    if base.len() >= 19u64 && base.byte(4u64) == '-' && base.byte(10u64) == 'T' {
+        return "${base[5..10]} ${base[11..19]}"
+    }
+    truncate_middle_label(base, 19u64)
+}
+
 priv fn disambiguate_container_labels(containers: [str], max_bytes: u64) -> Vec<str> {
     let labels: Vec<str> = []
     for c in containers {
@@ -208,125 +314,253 @@ pub fn workload_badge_info(
     }
 }
 
+priv fn emblem_color_at_y(p: Palette, y128: f32) -> ui.Color {
+    let t = (y128 - 22.75) / 86.5
+    let tc = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    if tc < 0.48 {
+        let u = tc / 0.48
+        let r = (p.emblem_top_r + (p.emblem_mid_r - p.emblem_top_r) * u).to_u8()
+        let g = (p.emblem_top_g + (p.emblem_mid_g - p.emblem_top_g) * u).to_u8()
+        let b = (p.emblem_top_b + (p.emblem_mid_b - p.emblem_top_b) * u).to_u8()
+        ui.Color.srgb(r, g, b, 1.0)
+    } else {
+        let u = (tc - 0.48) / 0.52
+        let r = (p.emblem_mid_r + (p.emblem_low_r - p.emblem_mid_r) * u).to_u8()
+        let g = (p.emblem_mid_g + (p.emblem_low_g - p.emblem_mid_g) * u).to_u8()
+        let b = (p.emblem_mid_b + (p.emblem_low_b - p.emblem_mid_b) * u).to_u8()
+        ui.Color.srgb(r, g, b, 1.0)
+    }
+}
+
+priv fn draw_emblem_tri(
+    mut c: ui.canvas.Ctx,
+    p: Palette,
+    sc: f32,
+    dy: f32,
+    shadow: bool,
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    cx: f32,
+    cy: f32,
+) {
+    let pa = ui.canvas.Pt.new(ax * sc, ay * sc + dy)
+    let pb = ui.canvas.Pt.new(bx * sc, by * sc + dy)
+    let pc = ui.canvas.Pt.new(cx * sc, cy * sc + dy)
+    if shadow {
+        let sh = ui.Color.srgb(12u8, 2u8, 5u8, 0.45)
+        c.tri_solid(pa, pb, pc, sh, 0u32)
+    } else {
+        c.tri(pa, pb, pc, emblem_color_at_y(p, ay), emblem_color_at_y(p, by), emblem_color_at_y(p, cy), 0u32)
+    }
+}
+
+priv fn paint_emblem_mark(mut c: ui.canvas.Ctx, p: Palette, sc: f32, dy: f32, shadow: bool) {
+    draw_emblem_tri(mut c, p, sc, dy, shadow, 112.00, 22.90, 25.70, 109.20, 24.20, 109.20)
+    draw_emblem_tri(mut c, p, sc, dy, shadow, 112.00, 22.90, 24.20, 109.20, 17.30, 102.30)
+    draw_emblem_tri(mut c, p, sc, dy, shadow, 112.00, 22.90, 17.30, 102.30, 17.30, 100.80)
+    draw_emblem_tri(mut c, p, sc, dy, shadow, 112.00, 22.90, 17.30, 100.80, 51.80, 66.30)
+    draw_emblem_tri(mut c, p, sc, dy, shadow, 112.00, 22.90, 51.80, 66.30, 55.47, 62.04)
+    draw_emblem_tri(mut c, p, sc, dy, shadow, 112.00, 22.90, 55.47, 62.04, 56.87, 58.97)
+    draw_emblem_tri(mut c, p, sc, dy, shadow, 112.00, 22.90, 56.87, 58.97, 56.30, 57.01)
+    draw_emblem_tri(mut c, p, sc, dy, shadow, 112.00, 22.90, 56.30, 57.01, 54.05, 56.08)
+    draw_emblem_tri(mut c, p, sc, dy, shadow, 112.00, 22.90, 54.05, 56.08, 50.39, 56.10)
+    draw_emblem_tri(mut c, p, sc, dy, shadow, 112.00, 22.90, 50.39, 56.10, 45.61, 56.98)
+    draw_emblem_tri(mut c, p, sc, dy, shadow, 112.00, 22.90, 45.61, 56.98, 39.99, 58.65)
+    draw_emblem_tri(mut c, p, sc, dy, shadow, 112.00, 22.90, 39.99, 58.65, 33.83, 61.01)
+    draw_emblem_tri(mut c, p, sc, dy, shadow, 112.00, 22.90, 33.83, 61.01, 27.41, 63.99)
+    draw_emblem_tri(mut c, p, sc, dy, shadow, 27.41, 63.99, 21.00, 67.50, 28.77, 58.26)
+    draw_emblem_tri(mut c, p, sc, dy, shadow, 112.00, 22.90, 27.41, 63.99, 28.77, 58.26)
+    draw_emblem_tri(mut c, p, sc, dy, shadow, 112.00, 22.90, 28.77, 58.26, 37.28, 50.78)
+    draw_emblem_tri(mut c, p, sc, dy, shadow, 112.00, 22.90, 37.28, 50.78, 46.36, 44.78)
+    draw_emblem_tri(mut c, p, sc, dy, shadow, 46.36, 44.78, 55.84, 40.02, 65.56, 36.24)
+    draw_emblem_tri(mut c, p, sc, dy, shadow, 46.36, 44.78, 65.56, 36.24, 75.36, 33.17)
+    draw_emblem_tri(mut c, p, sc, dy, shadow, 46.36, 44.78, 75.36, 33.17, 85.07, 30.56)
+    draw_emblem_tri(mut c, p, sc, dy, shadow, 46.36, 44.78, 85.07, 30.56, 94.52, 28.15)
+    draw_emblem_tri(mut c, p, sc, dy, shadow, 46.36, 44.78, 94.52, 28.15, 103.55, 25.69)
+    draw_emblem_tri(mut c, p, sc, dy, shadow, 46.36, 44.78, 103.55, 25.69, 112.00, 22.90)
+}
+
+priv fn draw_harpoon_emblem(p: Palette, mut v: ui.View<Msg>) {
+    v.row("mark", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center }) { mut v =>
+        v.canvas("emblem", ui.Size { w: 22.0, h: 22.0 }) { mut c, _ =>
+            let sc: f32 = 22.0 / 128.0
+            paint_emblem_mark(mut c, p, sc, 0.0, false)
+        }
+    }
+}
+
 pub fn draw_status_badge(
     p: Palette,
+    f: Fonts,
     mut v: ui.View<Msg>,
     key: str,
     label: str,
     tone: ui.kit.BadgeTone,
 ) {
-    if tone == ui.kit.BadgeTone.Danger {
-        let bg_st = v.style(ui.Style {
-            bg: .Some(p.danger_badge_bg),
-            border: .Some(p.crimson.with_alpha(0.9)),
-            border_w: 1.0,
-            radius: 5.0,
-            pad: ui.Insets.xy(7.0, 2.0),
-        })
-        let txt_st = v.style(ui.Style {
-            font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
-            color: .Some(p.danger_badge_text),
-        })
-        v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: bg_st }) { mut v =>
-            v.text("lbl", label, txt_st)
-        }
-    } else {
-        ui.kit.badge(mut v, key, label, tone, .Dark)
+    let (bg, border, fg) = match tone {
+        .Danger => (p.danger_badge_bg, p.danger_border_strong.with_alpha(0.75), p.danger_badge_text),
+        .Ok => (p.ok_badge_bg, p.ok_badge_border, p.emerald),
+        .Warn => (p.warn_badge_bg, p.warn_badge_border, p.amber),
+        _ => (p.surface, p.border, p.text_muted),
+    }
+    let bg_st = v.style(ui.Style {
+        bg: .Some(bg),
+        border: .Some(border),
+        border_w: 1.0,
+        radius: RADIUS_BADGE,
+        pad: ui.Insets.xy(6.0, 2.0),
+    })
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.sized(10.5, f.tabular_mono),
+        color: .Some(fg),
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: bg_st }) { mut v =>
+        v.text("lbl", label, txt_st)
     }
 }
 
-priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
+priv fn draw_kbd(p: Palette, f: Fonts, mut v: ui.View<Msg>, key: str, label: str) {
+    let st = v.style(ui.Style {
+        bg: .Some(p.surface),
+        border: .Some(p.border),
+        border_w: 1.0,
+        radius: RADIUS_BADGE,
+        pad: ui.Insets.xy(5.0, 1.5),
+    })
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.sized(10.0, f.tabular_mono),
+        color: .Some(p.text_muted),
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: st }) { mut v =>
+        v.text("k", label, txt_st)
+    }
+}
+
+priv fn draw_divider(p: Palette, mut v: ui.View<Msg>, key: str) {
+    let div_st = v.style(ui.Style { bg: .Some(p.border) })
+    v.rect(key, ui.Box { h: .Fixed { pt: 1.0 }, style: div_st })
+}
+
+priv fn draw_sidebar(s: State, p: Palette, sidebar_w: f32, vp_h: f32, mut v: ui.View<Msg>) {
+    let f = s.fonts
     let is_k8s = s.provider == ProviderKind.Kubernetes
+    let pad_x: f32 = if sidebar_w < 200.0 { 10.0 } else { 14.0 }
     let sidebar_st = v.style(ui.Style {
         bg: .Some(p.sidebar),
         border: .Some(p.border),
         border_w: 1.0,
-        pad: ui.Insets.xy(14.0, 16.0),
+        pad: ui.Insets.xy(pad_x, 12.0),
     })
     let brand_st = v.style(ui.Style {
-        font: ui.Font.sized(15.0, ui.FACE_BOLD),
+        font: ui.Font.sized(15.5, f.bold),
         color: .Some(p.text),
     })
-    let dot_brand = v.style(ui.Style {
-        bg: .Some(p.crimson),
-        radius: 4.0,
-    })
     let section_st = v.style(ui.Style {
-        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+        font: ui.Font.sized(10.5, f.semibold),
         color: .Some(p.text_muted),
+    })
+    let prov_well = v.style(ui.Style {
+        bg: .Some(p.bg),
+        border: .Some(p.border),
+        border_w: 1.0,
+        radius: RADIUS_CARD,
+        pad: ui.Insets.all(2.0),
     })
     let pill_active = v.style(ui.Style {
         bg: .Some(p.surface_selected),
         hover_bg: .Some(p.surface_selected),
         border: .Some(p.selection_border),
-        border_w: 1.25,
-        radius: 6.0,
-        pad: ui.Insets.xy(10.0, 5.0),
+        border_w: 1.0,
+        radius: RADIUS_BADGE,
+        pad: ui.Insets.xy(10.0, 4.5),
     })
     let pill_muted = v.style(ui.Style {
-        bg: .Some(p.surface),
-        hover_bg: .Some(p.surface_hover),
-        border: .Some(p.border),
+        bg: .Some(p.bg),
+        hover_bg: .Some(p.surface),
+        border: .Some(p.bg),
         border_w: 1.0,
-        radius: 6.0,
-        pad: ui.Insets.xy(10.0, 5.0),
+        radius: RADIUS_BADGE,
+        pad: ui.Insets.xy(10.0, 4.5),
     })
     let text_active = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+        font: ui.Font.sized(12.0, f.semibold),
         color: .Some(p.text),
     })
     let text_muted_sm = v.style(ui.Style {
-        font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
+        font: ui.Font.sized(11.5, f.medium),
         color: .Some(p.text_muted),
     })
     let mono_muted = v.style(ui.Style {
-        font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO),
+        font: ui.Font.sized(11.0, f.tabular_mono),
         color: .Some(p.text_muted),
     })
 
-    v.col("sidebar", ui.Box { w: .Fixed { pt: 236.0 }, h: .Fill, gap: 14.0, style: sidebar_st }) { mut v =>
+    let ctx_chars: u64 = if sidebar_w < 200.0 { 18u64 } else if sidebar_w < 220.0 { 20u64 } else { 24u64 }
+    let stack_chars: u64 = if sidebar_w < 200.0 { 11u64 } else if sidebar_w < 220.0 { 13u64 } else { 16u64 }
+
+    v.col("sidebar", ui.Box { w: .Fixed { pt: sidebar_w }, h: .Fill, gap: 10.0, style: sidebar_st }) { mut v =>
         v.row("brand", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-            v.rect("mark", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: dot_brand })
-            v.text("name", "HARPOON", brand_st)
+            draw_harpoon_emblem(p, mut v)
+            v.text("name", "harpoon", brand_st)
             v.space()
-            ui.kit.badge(mut v, "ver", "0.1", .Neutral, .Dark)
+            draw_status_badge(p, f, mut v, "ver", "0.2", .Neutral)
         }
 
-        v.row("providers", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+        v.row("providers", ui.Box { h: .Hug, gap: 2.0, style: prov_well }) { mut v =>
             v.row("docker_tab", ui.Box { w: .Fill, h: .Hug, justify: .Center, style: if is_k8s { pill_muted } else { pill_active } }) { mut v =>
                 v.on_click(.SwitchProvider(.Docker))
                 v.text("lbl", "Docker", if is_k8s { text_muted_sm } else { text_active })
             }
             v.row("k8s_tab", ui.Box { w: .Fill, h: .Hug, justify: .Center, style: if is_k8s { pill_active } else { pill_muted } }) { mut v =>
                 v.on_click(.SwitchProvider(.Kubernetes))
-                v.text("lbl", "Kubernetes", if is_k8s { text_active } else { text_muted_sm })
+                v.text("lbl", if sidebar_w < 200.0 { "K8s" } else { "Kubernetes" }, if is_k8s { text_active } else { text_muted_sm })
             }
         }
 
         if is_k8s {
-            let ctx_name = if !s.active_context.is_empty() {
-                s.active_context.clone()
+            let raw_ctx_names: Vec<str> = []
+            let raw_clusters: Vec<str> = []
+            for c in s.kube_contexts {
+                raw_ctx_names.push(c.name.clone())
+                raw_clusters.push(c.cluster.clone())
+            }
+            let ctx_labels = format_kube_context_labels(raw_ctx_names, ctx_chars)
+            let cluster_labels = format_kube_context_labels(raw_clusters, ctx_chars)
+            let ctx_short = if !s.active_context.is_empty() {
+                let matched_lbl = ""
+                for i in 0..s.kube_contexts.len() {
+                    if s.kube_contexts[i].name == s.active_context {
+                        matched_lbl = ctx_labels[i].clone()
+                        break
+                    }
+                }
+                if !matched_lbl.is_empty() {
+                    matched_lbl
+                } else {
+                    truncate_middle_label(format_kube_context_name(s.active_context), ctx_chars)
+                }
             } else if !s.can_switch_context {
                 "external proxy"
             } else {
                 "unset"
             }
-            let ctx_short = truncate_middle_label(ctx_name, 24u64)
             let can_pick = !s.mutation_in_flight && s.can_switch_context && s.kube_contexts.len() > 1u64
             let ctx_btn_st = v.style(ui.Style {
                 bg: .Some(if s.context_picker_open { p.surface_selected } else { p.surface }),
                 hover_bg: .Some(if can_pick { p.surface_hover } else { p.surface }),
-                border: .Some(if s.context_picker_open { p.selection_border } else { p.border }),
+                border: .Some(if s.context_picker_open { p.focus_ring } else { p.border }),
                 border_w: 1.0,
-                radius: 6.0,
+                radius: RADIUS_CTRL,
                 pad: ui.Insets.xy(10.0, 6.0),
             })
             let ctx_val_st = v.style(ui.Style {
-                font: ui.Font.sized(11.5, ui.FACE_MONO),
+                font: ui.Font.sized(11.5, f.mono),
                 color: .Some(p.text),
             })
             let ctx_sub_st = v.style(ui.Style {
-                font: ui.Font.sized(10.0, ui.FACE_MONO),
+                font: ui.Font.sized(10.0, f.mono),
                 color: .Some(p.text_muted),
             })
             v.col("ctx_box", ui.Box { h: .Hug, gap: 5.0 }) { mut v =>
@@ -334,7 +568,7 @@ priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
                     v.text("lbl", "CONTEXT", section_st)
                     v.space()
                     let mode_lbl = if s.kube_managed_proxy { "MANAGED" } else { "PROXY" }
-                    ui.kit.badge(mut v, "ctx_mode", mode_lbl, .Neutral, .Dark)
+                    draw_status_badge(p, f, mut v, "ctx_mode", mode_lbl, .Neutral)
                 }
                 v.row("ctx_btn", ui.Box { h: .Hug, align: .Center, gap: 6.0, style: ctx_btn_st }) { mut v =>
                     if can_pick {
@@ -351,31 +585,31 @@ priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
                         bg: .Some(p.surface),
                         border: .Some(p.border_strong),
                         border_w: 1.0,
-                        radius: 6.0,
+                        radius: RADIUS_CARD,
                         pad: ui.Insets.all(4.0),
                     })
                     let est_h = (s.kube_contexts.len().to_f64()) * 40.0
-                    let scroll_h = (if est_h > 220.0 { 220.0 } else if est_h < 44.0 { 44.0 } else { est_h }).to_f32()
+                    let max_pick_h = if vp_h < 680.0 { 120.0 } else if vp_h < 780.0 { 168.0 } else { 220.0 }
+                    let scroll_h = (if est_h > max_pick_h { max_pick_h } else if est_h < 44.0 { 44.0 } else { est_h }).to_f32()
                     v.col("ctx_menu", ui.Box { h: .Hug, style: picker_st }) { mut v =>
                         v.scroll("ctx_scroll", ui.Box { h: .Fixed { pt: scroll_h }, gap: 2.0 }) { mut v =>
                             for i in 0..s.kube_contexts.len() {
                                 let c = s.kube_contexts[i]
                                 let is_cur = c.name == s.active_context
+                                let is_hi = i == s.context_picker_idx
                                 let opt_st = v.style(ui.Style {
-                                    bg: .Some(if is_cur { p.surface_selected } else { p.surface }),
+                                    bg: .Some(if is_cur || is_hi { p.surface_selected } else { p.surface }),
                                     hover_bg: .Some(p.surface_hover),
-                                    border: .Some(if is_cur { p.selection_border } else { p.surface }),
+                                    border: .Some(if is_hi { p.focus_ring } else if is_cur { p.selection_border } else { p.surface }),
                                     border_w: 1.0,
-                                    radius: 4.0,
+                                    radius: RADIUS_BADGE,
                                     pad: ui.Insets.xy(8.0, 5.0),
                                 })
-                                let c_short = truncate_middle_label(c.name, 24u64)
                                 v.col_at("ctx_opt", i, ui.Box { h: .Hug, gap: 2.0, style: opt_st }) { mut v =>
                                     v.on_click(.SwitchContext(i))
-                                    v.text("n", c_short, if is_cur { text_active } else { text_muted_sm })
+                                    v.text("n", ctx_labels[i], if is_cur || is_hi { text_active } else { text_muted_sm })
                                     if !c.cluster.is_empty() {
-                                        let cl_short = truncate_middle_label(c.cluster, 24u64)
-                                        v.text("cl", cl_short, ctx_sub_st)
+                                        v.text("cl", cluster_labels[i], ctx_sub_st)
                                     }
                                 }
                             }
@@ -386,13 +620,13 @@ priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
                     v.row("ns_scope", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                         v.text("lbl", "NAMESPACE", section_st)
                         v.space()
-                        ui.kit.badge(mut v, "ns_val", truncate_middle_label(s.kube_namespace, 18u64), .Neutral, .Dark)
+                        draw_status_badge(p, f, mut v, "ns_val", truncate_middle_label(s.kube_namespace, stack_chars), .Neutral)
                     }
                 }
             }
         }
 
-        ui.kit.divider_h(mut v, "div_top", .Dark)
+        draw_divider(p, mut v, "div_top")
         v.text("sec_stacks", if is_k8s { "NAMESPACES" } else { "STACKS" }, section_st)
 
         let all_selected = s.selected_stack is StackFilter.All
@@ -401,11 +635,11 @@ priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
             hover_bg: .Some(p.surface_hover),
             border: .Some(if all_selected { p.selection_border } else { p.sidebar }),
             border_w: 1.0,
-            radius: 6.0,
-            pad: ui.Insets.xy(10.0, 7.0),
+            radius: RADIUS_CTRL,
+            pad: ui.Insets.xy(10.0, 6.5),
         })
         let all_lbl_st = v.style(ui.Style {
-            font: ui.Font.sized(12.5, if all_selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }),
+            font: ui.Font.sized(12.5, if all_selected { f.semibold } else { f.medium }),
             color: .Some(if all_selected { p.text } else { p.text_secondary }),
         })
         v.row("all_stacks", ui.Box { h: .Hug, align: .Center, gap: 6.0, style: all_row_st }) { mut v =>
@@ -414,11 +648,16 @@ priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
             v.space()
             v.text("cnt", "${s.all_workloads.len()}", mono_muted)
             if s.issue_count > 0 {
-                draw_status_badge(p, mut v, "err", "${s.issue_count}", .Danger)
+                draw_status_badge(p, f, mut v, "err", "${s.issue_count}", .Danger)
             }
         }
 
-        v.scroll("stack_list", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+        let raw_stack_names: Vec<str> = []
+        for st in s.stacks {
+            raw_stack_names.push(st.name.clone())
+        }
+        let stack_labels = disambiguate_container_labels(raw_stack_names, stack_chars)
+        v.scroll("stack_list", ui.Box { h: .Fill, gap: 3.0 }) { mut v =>
             for i in 0..s.stacks.len() {
                 let st = s.stacks[i]
                 let active = match s.selected_stack {
@@ -430,81 +669,103 @@ priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
                     hover_bg: .Some(p.surface_hover),
                     border: .Some(if active { p.selection_border } else { p.sidebar }),
                     border_w: 1.0,
-                    radius: 6.0,
-                    pad: ui.Insets.xy(10.0, 7.0),
+                    radius: RADIUS_CTRL,
+                    pad: ui.Insets.xy(10.0, 6.5),
                 })
                 let lbl_st = v.style(ui.Style {
-                    font: ui.Font.sized(12.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }),
+                    font: ui.Font.sized(12.5, if active { f.semibold } else { f.regular }),
                     color: .Some(if active { p.text } else { p.text_secondary }),
                 })
                 v.row_at("stack", i, ui.Box { h: .Hug, align: .Center, gap: 6.0, style: row_st }) { mut v =>
                     v.on_click(.SelectStack(i))
-                    v.text("name", truncate_middle_label(st.name, 16u64), lbl_st)
+                    v.text("name", stack_labels[i], lbl_st)
                     v.space()
                     v.text("ratio", "${st.running_count}/${st.workloads.len()}", mono_muted)
                     if st.unhealthy_count > 0 {
-                        draw_status_badge(p, mut v, "warn", "${st.unhealthy_count}", .Danger)
+                        draw_status_badge(p, f, mut v, "warn", "${st.unhealthy_count}", .Danger)
                     }
                 }
             }
         }
 
-        ui.kit.divider_h(mut v, "div_keys", .Dark)
+        let settings_row_st = v.style(ui.Style {
+            bg: .Some(if s.settings_open { p.surface_selected } else { p.sidebar }),
+            hover_bg: .Some(p.surface_hover),
+            border: .Some(if s.settings_open { p.selection_border } else { p.sidebar }),
+            border_w: 1.0,
+            radius: RADIUS_CTRL,
+            pad: ui.Insets.xy(10.0, 6.0),
+        })
+        let settings_lbl_st = v.style(ui.Style {
+            font: ui.Font.sized(12.5, if s.settings_open { f.semibold } else { f.medium }),
+            color: .Some(if s.settings_open { p.text } else { p.text_secondary }),
+        })
+        v.row("btn_settings", ui.Box { h: .Hug, align: .Center, gap: 6.0, style: settings_row_st }) { mut v =>
+            v.on_click(.ToggleSettings)
+            v.text("lbl", "Settings", settings_lbl_st)
+            v.space()
+            draw_kbd(p, f, mut v, "k_set", ",")
+        }
+
+        if vp_h >= 690.0 && !(s.context_picker_open && vp_h < 800.0) {
+            draw_divider(p, mut v, "div_keys")
+            v.text("sec_keys", "SHORTCUTS", section_st)
         v.col("hints", ui.Box { h: .Hug, gap: 5.0 }) { mut v =>
             v.row("h1", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                ui.kit.kbd(mut v, "jk", "j/k", .Dark)
+                draw_kbd(p, f, mut v, "jk", "j/k")
                 v.text("l1", "Move", text_muted_sm)
                 v.space()
-                ui.kit.kbd(mut v, "slash", "/", .Dark)
+                draw_kbd(p, f, mut v, "slash", "/")
                 v.text("l_s", "Search", text_muted_sm)
             }
             v.row("h2", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                ui.kit.kbd(mut v, "t", "t", .Dark)
+                draw_kbd(p, f, mut v, "t", "t")
                 v.text("l3", "Map", text_muted_sm)
                 v.space()
-                ui.kit.kbd(mut v, "p", "p", .Dark)
+                draw_kbd(p, f, mut v, "p", "p")
                 v.text("l_p", "Runtime", text_muted_sm)
             }
             v.row("h3", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                ui.kit.kbd(mut v, "e", "e", .Dark)
+                draw_kbd(p, f, mut v, "e", "e")
                 v.text("l2", "Errors", text_muted_sm)
                 v.space()
-                ui.kit.kbd(mut v, "n", "n", .Dark)
+                draw_kbd(p, f, mut v, "n", "n")
                 v.text("l_n", "Order", text_muted_sm)
             }
             v.row("h4", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                ui.kit.kbd(mut v, "f", "f", .Dark)
+                draw_kbd(p, f, mut v, "f", "f")
                 v.text("l_f", "Follow", text_muted_sm)
                 v.space()
-                ui.kit.kbd(mut v, "a", "a", .Dark)
+                draw_kbd(p, f, mut v, "a", "a")
                 v.text("l_a", "Auto", text_muted_sm)
             }
             v.row("h5", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                ui.kit.kbd(mut v, "x", "x", .Dark)
+                draw_kbd(p, f, mut v, "x", "x")
                 v.text("l_x", "Explain", text_muted_sm)
                 v.space()
-                ui.kit.kbd(mut v, "g", "g", .Dark)
+                draw_kbd(p, f, mut v, "g", "g")
                 v.text("l_g", "Grep", text_muted_sm)
             }
             v.row("h6", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                ui.kit.kbd(mut v, "c", "c", .Dark)
+                draw_kbd(p, f, mut v, "c", "c")
                 v.text("l_c", "Copy AI", text_muted_sm)
                 v.space()
-                ui.kit.kbd(mut v, "v", "v", .Dark)
+                draw_kbd(p, f, mut v, "v", "v")
                 v.text("l_v", "Verify", text_muted_sm)
             }
             v.row("h7", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
                 if is_k8s {
-                    ui.kit.kbd(mut v, "b", "b", .Dark)
+                    draw_kbd(p, f, mut v, "b", "b")
                     v.text("l_b", "Prev Log", text_muted_sm)
                 } else {
-                    ui.kit.kbd(mut v, "s", "s", .Dark)
+                    draw_kbd(p, f, mut v, "s", "s")
                     v.text("l_sh", "Shell", text_muted_sm)
                 }
                 v.space()
-                ui.kit.kbd(mut v, "tabs", if is_k8s { "1-4" } else { "1-3" }, .Dark)
+                draw_kbd(p, f, mut v, "tabs", if is_k8s { "1-4" } else { "1-3" })
                 v.text("l_tabs", "Tabs", text_muted_sm)
             }
+        }
         }
     }
 }
@@ -520,6 +781,7 @@ priv enum BtnKind {
 
 priv fn draw_btn(
     p: Palette,
+    f: Fonts,
     mut v: ui.View<Msg>,
     key: str,
     label: str,
@@ -528,10 +790,10 @@ priv fn draw_btn(
     move msg: Msg,
 ) {
     let (bg, hover, pressed, border, fg) = match kind {
-        .Danger => (p.crimson, p.crimson_hover, p.crimson_pressed, p.crimson_hover, p.text),
-        .Live => (p.emerald.with_alpha(0.18), p.emerald.with_alpha(0.28), p.emerald.with_alpha(0.14), p.emerald.with_alpha(0.75), p.emerald),
-        .Active => (p.surface_selected, p.surface_hover, p.sidebar, p.selection_border, p.text),
-        .Secondary => (p.surface, p.surface_hover, p.sidebar, p.border_strong, p.text_secondary),
+        .Danger => (p.crimson, p.crimson_hover, p.crimson_pressed, p.crimson_hover, p.danger_btn_text),
+        .Live => (p.emerald.with_alpha(0.16), p.emerald.with_alpha(0.24), p.emerald.with_alpha(0.12), p.emerald.with_alpha(0.55), p.emerald),
+        .Active => (p.surface_selected, p.surface_hover, p.sidebar, p.focus_ring, p.text),
+        .Secondary => (p.surface, p.surface_hover, p.sidebar, p.border, p.text_secondary),
         .Ghost => (p.bg.with_alpha(0.0), p.surface_hover, p.surface, p.bg.with_alpha(0.0), p.text_secondary),
     }
     let st = v.style(ui.Style {
@@ -540,12 +802,12 @@ priv fn draw_btn(
         pressed_bg: .Some(if disabled { bg } else { pressed }),
         border: .Some(border),
         border_w: 1.0,
-        radius: 6.0,
+        radius: RADIUS_CTRL,
         pad: ui.Insets.xy(10.0, 5.0),
         opacity: if disabled { 0.4 } else { 1.0 },
     })
     let txt_st = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+        font: ui.Font.sized(12.0, f.medium),
         color: .Some(fg),
     })
     v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: st }) { mut v =>
@@ -558,6 +820,7 @@ priv fn draw_btn(
 
 priv fn draw_seg_item(
     p: Palette,
+    f: Fonts,
     mut v: ui.View<Msg>,
     key: str,
     label: str,
@@ -567,13 +830,13 @@ priv fn draw_seg_item(
     let st = v.style(ui.Style {
         bg: .Some(if active { p.surface_selected } else { p.sidebar }),
         hover_bg: .Some(p.surface_hover),
-        border: .Some(if active { p.border_strong } else { p.sidebar }),
+        border: .Some(if active { p.selection_border } else { p.sidebar }),
         border_w: 1.0,
-        radius: 5.0,
+        radius: RADIUS_BADGE,
         pad: ui.Insets.xy(10.0, 4.0),
     })
     let txt_st = v.style(ui.Style {
-        font: ui.Font.sized(12.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }),
+        font: ui.Font.sized(12.0, if active { f.semibold } else { f.medium }),
         color: .Some(if active { p.text } else { p.text_muted }),
     })
     v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: st }) { mut v =>
@@ -582,27 +845,36 @@ priv fn draw_seg_item(
     }
 }
 
-priv fn draw_topbar(s: State, p: Palette, visible_count: u64, mut v: ui.View<Msg>) {
+priv fn draw_topbar(s: State, p: Palette, visible_count: u64, main_w: f32, mut v: ui.View<Msg>) {
+    let f = s.fonts
     let is_k8s = s.provider == ProviderKind.Kubernetes
+    let compact = main_w < 980.0
+    let tight = main_w < 600.0
     let bar_st = v.style(ui.Style {
         bg: .Some(p.bg),
         border: .Some(p.border),
         border_w: 1.0,
-        pad: ui.Insets.xy(14.0, 10.0),
+        pad: ui.Insets.xy(if tight { 10.0 } else { 14.0 }, if compact { 6.0 } else { 9.0 }),
+    })
+    let bar2_st = v.style(ui.Style {
+        bg: .Some(p.sidebar),
+        border: .Some(p.border),
+        border_w: 1.0,
+        pad: ui.Insets.xy(if tight { 10.0 } else { 14.0 }, 5.0),
     })
     let seg_st = v.style(ui.Style {
         bg: .Some(p.sidebar),
         border: .Some(p.border),
         border_w: 1.0,
-        radius: 7.0,
+        radius: RADIUS_CARD,
         pad: ui.Insets.all(2.0),
     })
     let title_st = v.style(ui.Style {
-        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD),
+        font: ui.Font.sized(if tight { 13.5 } else { 15.0 }, f.semibold),
         color: .Some(p.text),
     })
     let sub_st = v.style(ui.Style {
-        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+        font: ui.Font.sized(11.0, f.tabular_mono),
         color: .Some(p.text_muted),
     })
     let sep_st = v.style(ui.Style {
@@ -630,31 +902,34 @@ priv fn draw_topbar(s: State, p: Palette, visible_count: u64, mut v: ui.View<Msg
         .Some(w) => w.managed_by is .Some(_),
         .None => false,
     }
+    let confirm_armed = s.confirm_recreate
+        && !s.selected_id.is_empty()
+        && s.selected_id == s.confirm_recreate_id
+        && s.selected_uid == s.confirm_recreate_uid
 
     let search_st = v.style(ui.Style {
         bg: .Some(p.sidebar),
-        border: .Some(if !s.search_query.is_empty() { p.selection_border } else { p.border_strong }),
+        border: .Some(if !s.search_query.is_empty() { p.focus_ring } else { p.border }),
         border_w: 1.0,
-        radius: 6.0,
+        radius: RADIUS_CTRL,
         pad: ui.Insets.xy(8.0, 4.0),
-        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+        font: ui.Font.sized(12.0, f.regular),
         color: .Some(p.text),
         focus_for: search_field_id(),
     })
+    let search_w: f32 = if tight { 108.0 } else if compact { 160.0 } else { 136.0 }
     let search_spec = ui.FieldSpec {
-        w: ui.Sizing.Fixed { pt: 136.0 },
+        w: ui.Sizing.Fixed { pt: search_w },
         h: ui.Sizing.Fixed { pt: 28.0 },
         style: search_st,
     }
+    let title_cap: u64 = if tight { 12u64 } else { 20u64 }
 
     v.row("topbar", ui.Box { h: .Hug, align: .Center, gap: 6.0, style: bar_st }) { mut v =>
         v.col("head", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
-            v.row("line", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                v.text("title", truncate_middle_label(heading, 20u64), title_st)
-                ui.kit.badge(mut v, "mode", mode_lbl, mode_tone, .Dark)
-                if s.in_flight_ops > 0u64 && !s.busy_label.is_empty() {
-                    ui.kit.badge(mut v, "busy", s.busy_label, .Neutral, .Dark)
-                }
+            v.row("line", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.text("title", truncate_middle_label(heading, title_cap), title_st)
+                draw_status_badge(p, f, mut v, "mode", mode_lbl, mode_tone)
             }
             v.text("sub", "${visible_count} shown", sub_st)
         }
@@ -662,38 +937,97 @@ priv fn draw_topbar(s: State, p: Palette, visible_count: u64, mut v: ui.View<Msg
         v.space()
 
         v.field("search_input", "Filter... (/)", s.search_query, search_spec, { move next => .SetSearch(move next) })
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .BlurInput)
+        v.on_key(ui.KeyIn.Escape, ui.Mods {}, .BlurInput)
+        v.on_key(ui.KeyIn.Up, ui.Mods {}, .Noop)
+        v.on_key(ui.KeyIn.Down, ui.Mods {}, .Noop)
         if !s.search_query.is_empty() {
-            draw_btn(p, mut v, "btn_clear_search", "Clear", .Ghost, false, .ClearSearch)
+            draw_btn(p, f, mut v, "btn_clear_search", "Clear", .Ghost, false, .ClearSearch)
         }
 
-        v.row("seg_view", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: seg_st }) { mut v =>
-            draw_seg_item(p, mut v, "view_list", "List", s.main_view == MainView.List, .SetMainView(.List))
-            draw_seg_item(p, mut v, "view_topo", "Topology", s.main_view == MainView.Topology, .SetMainView(.Topology))
-        }
+        if !compact {
+            v.row("seg_view", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: seg_st }) { mut v =>
+                draw_seg_item(p, f, mut v, "view_list", "List", s.main_view == MainView.List, .SetMainView(.List))
+                draw_seg_item(p, f, mut v, "view_topo", "Topology", s.main_view == MainView.Topology, .SetMainView(.Topology))
+            }
 
-        v.row("seg_flt", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: seg_st }) { mut v =>
-            draw_seg_item(p, mut v, "flt_all", "All", s.filter_mode == FilterMode.All, .SetFilter(.All))
-            draw_seg_item(p, mut v, "flt_bad", "Unhealthy (${scoped_bad})", s.filter_mode == FilterMode.Unhealthy, .SetFilter(.Unhealthy))
-        }
+            v.row("seg_flt", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: seg_st }) { mut v =>
+                draw_seg_item(p, f, mut v, "flt_all", "All", s.filter_mode == FilterMode.All, .SetFilter(.All))
+                draw_seg_item(p, f, mut v, "flt_bad", "Unhealthy (${scoped_bad})", s.filter_mode == FilterMode.Unhealthy, .SetFilter(.Unhealthy))
+            }
 
-        v.rect("sep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 18.0 }, style: sep_st })
+            v.rect("sep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 18.0 }, style: sep_st })
 
-        if is_k8s {
-            let lbl = if s.confirm_recreate { "Confirm Delete?" } else { "Recreate Pod" }
-            let kind = if s.confirm_recreate { BtnKind.Danger } else { BtnKind.Secondary }
-            draw_btn(p, mut v, "btn_restart", lbl, kind, s.mutation_in_flight || !has_sel || !is_managed, .RestartSelected)
-        } else {
-            draw_btn(p, mut v, "btn_start", "Start", .Secondary, s.mutation_in_flight || !has_sel || is_running, .StartSelected)
-            draw_btn(p, mut v, "btn_stop", "Stop", .Secondary, s.mutation_in_flight || !has_sel || !is_running, .StopSelected)
-            draw_btn(p, mut v, "btn_restart", "Restart", .Secondary, s.mutation_in_flight || !has_sel, .RestartSelected)
+            if is_k8s {
+                let lbl = if confirm_armed { "Confirm Delete?" } else { "Recreate Pod" }
+                let kind = if confirm_armed { BtnKind.Danger } else { BtnKind.Secondary }
+                draw_btn(p, f, mut v, "btn_restart", lbl, kind, s.mutation_in_flight || !has_sel || !is_managed, .RestartSelected)
+            } else {
+                draw_btn(p, f, mut v, "btn_start", "Start", .Secondary, s.mutation_in_flight || !has_sel || is_running, .StartSelected)
+                draw_btn(p, f, mut v, "btn_stop", "Stop", .Secondary, s.mutation_in_flight || !has_sel || !is_running, .StopSelected)
+                draw_btn(p, f, mut v, "btn_restart", "Restart", .Secondary, s.mutation_in_flight || !has_sel, .RestartSelected)
+            }
+            draw_btn(p, f, mut v, "btn_auto", if s.auto_refresh { "Auto ${s.auto_refresh_secs}s" } else { "Auto" }, if s.auto_refresh { BtnKind.Active } else { BtnKind.Secondary }, false, .ToggleAutoRefresh)
+            draw_btn(p, f, mut v, "btn_refresh", if s.connected { "Refresh" } else { "Retry" }, .Secondary, s.mutation_in_flight, .Refresh)
         }
-        draw_btn(p, mut v, "btn_auto", if s.auto_refresh { "Auto 5s" } else { "Auto" }, if s.auto_refresh { BtnKind.Active } else { BtnKind.Secondary }, false, .ToggleAutoRefresh)
-        draw_btn(p, mut v, "btn_refresh", if s.connected { "Refresh" } else { "Retry" }, .Secondary, s.mutation_in_flight, .Refresh)
+    }
+
+    if compact {
+        v.row("topbar_actions", ui.Box { h: .Hug, align: .Center, gap: 6.0, style: bar2_st }) { mut v =>
+            v.row("seg_view", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: seg_st }) { mut v =>
+                draw_seg_item(p, f, mut v, "view_list", "List", s.main_view == MainView.List, .SetMainView(.List))
+                draw_seg_item(p, f, mut v, "view_topo", if tight { "Map" } else { "Topology" }, s.main_view == MainView.Topology, .SetMainView(.Topology))
+            }
+            v.row("seg_flt", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: seg_st }) { mut v =>
+                draw_seg_item(p, f, mut v, "flt_all", "All", s.filter_mode == FilterMode.All, .SetFilter(.All))
+                draw_seg_item(p, f, mut v, "flt_bad", if tight { "Bad (${scoped_bad})" } else { "Unhealthy (${scoped_bad})" }, s.filter_mode == FilterMode.Unhealthy, .SetFilter(.Unhealthy))
+            }
+            v.space()
+            if is_k8s {
+                let lbl = if confirm_armed { "Confirm?" } else if tight { "Recreate" } else { "Recreate Pod" }
+                let kind = if confirm_armed { BtnKind.Danger } else { BtnKind.Secondary }
+                draw_btn(p, f, mut v, "btn_restart", lbl, kind, s.mutation_in_flight || !has_sel || !is_managed, .RestartSelected)
+            } else {
+                if !tight {
+                    draw_btn(p, f, mut v, "btn_start", "Start", .Secondary, s.mutation_in_flight || !has_sel || is_running, .StartSelected)
+                    draw_btn(p, f, mut v, "btn_stop", "Stop", .Secondary, s.mutation_in_flight || !has_sel || !is_running, .StopSelected)
+                }
+                draw_btn(p, f, mut v, "btn_restart", "Restart", .Secondary, s.mutation_in_flight || !has_sel, .RestartSelected)
+            }
+            draw_btn(p, f, mut v, "btn_auto", if s.auto_refresh { "Auto ${s.auto_refresh_secs}s" } else { "Auto" }, if s.auto_refresh { BtnKind.Active } else { BtnKind.Secondary }, false, .ToggleAutoRefresh)
+            draw_btn(p, f, mut v, "btn_refresh", if s.connected { if tight { "Sync" } else { "Refresh" } } else { "Retry" }, .Secondary, s.mutation_in_flight, .Refresh)
+        }
     }
 }
 
-priv fn draw_table(s: State, p: Palette, visible: [domain.Workload], mut v: ui.View<Msg>) {
+priv fn draw_table(s: State, p: Palette, visible: [domain.Workload], main_w: f32, mut v: ui.View<Msg>) {
+    let f = s.fonts
     let is_k8s = s.provider == ProviderKind.Kubernetes
+    let show_restarts = main_w >= 540.0
+    let show_ports = main_w >= 680.0
+    let show_image = main_w >= 820.0
+    let fixed_used: f32 = 44.0 + 7.0 + 96.0 + 48.0 + 30.0
+        + (if show_restarts { 78.0 } else { 0.0 })
+        + (if show_ports { 126.0 } else { 0.0 })
+    let flex_pool: f32 = if main_w > fixed_used + 140.0 { main_w - fixed_used } else { 140.0 }
+    let img_w: f32 = if show_image {
+        let raw_img = flex_pool * 0.42
+        if raw_img < 140.0 { 140.0 } else if raw_img > 420.0 { 420.0 } else { raw_img }
+    } else {
+        0.0
+    }
+    let name_w: f32 = if show_image {
+        let nw = flex_pool - img_w - 16.0
+        if nw < 160.0 { 160.0 } else { nw }
+    } else {
+        if flex_pool < 140.0 { 140.0 } else { flex_pool }
+    }
+    let name_chars_raw = (name_w / 7.8).to_u64()
+    let name_chars = if name_chars_raw < 14u64 { 14u64 } else if name_chars_raw > 72u64 { 72u64 } else { name_chars_raw }
+    let sub_chars = if name_chars > 2u64 { name_chars - 2u64 } else { 12u64 }
+    let img_chars_raw = (img_w / 7.2).to_u64()
+    let img_chars = if img_chars_raw < 16u64 { 16u64 } else if img_chars_raw > 56u64 { 56u64 } else { img_chars_raw }
+
     let head_st = v.style(ui.Style {
         bg: .Some(p.sidebar),
         border: .Some(p.border),
@@ -701,55 +1035,69 @@ priv fn draw_table(s: State, p: Palette, visible: [domain.Workload], mut v: ui.V
         pad: ui.Insets.xy(22.0, 7.0),
     })
     let col_lbl = v.style(ui.Style {
-        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+        font: ui.Font.sized(10.5, f.semibold),
         color: .Some(p.text_muted),
     })
     let name_st = v.style(ui.Style {
-        font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
+        font: ui.Font.sized(13.0, f.medium),
         color: .Some(p.text),
     })
     let mono_sub = v.style(ui.Style {
-        font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO),
+        font: ui.Font.sized(11.0, f.tabular_mono),
         color: .Some(p.text_muted),
     })
     let mono_val = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO),
+        font: ui.Font.sized(12.0, f.tabular_mono),
         color: .Some(p.text_secondary),
     })
     let mono_bad = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO),
+        font: ui.Font.sized(12.0, f.tabular_mono),
         color: .Some(p.crimson_text),
     })
     let img_st = v.style(ui.Style {
-        font: ui.Font.sized(11.5, ui.FACE_MONO),
+        font: ui.Font.sized(11.5, f.mono),
         color: .Some(p.text_muted),
     })
 
+    let raw_names: Vec<str> = []
+    for w in visible {
+        raw_names.push(w.name.clone())
+    }
+    let name_labels = disambiguate_container_labels(raw_names, name_chars)
+
     v.col("table_wrap", ui.Box { h: .Fill }) { mut v =>
-        v.row("thead", ui.Box { h: .Hug, gap: 12.0, align: .Center, style: head_st }) { mut v =>
-            v.rect("h_dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 1.0 } })
-            v.row("h_name", ui.Box { w: .Fixed { pt: 235.0 }, h: .Hug }) { mut v =>
+        v.row("thead", ui.Box { h: .Hug, gap: 10.0, align: .Center, style: head_st }) { mut v =>
+            v.rect("h_dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 1.0 } })
+            v.row("h_name", ui.Box { w: .Fill, h: .Hug }) { mut v =>
                 v.text("c_name", if is_k8s { "POD" } else { "CONTAINER" }, col_lbl)
             }
-            v.row("h_status", ui.Box { w: .Fixed { pt: 102.0 }, h: .Hug }) { mut v =>
+            v.row("h_status", ui.Box { w: .Fixed { pt: 96.0 }, h: .Hug }) { mut v =>
                 v.text("c_status", "STATUS", col_lbl)
             }
-            v.row("h_ready", ui.Box { w: .Fixed { pt: 54.0 }, h: .Hug }) { mut v =>
+            v.row("h_ready", ui.Box { w: .Fixed { pt: 48.0 }, h: .Hug }) { mut v =>
                 v.text("c_ready", "READY", col_lbl)
             }
-            v.row("h_restarts", ui.Box { w: .Fixed { pt: 68.0 }, h: .Hug }) { mut v =>
-                v.text("c_restarts", "RESTARTS", col_lbl)
+            if show_restarts {
+                v.row("h_restarts", ui.Box { w: .Fixed { pt: 68.0 }, h: .Hug }) { mut v =>
+                    v.text("c_restarts", "RESTARTS", col_lbl)
+                }
             }
-            v.row("h_ports", ui.Box { w: .Fixed { pt: 155.0 }, h: .Hug }) { mut v =>
-                v.text("c_ports", "PORTS", col_lbl)
+            if show_ports {
+                v.row("h_ports", ui.Box { w: .Fixed { pt: 116.0 }, h: .Hug }) { mut v =>
+                    v.text("c_ports", "PORTS", col_lbl)
+                }
             }
-            v.space()
-            v.text("c_image", "IMAGE", col_lbl)
+            if show_image {
+                v.row("h_img", ui.Box { w: .Fixed { pt: img_w }, h: .Hug, justify: .End }) { mut v =>
+                    v.text("c_image", "IMAGE", col_lbl)
+                }
+            }
         }
 
         v.scroll("tbody", ui.Box { h: .Fill, pad: ui.Insets.xy(10.0, 8.0), gap: 4.0 }) { mut v =>
             if !s.connected {
-                v.text("disc", s.status_banner, mono_bad)
+                let disc_msg = if !s.connection_error.is_empty() { s.connection_error.clone() } else { s.status_banner.clone() }
+                v.text("disc", disc_msg, mono_bad)
             } else if visible.is_empty() {
                 v.text("empty", if is_k8s { "No pods match the current filter." } else { "No containers match the current filter." }, img_st)
             } else {
@@ -757,7 +1105,9 @@ priv fn draw_table(s: State, p: Palette, visible: [domain.Workload], mut v: ui.V
                     let w = visible[i]
                     let is_sel = w.id == s.selected_id
                     let is_bad = domain.is_workload_unhealthy(w)
-                    let row_bg = if is_sel {
+                    let row_bg = if is_sel && is_bad {
+                        p.danger_selected
+                    } else if is_sel {
                         p.surface_selected
                     } else if is_bad {
                         p.danger_soft
@@ -765,9 +1115,9 @@ priv fn draw_table(s: State, p: Palette, visible: [domain.Workload], mut v: ui.V
                         p.surface
                     }
                     let row_border = if is_sel {
-                        p.selection_border
+                        p.focus_ring
                     } else if is_bad {
-                        p.crimson.with_alpha(0.5)
+                        p.danger_border.with_alpha(0.45)
                     } else {
                         p.border
                     }
@@ -775,19 +1125,19 @@ priv fn draw_table(s: State, p: Palette, visible: [domain.Workload], mut v: ui.V
                         bg: .Some(row_bg),
                         hover_bg: .Some(p.surface_hover),
                         border: .Some(row_border),
-                        border_w: if is_sel { 1.5 } else { 1.0 },
-                        radius: 6.0,
+                        border_w: 1.0,
+                        radius: RADIUS_CTRL,
                         pad: ui.Insets.xy(12.0, 8.0),
                     })
                     let dot_st = v.style(ui.Style {
                         bg: .Some(status_dot_color(p, w)),
-                        radius: 4.0,
+                        radius: RADIUS_DOT,
                     })
                     let (badge_txt, badge_tone) = workload_badge_info(w.state, w.health, w.status_text, domain.is_clean_exit(w))
-                    v.row_at("wrow", i, ui.Box { h: .Hug, gap: 12.0, align: .Center, style: row_st }) { mut v =>
+                    v.row_at("wrow", i, ui.Box { h: .Hug, gap: 10.0, align: .Center, style: row_st }) { mut v =>
                         v.on_click(.SelectWorkload(i))
-                        v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_st })
-                        v.col("ident", ui.Box { w: .Fixed { pt: 235.0 }, h: .Hug, gap: 2.0 }) { mut v =>
+                        v.rect("dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot_st })
+                        v.col("ident", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                             let sub_id = if is_k8s {
                                 match w.stack {
                                     .Some(ns) => ns.clone(),
@@ -796,30 +1146,37 @@ priv fn draw_table(s: State, p: Palette, visible: [domain.Workload], mut v: ui.V
                             } else {
                                 w.short_id.clone()
                             }
-                            v.text("name", truncate_middle_label(w.name, 30u64), name_st)
-                            v.text("id", truncate_middle_label(sub_id, 28u64), mono_sub)
+                            v.text("name", name_labels[i], name_st)
+                            v.text("id", truncate_middle_label(sub_id, sub_chars), mono_sub)
                         }
-                        v.row("st_wrap", ui.Box { w: .Fixed { pt: 102.0 }, h: .Hug, align: .Center }) { mut v =>
-                            draw_status_badge(p, mut v, "badge", badge_txt, badge_tone)
+                        v.row("st_wrap", ui.Box { w: .Fixed { pt: 96.0 }, h: .Hug, align: .Center }) { mut v =>
+                            draw_status_badge(p, f, mut v, "badge", badge_txt, badge_tone)
                         }
-                        v.row("rdy_wrap", ui.Box { w: .Fixed { pt: 54.0 }, h: .Hug, align: .Center }) { mut v =>
+                        v.row("rdy_wrap", ui.Box { w: .Fixed { pt: 48.0 }, h: .Hug, align: .Center }) { mut v =>
                             let rdy_st = if w.ready_containers < w.total_containers { mono_bad } else { mono_val }
                             v.text("rdy", "${w.ready_containers}/${w.total_containers}", rdy_st)
                         }
-                        v.row("rst_wrap", ui.Box { w: .Fixed { pt: 68.0 }, h: .Hug, align: .Center }) { mut v =>
-                            match w.restart_count {
-                                .Some(r) => {
-                                    let rst_st = if r > 0u64 { mono_bad } else { mono_sub }
-                                    v.text("rst", "$r", rst_st)
-                                },
-                                .None => v.text("rst", "-", mono_sub),
+                        if show_restarts {
+                            v.row("rst_wrap", ui.Box { w: .Fixed { pt: 68.0 }, h: .Hug, align: .Center }) { mut v =>
+                                match w.restart_count {
+                                    .Some(r) => {
+                                        let rst_st = if r > 0u64 { mono_bad } else { mono_sub }
+                                        v.text("rst", "$r", rst_st)
+                                    },
+                                    .None => v.text("rst", "-", mono_sub),
+                                }
                             }
                         }
-                        v.row("p_wrap", ui.Box { w: .Fixed { pt: 155.0 }, h: .Hug, align: .Center }) { mut v =>
-                            v.text("ports", truncate_middle_label(domain.format_ports_compact(w.ports), 22u64), mono_val)
+                        if show_ports {
+                            v.row("p_wrap", ui.Box { w: .Fixed { pt: 116.0 }, h: .Hug, align: .Center }) { mut v =>
+                                v.text("ports", truncate_middle_label(domain.format_ports_compact(w.ports), 16u64), mono_val)
+                            }
                         }
-                        v.space()
-                        v.text("image", truncate_middle_label(w.image, 36u64), img_st)
+                        if show_image {
+                            v.row("img_wrap", ui.Box { w: .Fixed { pt: img_w }, h: .Hug, justify: .End, align: .Center }) { mut v =>
+                                v.text("image", format_image_compact(w.image, img_chars), img_st)
+                            }
+                        }
                     }
                 }
             }
@@ -827,7 +1184,8 @@ priv fn draw_table(s: State, p: Palette, visible: [domain.Workload], mut v: ui.V
     }
 }
 
-priv fn draw_bottom_pane(s: State, p: Palette, mut v: ui.View<Msg>) {
+priv fn draw_bottom_pane(s: State, p: Palette, main_w: f32, bottom_h: f32, mut v: ui.View<Msg>) {
+    let f = s.fonts
     let pane_st = v.style(ui.Style {
         bg: .Some(p.bottom_pane),
         border: .Some(p.border),
@@ -840,14 +1198,14 @@ priv fn draw_bottom_pane(s: State, p: Palette, mut v: ui.View<Msg>) {
         pad: ui.Insets.xy(14.0, 8.0),
     })
     let sel_mono = v.style(ui.Style {
-        font: ui.Font.sized(11.5, ui.FACE_MONO),
+        font: ui.Font.sized(11.5, f.mono),
         color: .Some(p.text_secondary),
     })
     let seg_st = v.style(ui.Style {
         bg: .Some(p.bg),
         border: .Some(p.border),
         border_w: 1.0,
-        radius: 7.0,
+        radius: RADIUS_CARD,
         pad: ui.Insets.all(2.0),
     })
     let shown_logs = filtered_logs(s)
@@ -867,16 +1225,17 @@ priv fn draw_bottom_pane(s: State, p: Palette, mut v: ui.View<Msg>) {
     }
     let log_search_st = v.style(ui.Style {
         bg: .Some(p.bg),
-        border: .Some(if !s.log_query.is_empty() { p.selection_border } else { p.border_strong }),
+        border: .Some(if !s.log_query.is_empty() { p.focus_ring } else { p.border }),
         border_w: 1.0,
-        radius: 6.0,
+        radius: RADIUS_CTRL,
         pad: ui.Insets.xy(8.0, 3.0),
-        font: ui.Font.sized(11.5, ui.FACE_MONO),
+        font: ui.Font.sized(11.5, f.mono),
         color: .Some(p.text),
         focus_for: log_search_field_id(),
     })
+    let grep_w: f32 = if main_w < 680.0 { 96.0 } else { 132.0 }
     let log_search_spec = ui.FieldSpec {
-        w: ui.Sizing.Fixed { pt: 170.0 },
+        w: ui.Sizing.Fixed { pt: grep_w },
         h: ui.Sizing.Fixed { pt: 26.0 },
         style: log_search_st,
     }
@@ -887,62 +1246,77 @@ priv fn draw_bottom_pane(s: State, p: Palette, mut v: ui.View<Msg>) {
         pad: ui.Insets.xy(14.0, 5.0),
     })
 
-    v.col("bottom", ui.Box { h: .Fixed { pt: 300.0 }, style: pane_st }) { mut v =>
+    v.col("bottom", ui.Box { h: .Fixed { pt: bottom_h }, style: pane_st }) { mut v =>
         v.row("tabbar", ui.Box { h: .Hug, gap: 8.0, align: .Center, style: tabbar_st }) { mut v =>
             v.row("seg_tabs", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: seg_st }) { mut v =>
-                draw_seg_item(p, mut v, "tab_logs", "Logs (${shown_logs.len()})", s.bottom_tab == BottomTab.Logs, .SetBottomTab(.Logs))
-                draw_seg_item(p, mut v, "tab_inspect", "Inspect", s.bottom_tab == BottomTab.Inspect, .SetBottomTab(.Inspect))
+                draw_seg_item(p, f, mut v, "tab_logs", "Logs (${shown_logs.len()})", s.bottom_tab == BottomTab.Logs, .SetBottomTab(.Logs))
+                draw_seg_item(p, f, mut v, "tab_inspect", "Inspect", s.bottom_tab == BottomTab.Inspect, .SetBottomTab(.Inspect))
                 if s.provider == ProviderKind.Kubernetes {
-                    draw_seg_item(p, mut v, "tab_events", events_lbl, s.bottom_tab == BottomTab.Events, .SetBottomTab(.Events))
+                    draw_seg_item(p, f, mut v, "tab_events", events_lbl, s.bottom_tab == BottomTab.Events, .SetBottomTab(.Events))
                 }
-                draw_seg_item(p, mut v, "tab_explain", explain_lbl, s.bottom_tab == BottomTab.Explain, .SetBottomTab(.Explain))
+                draw_seg_item(p, f, mut v, "tab_explain", explain_lbl, s.bottom_tab == BottomTab.Explain, .SetBottomTab(.Explain))
             }
 
             v.space()
-            if selected_workload(s) is .Some(w) {
-                let tag = format_active_target_label(
-                    s.provider == ProviderKind.Kubernetes,
-                    s.bottom_tab == BottomTab.Logs,
-                    w,
-                    s.selected_container,
-                )
-                v.text("active_name", tag, sel_mono)
+            if main_w >= 680.0 {
+                if selected_workload(s) is .Some(w) {
+                    let tag = format_active_target_label(
+                        s.provider == ProviderKind.Kubernetes,
+                        s.bottom_tab == BottomTab.Logs,
+                        w,
+                        s.selected_container,
+                    )
+                    let tag_cap: u64 = if main_w < 840.0 { 22u64 } else { 48u64 }
+                    v.text("active_name", truncate_middle_label(tag, tag_cap), sel_mono)
+                }
             }
         }
 
         if s.bottom_tab == BottomTab.Logs {
             v.row("logbar", ui.Box { h: .Hug, gap: 6.0, align: .Center, style: logbar_st }) { mut v =>
-                let err_btn_kind = if s.errors_only { BtnKind.Danger } else { BtnKind.Secondary }
-                draw_btn(p, mut v, "btn_err_only", if s.errors_only { "Errors only: ON" } else { "Errors only" }, err_btn_kind, false, .ToggleErrorsOnly)
-                draw_btn(p, mut v, "btn_order", if s.logs_newest_first { "Newest first" } else { "Oldest first" }, .Secondary, false, .ToggleLogOrder)
+                let err_btn_kind = if s.errors_only { BtnKind.Active } else { BtnKind.Secondary }
+                draw_btn(p, f, mut v, "btn_err_only", if s.errors_only { "Errors: ON" } else { "Errors" }, err_btn_kind, false, .ToggleErrorsOnly)
+                draw_btn(p, f, mut v, "btn_order", if s.logs_newest_first { "Newest" } else { "Oldest" }, .Secondary, false, .ToggleLogOrder)
                 draw_btn(
                     p,
+                    f,
                     mut v,
                     "btn_follow",
-                    if s.logs_follow { "Follow: LIVE" } else { "Follow" },
+                    if s.logs_follow { "Live" } else { "Follow" },
                     if s.logs_follow { BtnKind.Live } else { BtnKind.Secondary },
-                    false,
+                    !s.connected || s.selected_id.is_empty(),
                     .ToggleLogFollow,
                 )
                 if s.provider == ProviderKind.Kubernetes {
                     draw_btn(
                         p,
+                        f,
                         mut v,
                         "btn_prev",
                         if s.logs_previous { "Prev: ON" } else { "Prev" },
-                        if s.logs_previous { BtnKind.Danger } else { BtnKind.Secondary },
-                        s.selected_id.is_empty(),
+                        if s.logs_previous { BtnKind.Active } else { BtnKind.Secondary },
+                        !s.connected || s.selected_id.is_empty(),
                         .ToggleLogPrevious,
                     )
                 }
                 v.field("log_search_input", "Grep... (g)", s.log_query, log_search_spec, { move next => .SetLogQuery(move next) })
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .BlurInput)
+                v.on_key(ui.KeyIn.Escape, ui.Mods {}, .BlurInput)
+                v.on_key(ui.KeyIn.Up, ui.Mods {}, .Noop)
+                v.on_key(ui.KeyIn.Down, ui.Mods {}, .Noop)
                 if !s.log_query.is_empty() {
-                    draw_btn(p, mut v, "btn_clear_log_q", "Clear", .Ghost, false, .ClearLogSearch)
+                    draw_btn(p, f, mut v, "btn_clear_log_q", "Clear", .Ghost, false, .ClearLogSearch)
                 }
 
                 if s.provider == ProviderKind.Kubernetes {
                     if selected_workload(s) is .Some(w) && w.containers.len() > 1u64 {
-                        let max_pills = if w.containers.len() > 3u64 { 3u64 } else { w.containers.len() }
+                        let max_pills: u64 = if main_w < 740.0 {
+                            1u64
+                        } else if w.containers.len() > 2u64 {
+                            2u64
+                        } else {
+                            w.containers.len()
+                        }
                         let active_ix: u64 = 0u64
                         for ci in 0..w.containers.len() {
                             if w.containers[ci] == s.selected_container {
@@ -951,17 +1325,17 @@ priv fn draw_bottom_pane(s: State, p: Palette, mut v: ui.View<Msg>) {
                             }
                         }
                         let next_ix = (active_ix + 1u64) % w.containers.len()
-                        let pill_labels = disambiguate_container_labels(w.containers, 16u64)
+                        let pill_labels = disambiguate_container_labels(w.containers, 12u64)
                         v.space()
                         v.row("seg_containers", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: seg_st }) { mut v =>
                             for ci in 0..max_pills {
                                 let cname = w.containers[ci]
                                 let active = cname == s.selected_container
-                                draw_seg_item(p, mut v, "ctr_$ci", pill_labels[ci], active, .SelectContainer(ci))
+                                draw_seg_item(p, f, mut v, "ctr_$ci", pill_labels[ci], active, .SelectContainer(ci))
                             }
                             if w.containers.len() > max_pills {
                                 let more_n = w.containers.len() - max_pills
-                                draw_seg_item(p, mut v, "ctr_next", "+$more_n", active_ix >= max_pills, .SelectContainer(next_ix))
+                                draw_seg_item(p, f, mut v, "ctr_next", "+$more_n", active_ix >= max_pills, .SelectContainer(next_ix))
                             }
                         }
                     }
@@ -972,28 +1346,29 @@ priv fn draw_bottom_pane(s: State, p: Palette, mut v: ui.View<Msg>) {
         match s.bottom_tab {
             .Logs => draw_logs_view(s, p, shown_logs, mut v),
             .Inspect => draw_inspect_view(s, p, mut v),
-            .Events => draw_events_view(s, p, mut v),
+            .Events => draw_events_view(s, p, main_w, mut v),
             .Explain => draw_explain_view(s, p, mut v),
         }
     }
 }
 
 priv fn draw_logs_view(s: State, p: Palette, lines: [domain.LogLine], mut v: ui.View<Msg>) {
+    let f = s.fonts
     let ts_st = v.style(ui.Style {
-        font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO),
+        font: ui.Font.sized(11.5, f.tabular_mono),
         color: .Some(p.text_muted),
     })
     let out_tag = v.style(ui.Style {
-        font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO),
+        font: ui.Font.sized(11.0, f.tabular_mono),
         color: .Some(p.cyan),
     })
     let err_tag = v.style(ui.Style {
-        font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO),
+        font: ui.Font.sized(11.0, f.tabular_mono),
         color: .Some(p.crimson_text),
     })
     // Workaround for anomalyco/blood#12244: 12.0pt mono underscores clip in centered 20pt rows on Linux.
     let log_txt = v.style(ui.Style {
-        font: ui.Font.sized(12.5, ui.FACE_MONO),
+        font: ui.Font.sized(12.5, f.mono),
         color: .Some(p.text),
     })
     let err_bar = v.style(ui.Style {
@@ -1002,7 +1377,7 @@ priv fn draw_logs_view(s: State, p: Palette, lines: [domain.LogLine], mut v: ui.
     })
     let err_row_st = v.style(ui.Style {
         bg: .Some(p.danger_soft),
-        radius: 3.0,
+        radius: RADIUS_BADGE,
         pad: ui.Insets.xy(4.0, 2.0),
     })
     let ok_row_st = v.style(ui.Style {
@@ -1017,8 +1392,11 @@ priv fn draw_logs_view(s: State, p: Palette, lines: [domain.LogLine], mut v: ui.
     }
 
     if lines.is_empty() {
+        let has_log_filter = s.errors_only || !s.log_query.trim().is_empty()
         let empty_msg = if s.details_loading {
             "Loading logs..."
+        } else if !s.logs.is_empty() && has_log_filter {
+            "No log lines match the current filter (${s.logs.len()} total lines buffered)."
         } else if s.provider == ProviderKind.Kubernetes && s.logs_previous {
             "No previous container logs available for this pod."
         } else {
@@ -1031,7 +1409,7 @@ priv fn draw_logs_view(s: State, p: Palette, lines: [domain.LogLine], mut v: ui.
     }
 
     let prev_tag = v.style(ui.Style {
-        font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO),
+        font: ui.Font.sized(11.0, f.tabular_mono),
         color: .Some(p.amber),
     })
 
@@ -1098,31 +1476,50 @@ priv fn draw_mem_bar(p: Palette, mut v: ui.View<Msg>, pct: f64) {
 }
 
 priv fn draw_inspect_view(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let f = s.fonts
     let key_st = v.style(ui.Style {
-        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+        font: ui.Font.sized(10.5, f.semibold),
         color: .Some(p.text_muted),
     })
     let val_st = v.style(ui.Style {
-        font: ui.Font.sized(12.5, ui.FACE_MONO),
+        font: ui.Font.sized(12.0, f.mono),
         color: .Some(p.text),
     })
     let warn_val_st = v.style(ui.Style {
-        font: ui.Font.sized(12.5, ui.FACE_MONO),
+        font: ui.Font.sized(12.0, f.mono),
         color: .Some(p.crimson_text),
     })
     let sec_st = v.style(ui.Style {
-        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+        font: ui.Font.sized(10.5, f.semibold),
         color: .Some(p.text_secondary),
     })
     let stat_card_st = v.style(ui.Style {
         bg: .Some(p.surface),
         border: .Some(p.border),
         border_w: 1.0,
-        radius: 6.0,
-        pad: ui.Insets.xy(12.0, 8.0),
+        radius: RADIUS_CARD,
+        pad: ui.Insets.xy(12.0, 6.0),
     })
 
-    v.scroll("inspect_scroll", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 12.0), gap: 10.0 }) { mut v =>
+    v.scroll("inspect_scroll", ui.Box { h: .Fill, pad: ui.Insets.xy(14.0, 8.0), gap: 7.0 }) { mut v =>
+        if s.details_loading && s.selected_detail is .None {
+            v.text("loading", "Loading workload configuration...", key_st)
+        } else if !s.detail_error.is_empty() && s.selected_detail is .None {
+            let err_card_st = v.style(ui.Style {
+                bg: .Some(p.danger_soft),
+                border: .Some(p.danger_border_strong.with_alpha(0.65)),
+                border_w: 1.0,
+                radius: RADIUS_CARD,
+                pad: ui.Insets.xy(12.0, 8.0),
+            })
+            v.col("inspect_err", ui.Box { h: .Hug, gap: 4.0, style: err_card_st }) { mut v =>
+                v.row("ie_hdr", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    draw_status_badge(p, f, mut v, "ie_b", "INSPECT FAILED", .Danger)
+                    v.text("ie_t", s.detail_error, warn_val_st)
+                }
+                v.text("ie_sub", "Press r to retry, or inspect RBAC permissions for pod/container get.", key_st)
+            }
+        } else {
         match s.selected_detail {
             .None => v.text("none", "Select a workload to inspect its configuration.", key_st),
             .Some(d) => {
@@ -1130,30 +1527,30 @@ priv fn draw_inspect_view(s: State, p: Palette, mut v: ui.View<Msg>) {
                     match s.selected_stats {
                         .Some(st) => {
                             let mem_bad = domain.is_memory_pressure(st)
-                            v.col("s_cpu", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                            v.col("s_cpu", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
                                 v.text("k", "CPU", key_st)
-                                v.row("cv", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center }) { mut v =>
+                                v.row("cv", ui.Box { w: .Hug, h: .Fixed { pt: 18.0 }, align: .Center }) { mut v =>
                                     v.text("v", domain.format_cpu_compact(st), val_st)
                                 }
                             }
-                            v.col("s_mem", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                            v.col("s_mem", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
                                 v.text("k", "MEMORY", key_st)
-                                v.row("mv", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, gap: 10.0, align: .Center }) { mut v =>
+                                v.row("mv", ui.Box { w: .Hug, h: .Fixed { pt: 18.0 }, gap: 10.0, align: .Center }) { mut v =>
                                     v.text("v", domain.format_memory_compact(st), if mem_bad { warn_val_st } else { val_st })
                                     if st.memory_percent is .Some(pct) {
                                         draw_mem_bar(p, mut v, pct)
                                         if pct >= 85.0 {
-                                            draw_status_badge(p, mut v, "mem_p", "HIGH", .Danger)
+                                            draw_status_badge(p, f, mut v, "mem_p", "HIGH", .Danger)
                                         } else if pct >= 70.0 {
-                                            ui.kit.badge(mut v, "mem_p", "ELEVATED", .Warn, .Dark)
+                                            draw_status_badge(p, f, mut v, "mem_p", "ELEVATED", .Warn)
                                         }
                                     }
                                 }
                             }
                             if st.pids is .Some(pids) {
-                                v.col("s_pids", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                                v.col("s_pids", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
                                     v.text("k", "PIDS", key_st)
-                                    v.row("pv", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center }) { mut v =>
+                                    v.row("pv", ui.Box { w: .Hug, h: .Fixed { pt: 18.0 }, align: .Center }) { mut v =>
                                         v.text("v", "$pids", val_st)
                                     }
                                 }
@@ -1167,14 +1564,16 @@ priv fn draw_inspect_view(s: State, p: Palette, mut v: ui.View<Msg>) {
                 }
 
                 if !d.error_message.is_empty() || !d.health_output.is_empty() {
+                    let failing = d.health_failing_streak > 0u64 || d.workload.health == domain.HealthStatus.Unhealthy
+                    let has_error = failing || !d.error_message.is_empty()
                     let diag_box_st = v.style(ui.Style {
-                        bg: .Some(p.danger_soft),
-                        border: .Some(p.crimson.with_alpha(0.5)),
+                        bg: .Some(if has_error { p.danger_soft } else { p.surface }),
+                        border: .Some(if has_error { p.danger_border.with_alpha(0.5) } else { p.border }),
                         border_w: 1.0,
-                        radius: 6.0,
-                        pad: ui.Insets.xy(12.0, 8.0),
+                        radius: RADIUS_CARD,
+                        pad: ui.Insets.xy(12.0, 6.0),
                     })
-                    v.col("diag_err_box", ui.Box { h: .Hug, gap: 4.0, style: diag_box_st }) { mut v =>
+                    v.col("diag_err_box", ui.Box { h: .Hug, gap: 3.0, style: diag_box_st }) { mut v =>
                         if !d.error_message.is_empty() {
                             v.text("err_k", "RUNTIME ERROR", key_st)
                             v.text("err_v", d.error_message, warn_val_st)
@@ -1186,32 +1585,32 @@ priv fn draw_inspect_view(s: State, p: Palette, mut v: ui.View<Msg>) {
                                 "HEALTH CHECK OUTPUT"
                             }
                             v.text("hc_k", h_lbl, key_st)
-                            v.text("hc_v", d.health_output, warn_val_st)
+                            v.text("hc_v", d.health_output, if failing { warn_val_st } else { val_st })
                         }
                     }
                 }
 
-                v.row("meta_row", ui.Box { h: .Hug, gap: 24.0 }) { mut v =>
-                    v.col("m1", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                v.row("meta_row", ui.Box { h: .Hug, gap: 22.0 }) { mut v =>
+                    v.col("m1", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
                         v.text("k1", "IMAGE", key_st)
                         v.text("v1", d.workload.image, val_st)
                     }
-                    v.col("m2", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                    v.col("m2", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
                         v.text("k2", "RESTARTS", key_st)
                         v.text("v2", "${d.restart_count}", val_st)
                     }
-                    v.col("m3", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                    v.col("m3", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
                         v.text("k3", "EXIT CODE / OOM", key_st)
                         v.text("v3", "${d.exit_code} / oom=${d.oom_killed}", val_st)
                     }
                     if d.workload.managed_by is .Some(owner) {
-                        v.col("m_owner", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                        v.col("m_owner", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
                             v.text("ko", "CONTROLLER", key_st)
                             v.text("vo", owner, val_st)
                         }
                     }
                     if !d.command.is_empty() {
-                        v.col("m4", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                        v.col("m4", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
                             v.text("k4", "COMMAND", key_st)
                             v.text("v4", std.text.join(d.command, " "), val_st)
                         }
@@ -1235,7 +1634,7 @@ priv fn draw_inspect_view(s: State, p: Palette, mut v: ui.View<Msg>) {
                         let m = d.mounts[i]
                         let mode = if m.read_only { "ro" } else { "rw" }
                         v.row_at("mnt", i, ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                            ui.kit.badge(mut v, "mode", mode, if m.read_only { .Neutral } else { .Warn }, .Dark)
+                            draw_status_badge(p, f, mut v, "mode", mode, if m.read_only { .Neutral } else { .Warn })
                             v.text("path", "${m.source} -> ${m.destination}", val_st)
                         }
                     }
@@ -1252,67 +1651,70 @@ priv fn draw_inspect_view(s: State, p: Palette, mut v: ui.View<Msg>) {
                 v.rect("inspect_bottom_pad", ui.Box { h: .Fixed { pt: 16.0 } })
             },
         }
+        }
     }
 }
 
 priv fn draw_explain_view(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let f = s.fonts
     let title_st = v.style(ui.Style {
-        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD),
+        font: ui.Font.sized(12.5, f.semibold),
         color: .Some(p.text),
     })
     let ev_st = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_MONO),
+        font: ui.Font.sized(12.0, f.mono),
         color: .Some(p.text_secondary),
     })
     let next_st = v.style(ui.Style {
-        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+        font: ui.Font.sized(11.5, f.regular),
         color: .Some(p.text_muted),
     })
     let src_lbl_st = v.style(ui.Style {
-        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+        font: ui.Font.sized(10.5, f.semibold),
         color: .Some(p.text_muted),
     })
     let src_val_st = v.style(ui.Style {
-        font: ui.Font.sized(11.5, ui.FACE_MONO),
+        font: ui.Font.sized(11.5, f.mono),
         color: .Some(p.text),
     })
     let card_high = v.style(ui.Style {
         bg: .Some(p.danger_soft),
-        border: .Some(p.crimson.with_alpha(0.55)),
+        border: .Some(p.danger_border_strong.with_alpha(0.65)),
         border_w: 1.0,
-        radius: 6.0,
+        radius: RADIUS_CARD,
         pad: ui.Insets.xy(12.0, 9.0),
     })
     let card_med = v.style(ui.Style {
         bg: .Some(p.surface),
-        border: .Some(p.amber.with_alpha(0.55)),
+        border: .Some(p.amber.with_alpha(0.5)),
         border_w: 1.0,
-        radius: 6.0,
+        radius: RADIUS_CARD,
         pad: ui.Insets.xy(12.0, 9.0),
     })
     let card_ok = v.style(ui.Style {
         bg: .Some(p.surface),
         border: .Some(p.border),
         border_w: 1.0,
-        radius: 6.0,
+        radius: RADIUS_CARD,
         pad: ui.Insets.xy(12.0, 9.0),
     })
     let has_resource = s.selected_resource is .Some(_)
     let has_sel = has_resource || (selected_workload(s) is .Some(_))
     let card_settled = v.style(ui.Style {
-        bg: .Some(p.emerald.with_alpha(0.12)),
-        border: .Some(p.emerald.with_alpha(0.55)),
+        bg: .Some(p.ok_badge_bg),
+        border: .Some(p.ok_badge_border),
         border_w: 1.0,
-        radius: 6.0,
+        radius: RADIUS_CARD,
         pad: ui.Insets.xy(12.0, 8.0),
     })
 
     v.scroll("explain_scroll", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 10.0), gap: 8.0 }) { mut v =>
         v.row("explain_actions", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-            draw_btn(p, mut v, "btn_copy_ai", "Copy for AI (c)", .Active, !has_sel, .CopyIncidentBrief)
-            draw_btn(p, mut v, "btn_copy_sh", "Copy Shell Cmd (s)", .Secondary, !has_sel, .CopyShellCmd)
+            draw_btn(p, f, mut v, "btn_copy_ai", "Copy for AI (c)", .Active, !has_sel, .CopyIncidentBrief)
+            draw_btn(p, f, mut v, "btn_copy_sh", "Copy Shell Cmd (s)", .Secondary, !has_sel, .CopyShellCmd)
             draw_btn(
                 p,
+                f,
                 mut v,
                 "btn_verify",
                 if s.verify_in_flight { "Verifying..." } else { "Verify (v)" },
@@ -1334,7 +1736,7 @@ priv fn draw_explain_view(s: State, p: Palette, mut v: ui.View<Msg>) {
                 }
                 v.space()
                 v.row("res_focus", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                    ui.kit.badge(mut v, "rk", rk_lbl, .Warn, .Dark)
+                    draw_status_badge(p, f, mut v, "rk", rk_lbl, .Warn)
                     v.text("rv", truncate_middle_label(s.selected_resource_id, 32u64), src_val_st)
                 }
             } else if s.selected_detail is .Some(d) {
@@ -1355,12 +1757,12 @@ priv fn draw_explain_view(s: State, p: Palette, mut v: ui.View<Msg>) {
 
         if s.verify_in_flight {
             v.row("verify_busy", ui.Box { h: .Hug, gap: 8.0, align: .Center, style: card_ok }) { mut v =>
-                ui.kit.badge(mut v, "vb", "VERIFY", .Neutral, .Dark)
+                draw_status_badge(p, f, mut v, "vb", "VERIFY", .Neutral)
                 v.text("vt", s.verify_summary, next_st)
             }
         } else if s.verify_settled is .Some(ok) {
             v.row("verify_res", ui.Box { h: .Hug, gap: 8.0, align: .Center, style: if ok { card_settled } else { card_high } }) { mut v =>
-                draw_status_badge(p, mut v, "vr", if ok { "SETTLED" } else { "UNSETTLED" }, if ok { .Ok } else { .Danger })
+                draw_status_badge(p, f, mut v, "vr", if ok { "SETTLED" } else { "UNSETTLED" }, if ok { .Ok } else { .Danger })
                 v.text("vt", s.verify_summary, title_st)
             }
         }
@@ -1375,40 +1777,48 @@ priv fn draw_explain_view(s: State, p: Palette, mut v: ui.View<Msg>) {
             }
             v.col("res_missing", ui.Box { h: .Hug, gap: 4.0, style: card_med }) { mut v =>
                 v.row("rm_hdr", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                    ui.kit.badge(mut v, "unk", "UNKNOWN", .Warn, .Dark)
+                    draw_status_badge(p, f, mut v, "unk", "UNKNOWN", .Warn)
                     v.text("t", miss_msg, title_st)
                 }
                 v.text("sub", "Click Refresh (r) to re-query Kubernetes Services and Deployments, or select another workload.", next_st)
             }
         } else if !has_resource && s.details_loading {
             v.text("loading", "Analyzing workload state, logs, and dependencies...", next_st)
+        } else if !has_resource && !s.detail_error.is_empty() && s.selected_detail is .None {
+            v.col("detail_err_card", ui.Box { h: .Hug, gap: 4.0, style: card_med }) { mut v =>
+                v.row("de_hdr", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    draw_status_badge(p, f, mut v, "unk", "DEGRADED", .Warn)
+                    v.text("t", "Unable to inspect workload details: ${s.detail_error}", title_st)
+                }
+                v.text("sub", "Root-cause analysis cannot confirm clean status without inspect access. Press r to retry.", next_st)
+            }
         } else if s.findings.is_empty() {
             v.col("clean_card", ui.Box { h: .Hug, gap: 4.0, style: card_ok }) { mut v =>
                 v.row("clean_hdr", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                    ui.kit.badge(mut v, "ok", "CLEAN", .Ok, .Dark)
+                    draw_status_badge(p, f, mut v, "ok", "CLEAN", .Ok)
                     v.text("t", "No deterministic failure signatures detected for this workload.", title_st)
                 }
                 v.text("sub", "Inspect live Logs [1] or Resources [2], or click Copy for AI (c) to share full scrubbed context.", next_st)
             }
         } else {
             for i in 0..s.findings.len() {
-                let f = s.findings[i]
-                let (conf_lbl, conf_tone, card_st) = match f.confidence {
+                let fnd = s.findings[i]
+                let (conf_lbl, conf_tone, card_st) = match fnd.confidence {
                     .High => ("HIGH", ui.kit.BadgeTone.Danger, card_high),
                     .Medium => ("MED", ui.kit.BadgeTone.Warn, card_med),
                     .Low => ("LOW", ui.kit.BadgeTone.Neutral, card_ok),
                 }
                 v.col_at("finding", i, ui.Box { h: .Hug, gap: 4.0, style: card_st }) { mut v =>
                     v.row("hdr", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                        draw_status_badge(p, mut v, "conf", conf_lbl, conf_tone)
-                        ui.kit.badge(mut v, "code", f.code, .Neutral, .Dark)
-                        v.text("title", f.title, title_st)
+                        draw_status_badge(p, f, mut v, "conf", conf_lbl, conf_tone)
+                        draw_status_badge(p, f, mut v, "code", fnd.code, .Neutral)
+                        v.text("title", fnd.title, title_st)
                     }
-                    if !f.evidence.is_empty() {
-                        v.text("ev", "Evidence: ${f.evidence}", ev_st)
+                    if !fnd.evidence.is_empty() {
+                        v.text("ev", "Evidence: ${fnd.evidence}", ev_st)
                     }
-                    if !f.next_step.is_empty() {
-                        v.text("next", "Next: ${f.next_step}", next_st)
+                    if !fnd.next_step.is_empty() {
+                        v.text("next", "Next: ${fnd.next_step}", next_st)
                     }
                 }
             }
@@ -1417,35 +1827,36 @@ priv fn draw_explain_view(s: State, p: Palette, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_events_view(s: State, p: Palette, mut v: ui.View<Msg>) {
+priv fn draw_events_view(s: State, p: Palette, main_w: f32, mut v: ui.View<Msg>) {
+    let f = s.fonts
     let ts_st = v.style(ui.Style {
-        font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO),
+        font: ui.Font.sized(11.5, f.tabular_mono),
         color: .Some(p.text_muted),
     })
     let reason_st = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+        font: ui.Font.sized(12.0, f.semibold),
         color: .Some(p.text),
     })
     let msg_st = v.style(ui.Style {
-        font: ui.Font.sized(12.5, ui.FACE_MONO),
+        font: ui.Font.sized(12.5, f.mono),
         color: .Some(p.text_secondary),
     })
     let err_st = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_MONO),
+        font: ui.Font.sized(12.0, f.mono),
         color: .Some(p.crimson_text),
     })
     let warn_row_st = v.style(ui.Style {
         bg: .Some(p.danger_soft),
-        border: .Some(p.crimson.with_alpha(0.4)),
+        border: .Some(p.danger_border.with_alpha(0.45)),
         border_w: 1.0,
-        radius: 5.0,
+        radius: RADIUS_CTRL,
         pad: ui.Insets.xy(10.0, 6.0),
     })
     let norm_row_st = v.style(ui.Style {
         bg: .Some(p.surface),
         border: .Some(p.border),
         border_w: 1.0,
-        radius: 5.0,
+        radius: RADIUS_CTRL,
         pad: ui.Insets.xy(10.0, 6.0),
     })
 
@@ -1470,28 +1881,43 @@ priv fn draw_events_view(s: State, p: Palette, mut v: ui.View<Msg>) {
         return
     }
 
+    let stack_events = main_w < 780.0
     v.scroll("events_scroll", ui.Box { h: .Fill, pad: ui.Insets.xy(12.0, 8.0), gap: 6.0 }) { mut v =>
         for i in 0..s.events.len() {
             let ev = s.events[i]
             let is_warn = ev.severity == domain.EventSeverity.Warning
             let (sev_lbl, sev_tone) = if is_warn { ("WARN", ui.kit.BadgeTone.Danger) } else { ("INFO", ui.kit.BadgeTone.Neutral) }
-            v.row_at("ev", i, ui.Box { h: .Hug, gap: 10.0, align: .Start, style: if is_warn { warn_row_st } else { norm_row_st } }) { mut v =>
-                v.row("ev_sev", ui.Box { w: .Fixed { pt: 54.0 }, h: .Hug }) { mut v =>
-                    draw_status_badge(p, mut v, "sev", sev_lbl, sev_tone)
+            let ts_str = format_event_ts_compact(ev.last_seen)
+            if stack_events {
+                v.col_at("ev", i, ui.Box { h: .Hug, gap: 4.0, style: if is_warn { warn_row_st } else { norm_row_st } }) { mut v =>
+                    v.row("ev_meta", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        draw_status_badge(p, f, mut v, "sev", sev_lbl, sev_tone)
+                        v.text("reason", "${ev.reason} (x${ev.count})", reason_st)
+                        v.space()
+                        v.text("ts", ts_str, ts_st)
+                    }
+                    v.text("msg", ev.message, msg_st)
                 }
-                v.row("ev_rsn", ui.Box { w: .Fixed { pt: 146.0 }, h: .Hug }) { mut v =>
-                    v.text("reason", "${ev.reason} (x${ev.count})", reason_st)
+            } else {
+                v.row_at("ev", i, ui.Box { h: .Hug, gap: 10.0, align: .Start, style: if is_warn { warn_row_st } else { norm_row_st } }) { mut v =>
+                    v.row("ev_sev", ui.Box { w: .Fixed { pt: 54.0 }, h: .Hug }) { mut v =>
+                        draw_status_badge(p, f, mut v, "sev", sev_lbl, sev_tone)
+                    }
+                    v.row("ev_rsn", ui.Box { w: .Fixed { pt: 146.0 }, h: .Hug }) { mut v =>
+                        v.text("reason", truncate_middle_label("${ev.reason} (x${ev.count})", 20u64), reason_st)
+                    }
+                    v.row("ev_ts", ui.Box { w: .Fixed { pt: 112.0 }, h: .Hug }) { mut v =>
+                        v.text("ts", ts_str, ts_st)
+                    }
+                    v.text("msg", ev.message, msg_st)
                 }
-                v.row("ev_ts", ui.Box { w: .Fixed { pt: 168.0 }, h: .Hug }) { mut v =>
-                    v.text("ts", if ev.last_seen.is_empty() { "-" } else { ev.last_seen }, ts_st)
-                }
-                v.text("msg", ev.message, msg_st)
             }
         }
     }
 }
 
-priv fn draw_kube_alerts_bar(s: State, p: Palette, mut v: ui.View<Msg>) {
+priv fn draw_kube_alerts_bar(s: State, p: Palette, main_w: f32, mut v: ui.View<Msg>) {
+    let f = s.fonts
     let alerts = kube_alerts(s)
     let has_err = s.provider == ProviderKind.Kubernetes && !s.kube_resources_error.is_empty()
     if alerts.is_empty() && !has_err {
@@ -1499,63 +1925,330 @@ priv fn draw_kube_alerts_bar(s: State, p: Palette, mut v: ui.View<Msg>) {
     }
     let bar_st = v.style(ui.Style {
         bg: .Some(p.danger_soft),
-        border: .Some(p.crimson.with_alpha(0.55)),
+        border: .Some(p.danger_border.with_alpha(0.5)),
         border_w: 1.0,
-        pad: ui.Insets.xy(14.0, 6.0),
+        pad: ui.Insets.xy(14.0, 5.0),
     })
     let lbl_st = v.style(ui.Style {
-        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+        font: ui.Font.sized(11.0, f.semibold),
         color: .Some(p.danger_badge_text),
     })
     let pill_txt_st = v.style(ui.Style {
-        font: ui.Font.sized(11.0, ui.FACE_MONO),
+        font: ui.Font.sized(11.0, f.mono),
         color: .Some(p.text),
     })
     if alerts.is_empty() {
+        let err_cap: u64 = if main_w < 700.0 { 40u64 } else { 96u64 }
         v.row("kube_alerts", ui.Box { h: .Hug, gap: 8.0, align: .Center, style: bar_st }) { mut v =>
-            ui.kit.badge(mut v, "ka_warn", "CHECKS DEGRADED", .Warn, .Dark)
-            v.text("ka_err", truncate_middle_label(s.kube_resources_error, 96u64), lbl_st)
+            draw_status_badge(p, f, mut v, "ka_warn", "CHECKS DEGRADED", .Warn)
+            v.text("ka_err", truncate_middle_label(s.kube_resources_error, err_cap), lbl_st)
         }
         return
     }
-    let show_n = if alerts.len() > 3u64 { 3u64 } else { alerts.len() }
-    v.row("kube_alerts", ui.Box { h: .Hug, gap: 8.0, align: .Center, style: bar_st }) { mut v =>
-        draw_status_badge(p, mut v, "ka_tag", "ALERTS (${alerts.len()})", .Danger)
-        for i in 0..show_n {
-            let a = alerts[i]
-            let is_sel = s.selected_resource == .Some(a.kind) && s.selected_resource_id == a.id
-            let pill_st = v.style(ui.Style {
-                bg: .Some(if is_sel { p.surface_selected } else { p.surface }),
-                hover_bg: .Some(p.surface_hover),
-                border: .Some(if is_sel { p.selection_border } else { p.crimson.with_alpha(0.65) }),
-                border_w: if is_sel { 1.25 } else { 1.0 },
-                radius: 5.0,
-                pad: ui.Insets.xy(8.0, 3.0),
+    let max_pills: u64 = if main_w < 680.0 {
+        1u64
+    } else if main_w < 940.0 {
+        2u64
+    } else {
+        3u64
+    }
+    let pill_cap: u64 = if main_w < 760.0 { 16u64 } else { 22u64 }
+    let show_n = if alerts.len() > max_pills { max_pills } else { alerts.len() }
+    let focused_ix: Option<u64> = .None
+    for i in 0..alerts.len() {
+        if s.selected_resource == .Some(alerts[i].kind) && s.selected_resource_id == alerts[i].id {
+            focused_ix = .Some(i)
+            break
+        }
+    }
+    let visible_ixs: Vec<u64> = []
+    for i in 0..show_n {
+        visible_ixs.push(i)
+    }
+    if focused_ix is .Some(fix) && fix >= show_n && !visible_ixs.is_empty() {
+        visible_ixs[visible_ixs.len() - 1u64] = fix
+    }
+    let more_btn_st = v.style(ui.Style {
+        bg: .Some(p.surface),
+        hover_bg: .Some(p.surface_hover),
+        border: .Some(p.danger_border.with_alpha(0.55)),
+        border_w: 1.0,
+        radius: RADIUS_BADGE,
+        pad: ui.Insets.xy(7.0, 2.5),
+    })
+
+    v.col("kube_alerts_wrap", ui.Box { h: .Hug }) { mut v =>
+        v.row("kube_alerts", ui.Box { h: .Hug, gap: 6.0, align: .Center, style: bar_st }) { mut v =>
+            draw_status_badge(p, f, mut v, "ka_tag", "ALERTS (${alerts.len()})", .Danger)
+            for slot in 0..visible_ixs.len() {
+                let i = visible_ixs[slot]
+                let a = alerts[i]
+                let is_sel = s.selected_resource == .Some(a.kind) && s.selected_resource_id == a.id
+                let pill_st = v.style(ui.Style {
+                    bg: .Some(if is_sel { p.surface_selected } else { p.surface }),
+                    hover_bg: .Some(p.surface_hover),
+                    border: .Some(if is_sel { p.focus_ring } else { p.danger_border.with_alpha(0.55) }),
+                    border_w: 1.0,
+                    radius: RADIUS_BADGE,
+                    pad: ui.Insets.xy(7.0, 2.5),
+                })
+                let title = match a.kind {
+                    .Service => "SVC ${truncate_middle_label(a.id, pill_cap)}",
+                    .Deployment => "DEP ${truncate_middle_label(a.id, pill_cap)}",
+                    .Controller => truncate_middle_label(a.id, pill_cap + 4u64),
+                }
+                v.row_at("ka_pill", i, ui.Box { w: .Hug, h: .Hug, align: .Center, style: pill_st }) { mut v =>
+                    v.on_click(.SelectKubeAlert(i))
+                    v.text("t", title, pill_txt_st)
+                }
+            }
+            if alerts.len() > show_n {
+                let more_lbl = if s.alerts_expanded { "Hide" } else { "+${alerts.len() - show_n} more" }
+                v.row("ka_more", ui.Box { w: .Hug, h: .Hug, align: .Center, style: more_btn_st }) { mut v =>
+                    v.on_click(.ToggleAlertsExpanded)
+                    v.text("t", more_lbl, lbl_st)
+                }
+            }
+            v.space()
+            if has_err && main_w >= 860.0 {
+                v.text("ka_err_hint", truncate_middle_label("Partial: ${s.kube_resources_error}", 36u64), lbl_st)
+            } else if main_w >= 1020.0 {
+                v.text("ka_hint", "Click alert to Explain & Verify", lbl_st)
+            }
+        }
+        if s.alerts_expanded && alerts.len() > show_n {
+            let exp_h_raw = (alerts.len().to_f32()) * 28.0 + 10.0
+            let exp_h: f32 = if exp_h_raw > 120.0 { 120.0 } else { exp_h_raw }
+            let exp_st = v.style(ui.Style {
+                bg: .Some(p.sidebar),
+                border: .Some(p.danger_border.with_alpha(0.45)),
+                border_w: 1.0,
+                pad: ui.Insets.xy(14.0, 5.0),
             })
-            let title = match a.kind {
-                .Service => "SVC ${truncate_middle_label(a.id, 24u64)}",
-                .Deployment => "DEPLOY ${truncate_middle_label(a.id, 24u64)}",
-                .Controller => truncate_middle_label(a.id, 28u64),
-            }
-            v.row_at("ka_pill", i, ui.Box { w: .Hug, h: .Hug, align: .Center, style: pill_st }) { mut v =>
-                v.on_click(.SelectKubeAlert(i))
-                v.text("t", title, pill_txt_st)
+            v.scroll("ka_expanded", ui.Box { h: .Fixed { pt: exp_h }, gap: 4.0, style: exp_st }) { mut v =>
+                for i in 0..alerts.len() {
+                    let a = alerts[i]
+                    let is_sel = s.selected_resource == .Some(a.kind) && s.selected_resource_id == a.id
+                    let row_st = v.style(ui.Style {
+                        bg: .Some(if is_sel { p.surface_selected } else { p.surface }),
+                        hover_bg: .Some(p.surface_hover),
+                        border: .Some(if is_sel { p.focus_ring } else { p.border }),
+                        border_w: 1.0,
+                        radius: RADIUS_BADGE,
+                        pad: ui.Insets.xy(8.0, 3.0),
+                    })
+                    let pfx = match a.kind {
+                        .Service => "SVC",
+                        .Deployment => "DEPLOY",
+                        .Controller => "CTRL",
+                    }
+                    v.row_at("ka_exp_row", i, ui.Box { h: .Hug, gap: 8.0, align: .Center, style: row_st }) { mut v =>
+                        v.on_click(.SelectKubeAlert(i))
+                        draw_status_badge(p, f, mut v, "k", pfx, .Danger)
+                        v.text("id", truncate_middle_label(a.id, 34u64), pill_txt_st)
+                        v.space()
+                        v.text("sum", truncate_middle_label(a.summary, 42u64), lbl_st)
+                    }
+                }
             }
         }
-        if alerts.len() > show_n {
-            v.text("ka_more", "+${alerts.len() - show_n} more", lbl_st)
-        }
-        v.space()
-        if has_err {
-            v.text("ka_err_hint", truncate_middle_label("Partial checks: ${s.kube_resources_error}", 48u64), lbl_st)
+    }
+}
+
+priv fn draw_settings_view(s: State, p: Palette, main_w: f32, mut v: ui.View<Msg>) {
+    let f = s.fonts
+    let narrow = main_w < 700.0
+    let bar_st = v.style(ui.Style {
+        bg: .Some(p.bg),
+        border: .Some(p.border),
+        border_w: 1.0,
+        pad: ui.Insets.xy(18.0, 10.0),
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(15.5, f.semibold),
+        color: .Some(p.text),
+    })
+    let sub_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, f.regular),
+        color: .Some(p.text_muted),
+    })
+    let sec_st = v.style(ui.Style {
+        font: ui.Font.sized(10.5, f.semibold),
+        color: .Some(p.text_muted),
+    })
+    let row_lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, f.medium),
+        color: .Some(p.text),
+    })
+    let row_hint_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, f.regular),
+        color: .Some(p.text_muted),
+    })
+    let mono_val_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, f.mono),
+        color: .Some(p.text_secondary),
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.surface),
+        border: .Some(p.border),
+        border_w: 1.0,
+        radius: RADIUS_LANE,
+        pad: ui.Insets.xy(16.0, 14.0),
+    })
+    let seg_st = v.style(ui.Style {
+        bg: .Some(p.sidebar),
+        border: .Some(p.border),
+        border_w: 1.0,
+        radius: RADIUS_CARD,
+        pad: ui.Insets.all(2.0),
+    })
+
+    let kube_desc = if s.demo {
+        "Simulated cluster (--demo)"
+    } else if s.kube_managed_proxy {
+        if s.active_context.is_empty() {
+            "Managed kubectl proxy (default context)"
         } else {
-            v.text("ka_hint", "Click alert to Explain & Verify", lbl_st)
+            "Managed kubectl proxy (${format_kube_context_name(s.active_context)})"
+        }
+    } else {
+        "External proxy (${s.kube_url})"
+    }
+    let docker_desc = if s.demo {
+        "Simulated daemon (--demo)"
+    } else {
+        s.socket_path.clone()
+    }
+    let cfg_desc = if !s.settings_path.is_empty() {
+        s.settings_path.clone()
+    } else if s.demo {
+        "Demo mode (not persisted)"
+    } else {
+        "~/.config/harpoon/settings.json"
+    }
+    let val_cap: u64 = if narrow { 34u64 } else { 64u64 }
+
+    v.col("settings_wrap", ui.Box { h: .Fill }) { mut v =>
+        v.row("settings_hdr", ui.Box { h: .Hug, align: .Center, gap: 10.0, style: bar_st }) { mut v =>
+            v.col("sh_t", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("t", "Preferences", title_st)
+                v.text("s", "Saved locally across launches; CLI flags override for the current session.", sub_st)
+            }
+            v.space()
+            draw_btn(p, f, mut v, "btn_settings_done", "Done (Esc)", .Secondary, false, .ToggleSettings)
+        }
+
+        v.scroll("settings_scroll", ui.Box { h: .Fill, pad: ui.Insets.xy(18.0, 16.0), gap: 14.0 }) { mut v =>
+            v.col("sec_appearance", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+                v.text("hdr", "APPEARANCE", sec_st)
+                v.col("card", ui.Box { h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+                    v.row("r_theme", ui.Box { h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                        v.col("l", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text("n", "Theme", row_lbl_st)
+                            v.text("d", "Obsidian dark or Bone light (shortcut: m)", row_hint_st)
+                        }
+                        v.row("seg_theme", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: seg_st }) { mut v =>
+                            draw_seg_item(p, f, mut v, "th_obs", "Obsidian", s.theme == ThemeMode.Obsidian, .SetTheme(.Obsidian))
+                            draw_seg_item(p, f, mut v, "th_bone", "Bone", s.theme == ThemeMode.Bone, .SetTheme(.Bone))
+                        }
+                    }
+                }
+            }
+
+            v.col("sec_workbench", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+                v.text("hdr", "WORKBENCH", sec_st)
+                v.col("card", ui.Box { h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+                    v.row("r_auto", ui.Box { h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                        v.col("l", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text("n", "Auto-Refresh", row_lbl_st)
+                            v.text("d", "Background polling cadence for workloads and health (shortcut: a)", row_hint_st)
+                        }
+                        v.row("seg_auto", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: seg_st }) { mut v =>
+                            draw_seg_item(p, f, mut v, "ar_0", "Off", !s.auto_refresh, .SetAutoRefreshSecs(0u64))
+                            draw_seg_item(p, f, mut v, "ar_2", "2s", s.auto_refresh && s.auto_refresh_secs == 2u64, .SetAutoRefreshSecs(2u64))
+                            draw_seg_item(p, f, mut v, "ar_5", "5s", s.auto_refresh && s.auto_refresh_secs == 5u64, .SetAutoRefreshSecs(5u64))
+                            draw_seg_item(p, f, mut v, "ar_10", "10s", s.auto_refresh && s.auto_refresh_secs == 10u64, .SetAutoRefreshSecs(10u64))
+                        }
+                    }
+                    draw_divider(p, mut v, "div_w1")
+                    v.row("r_log_order", ui.Box { h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                        v.col("l", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text("n", "Default Log Order", row_lbl_st)
+                            v.text("d", "Chronological ordering in the Logs pane (shortcut: n)", row_hint_st)
+                        }
+                        v.row("seg_lo", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: seg_st }) { mut v =>
+                            draw_seg_item(p, f, mut v, "lo_old", "Oldest first", !s.logs_newest_first, .SetDefaultLogOrder(false))
+                            draw_seg_item(p, f, mut v, "lo_new", "Newest first", s.logs_newest_first, .SetDefaultLogOrder(true))
+                        }
+                    }
+                    draw_divider(p, mut v, "div_w2")
+                    v.row("r_view", ui.Box { h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                        v.col("l", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text("n", "Startup View", row_lbl_st)
+                            v.text("d", "Default main view when launching Harpoon (switch live with t)", row_hint_st)
+                        }
+                        v.row("seg_dv", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: seg_st }) { mut v =>
+                            draw_seg_item(p, f, mut v, "dv_list", "List", s.default_view == MainView.List, .SetDefaultView(.List))
+                            draw_seg_item(p, f, mut v, "dv_topo", "Topology", s.default_view == MainView.Topology, .SetDefaultView(.Topology))
+                        }
+                    }
+                }
+            }
+
+            v.col("sec_runtime", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+                v.text("hdr", "RUNTIME & DIAGNOSTICS", sec_st)
+                v.col("card", ui.Box { h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+                    v.row("d_ver", ui.Box { h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                        v.text("k", "Version", row_hint_st)
+                        v.space()
+                        v.text("v", "Harpoon 0.2.0", mono_val_st)
+                    }
+                    v.row("d_doc", ui.Box { h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                        v.text("k", "Docker Socket", row_hint_st)
+                        v.space()
+                        v.text("v", truncate_middle_label(docker_desc, val_cap), mono_val_st)
+                    }
+                    v.row("d_k8s", ui.Box { h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                        v.text("k", "Kubernetes", row_hint_st)
+                        v.space()
+                        v.text("v", truncate_middle_label(kube_desc, val_cap), mono_val_st)
+                    }
+                    v.row("d_fnt", ui.Box { h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                        v.text("k", "Typography", row_hint_st)
+                        v.space()
+                        v.text("v", truncate_middle_label(s.font_status, val_cap), mono_val_st)
+                    }
+                    v.row("d_cfg", ui.Box { h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                        v.text("k", "Config File", row_hint_st)
+                        v.space()
+                        v.text("v", truncate_middle_label(cfg_desc, val_cap), mono_val_st)
+                    }
+                }
+            }
         }
     }
 }
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
-    let p = Palette.obsidian()
+    let p = Palette.for_theme(s.theme)
+    let f = s.fonts
+    let vp = v.vp()
+    let vp_w: f32 = if vp.w > 1.0 { vp.w } else { 1280.0 }
+    let vp_h: f32 = if vp.h > 1.0 { vp.h } else { 820.0 }
+    let sidebar_w: f32 = if vp_w < 760.0 {
+        176.0
+    } else if vp_w < 960.0 {
+        198.0
+    } else if vp_w < 1120.0 {
+        216.0
+    } else {
+        236.0
+    }
+    let main_w: f32 = if vp_w > sidebar_w + 120.0 { vp_w - sidebar_w } else { 320.0 }
+    let raw_bh: f32 = vp_h * 0.365
+    let clamped_bh: f32 = if raw_bh > 304.0 { 304.0 } else if raw_bh < 136.0 { 136.0 } else { raw_bh }
+    let max_bh: f32 = if vp_h > 320.0 { vp_h - 230.0 } else { vp_h * 0.4 }
+    let bottom_h: f32 = if clamped_bh > max_bh { max_bh } else { clamped_bh }
     let root_st = v.style(ui.Style { bg: .Some(p.bg) })
     let footer_st = v.style(ui.Style {
         bg: .Some(p.sidebar),
@@ -1564,77 +2257,271 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         pad: ui.Insets.xy(14.0, 5.0),
     })
     let footer_txt = v.style(ui.Style {
-        font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO),
+        font: ui.Font.sized(11.0, f.tabular_mono),
         color: .Some(p.text_muted),
     })
-    let visible = visible_workloads(s)
+    let visible: Vec<domain.Workload> = if s.settings_open { [] } else { visible_workloads(s) }
 
     v.row("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
         v.key(ui.KeyIn.Escape, ui.Mods {}, .CancelConfirm)
-        v.key(ui.KeyIn.Char { ch: '/' }, ui.Mods {}, .FocusSearch)
         v.key(ui.KeyIn.Char { ch: 'p' }, ui.Mods {}, .ToggleProvider)
         v.key(ui.KeyIn.Char { ch: 't' }, ui.Mods {}, .ToggleMainView)
-        v.key(ui.KeyIn.Char { ch: 'j' }, ui.Mods {}, .NextWorkload)
-        v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods {}, .PrevWorkload)
-        v.key(ui.KeyIn.Down, ui.Mods {}, .NextWorkload)
-        v.key(ui.KeyIn.Up, ui.Mods {}, .PrevWorkload)
-        v.key(ui.KeyIn.Char { ch: 'e' }, ui.Mods {}, .ToggleErrorsOnly)
         v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods {}, .ToggleLogOrder)
-        v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods {}, .ToggleLogFollow)
-        v.key(ui.KeyIn.Char { ch: 'b' }, ui.Mods {}, .ToggleLogPrevious)
         v.key(ui.KeyIn.Char { ch: 'a' }, ui.Mods {}, .ToggleAutoRefresh)
-        v.key(ui.KeyIn.Char { ch: 'v' }, ui.Mods {}, .VerifySelected)
-        v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods {}, .SetBottomTab(.Logs))
-        v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods {}, .SetBottomTab(.Inspect))
-        v.key(ui.KeyIn.Char { ch: '3' }, ui.Mods {}, if s.provider == ProviderKind.Kubernetes { .SetBottomTab(.Events) } else { .SetBottomTab(.Explain) })
-        v.key(ui.KeyIn.Char { ch: '4' }, ui.Mods {}, .SetBottomTab(.Explain))
-        v.key(ui.KeyIn.Char { ch: 'x' }, ui.Mods {}, .SetBottomTab(.Explain))
-        v.key(ui.KeyIn.Char { ch: 'g' }, ui.Mods {}, .FocusLogSearch)
-        v.key(ui.KeyIn.Char { ch: 'c' }, ui.Mods {}, .CopyIncidentBrief)
-        v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods {}, .CopyShellCmd)
-        v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods {}, .Refresh)
+        v.key(ui.KeyIn.Char { ch: 'm' }, ui.Mods {}, .ToggleTheme)
+        v.key(ui.KeyIn.Char { ch: ',' }, ui.Mods {}, .ToggleSettings)
         v.key(ui.KeyIn.Char { ch: 'q' }, ui.Mods {}, .Quit)
+        if !s.settings_open {
+            v.key(ui.KeyIn.Char { ch: '/' }, ui.Mods {}, .FocusSearch)
+            if s.context_picker_open {
+                v.key(ui.KeyIn.Char { ch: 'j' }, ui.Mods {}, .ContextPickerMove(1i64))
+                v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods {}, .ContextPickerMove(-1i64))
+                v.key(ui.KeyIn.Down, ui.Mods {}, .ContextPickerMove(1i64))
+                v.key(ui.KeyIn.Up, ui.Mods {}, .ContextPickerMove(-1i64))
+                v.key(ui.KeyIn.Enter, ui.Mods {}, .ContextPickerConfirm)
+            } else {
+                v.key(ui.KeyIn.Char { ch: 'j' }, ui.Mods {}, .NextWorkload)
+                v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods {}, .PrevWorkload)
+                v.key(ui.KeyIn.Down, ui.Mods {}, .NextWorkload)
+                v.key(ui.KeyIn.Up, ui.Mods {}, .PrevWorkload)
+            }
+            v.key(ui.KeyIn.Char { ch: 'e' }, ui.Mods {}, .ToggleErrorsOnly)
+            v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods {}, .ToggleLogFollow)
+            v.key(ui.KeyIn.Char { ch: 'b' }, ui.Mods {}, .ToggleLogPrevious)
+            v.key(ui.KeyIn.Char { ch: 'v' }, ui.Mods {}, .VerifySelected)
+            v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods {}, .SetBottomTab(.Logs))
+            v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods {}, .SetBottomTab(.Inspect))
+            v.key(ui.KeyIn.Char { ch: '3' }, ui.Mods {}, if s.provider == ProviderKind.Kubernetes { .SetBottomTab(.Events) } else { .SetBottomTab(.Explain) })
+            v.key(ui.KeyIn.Char { ch: '4' }, ui.Mods {}, .SetBottomTab(.Explain))
+            v.key(ui.KeyIn.Char { ch: 'x' }, ui.Mods {}, .SetBottomTab(.Explain))
+            v.key(ui.KeyIn.Char { ch: 'g' }, ui.Mods {}, .FocusLogSearch)
+            v.key(ui.KeyIn.Char { ch: 'c' }, ui.Mods {}, .CopyIncidentBrief)
+            v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods {}, .CopyShellCmd)
+            v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods {}, .Refresh)
+        }
 
-        draw_sidebar(s, p, mut v)
+        draw_sidebar(s, p, sidebar_w, vp_h, mut v)
 
         v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            draw_topbar(s, p, visible.len(), mut v)
-            draw_kube_alerts_bar(s, p, mut v)
-            match s.main_view {
-                .List => draw_table(s, p, visible, mut v),
-                .Topology => draw_topology(s, p, visible, mut v),
+            if s.settings_open {
+                draw_settings_view(s, p, main_w, mut v)
+            } else {
+                draw_topbar(s, p, visible.len(), main_w, mut v)
+                draw_kube_alerts_bar(s, p, main_w, mut v)
+                match s.main_view {
+                    .List => draw_table(s, p, visible, main_w, mut v),
+                    .Topology => draw_topology(s, p, visible, main_w, mut v),
+                }
+                draw_bottom_pane(s, p, main_w, bottom_h, mut v)
             }
-            draw_bottom_pane(s, p, mut v)
-            v.row("statusbar", ui.Box { h: .Hug, align: .Center, style: footer_st }) { mut v =>
-                v.text("status", truncate_middle_label(s.status_banner, 84u64), footer_txt)
+            let mcp_lbl = if main_w >= 900.0 {
+                "MCP: read-only, env keys only (harpoon mcp)"
+            } else if main_w >= 680.0 {
+                "MCP: read-only"
+            } else {
+                ""
+            }
+            let right_reserve: f32 = (if !mcp_lbl.is_empty() { (mcp_lbl.len().to_f32()) * 6.8 + 24.0 } else { 0.0 })
+                + (if s.in_flight_ops > 0u64 && !s.busy_label.is_empty() { 112.0 } else { 0.0 })
+            let status_avail: f32 = if main_w > right_reserve + 90.0 { main_w - right_reserve - 32.0 } else { 80.0 }
+            let status_cap_raw = (status_avail / 6.8).to_u64()
+            let status_cap = if status_cap_raw < 14u64 { 14u64 } else if status_cap_raw > 96u64 { 96u64 } else { status_cap_raw }
+            v.row("statusbar", ui.Box { h: .Hug, gap: 8.0, align: .Center, style: footer_st }) { mut v =>
+                v.text("status", truncate_middle_label(s.status_banner, status_cap), footer_txt)
                 v.space()
-                v.text("mcp", "MCP: read-only, env keys only (harpoon mcp)", footer_txt)
+                if s.in_flight_ops > 0u64 && !s.busy_label.is_empty() {
+                    draw_status_badge(p, f, mut v, "busy", s.busy_label, .Neutral)
+                }
+                if !mcp_lbl.is_empty() {
+                    v.text("mcp", mcp_lbl, footer_txt)
+                }
             }
         }
     }
 }
 
-pub fn launch(
-    demo: bool,
-    provider: ProviderKind,
-    main_view: MainView,
-    initial_tab: BottomTab,
-    socket_path: str,
-    kube_url: str,
-    kube_namespace: str,
-) -> u8
-    needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession, ui.WindowHost, std.tasks.Tasks, std.sys.Clock, std.sys.Process }
+priv fn file_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.exists(path) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+}
+
+priv fn probe_font_dir_from_exe(exe_path: str, probe: str) -> str needs { std.sys.Fs } {
+    if (try std.path.parent(exe_path)) is .Ok(exe_dir) {
+        let beside = std.path.join(exe_dir, "fonts")
+        if file_exists_quiet(std.path.join(beside, probe)) {
+            return beside
+        }
+        let local_assets = std.path.join(exe_dir, "assets/fonts")
+        if file_exists_quiet(std.path.join(local_assets, probe)) {
+            return local_assets
+        }
+        if (try std.path.parent(exe_dir)) is .Ok(parent_dir) {
+            let up_assets = std.path.join(parent_dir, "assets/fonts")
+            if file_exists_quiet(std.path.join(up_assets, probe)) {
+                return up_assets
+            }
+        }
+    }
+    ""
+}
+
+priv fn resolve_font_dir() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let probe = "SpaceGrotesk-Regular.ttf"
+    if std.sys.Env.var("HARPOON_FONT_DIR") is .Some(env_dir) && !env_dir.is_empty() {
+        let p = std.path.join(env_dir, probe)
+        if file_exists_quiet(p) {
+            return env_dir
+        }
+    }
+    // Portable across macOS (mach-o _NSGetExecutablePath) and Linux (/proc/self/exe).
+    if (try std.sys.Process.self_path()) is .Ok(self_p) && !self_p.is_empty() {
+        let real_p = match try std.sys.Fs.read_link(self_p) {
+            .Ok(target) if !target.is_empty() => target,
+            _ => self_p.clone(),
+        }
+        let hit = probe_font_dir_from_exe(real_p, probe)
+        if !hit.is_empty() {
+            return hit
+        }
+        if real_p != self_p {
+            let hit2 = probe_font_dir_from_exe(self_p, probe)
+            if !hit2.is_empty() {
+                return hit2
+            }
+        }
+    }
+    if (try std.sys.Fs.read_link("/proc/self/exe")) is .Ok(exe_path) {
+        let hit = probe_font_dir_from_exe(exe_path, probe)
+        if !hit.is_empty() {
+            return hit
+        }
+    }
+    if file_exists_quiet(std.path.join("fonts", probe)) {
+        return "fonts"
+    }
+    if file_exists_quiet(std.path.join("assets/fonts", probe)) {
+        return "assets/fonts"
+    }
+    ""
+}
+
+priv fn register_face(
+    mut sh: ui.Window,
+    dir: str,
+    face: u8,
+    filename: str,
+    family_fallback: str,
+    weight: u8,
+    default_face: u8,
+) -> u8 needs { ui.WindowHost, std.sys.Fs } {
+    if !dir.is_empty() {
+        let path = std.path.join(dir, filename)
+        if file_exists_quiet(path) && sh.font(face, path, weight) {
+            return face
+        }
+    }
+    if !family_fallback.is_empty() && sh.font(face, family_fallback, weight) {
+        return face
+    }
+    default_face
+}
+
+priv fn configure_harpoon_fonts(mut sh: ui.Window) -> (Fonts, str) needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let dir = resolve_font_dir()
+    let regular = register_face(mut sh, dir, FACE_UI_REGULAR, "SpaceGrotesk-Regular.ttf", "Space Grotesk", 0u8, ui.FACE_REGULAR)
+    let medium = register_face(mut sh, dir, FACE_UI_MEDIUM, "SpaceGrotesk-Medium.ttf", "Space Grotesk", 1u8, ui.FACE_MEDIUM)
+    let semibold = register_face(mut sh, dir, FACE_UI_SEMIBOLD, "SpaceGrotesk-SemiBold.ttf", "Space Grotesk", 2u8, ui.FACE_SEMIBOLD)
+    let bold = register_face(mut sh, dir, FACE_UI_BOLD, "SpaceGrotesk-Bold.ttf", "Space Grotesk", 3u8, ui.FACE_BOLD)
+    let mono = register_face(mut sh, dir, FACE_MONO_REGULAR, "JetBrainsMono-Regular.ttf", "JetBrains Mono", 0u8, ui.FACE_MONO)
+    let tabular_mono = if mono == FACE_MONO_REGULAR { FACE_MONO_REGULAR } else { ui.FACE_TABULAR_MONO }
+    let status = if regular == FACE_UI_REGULAR && mono == FACE_MONO_REGULAR {
+        "Space Grotesk + JetBrains Mono"
+    } else if regular == FACE_UI_REGULAR {
+        "Space Grotesk + System Mono"
+    } else if mono == FACE_MONO_REGULAR {
+        "System Sans + JetBrains Mono"
+    } else {
+        "System fallback"
+    }
+    (
+        Fonts {
+            regular,
+            medium,
+            semibold,
+            bold,
+            mono,
+            tabular_mono,
+        },
+        status,
+    )
+}
+
+priv fn run_window_session(mut initial: State) -> u8
+    needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession, IoWorker, Clipboard, SettingsStore, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process }
 {
-    let initial = State.load_scoped(demo, provider, main_view, socket_path, kube_url, kube_namespace)
-    let want_tab = if provider == ProviderKind.Kubernetes {
-        initial_tab
-    } else if initial_tab != BottomTab.Events {
-        initial_tab
+    let sh = match initial.theme {
+        .Obsidian => ui.Window.open(1280.0, 820.0, "Harpoon", .Dark, ui.SurfaceMode.Standard {}),
+        .Bone => ui.Window.open(1280.0, 820.0, "Harpoon", .Light, ui.SurfaceMode.Standard {}),
+    }
+    if !sh.is_open() {
+        return 2u8
+    }
+    defer sh.close()
+    let _ = sh.set_min_size(860.0, 560.0)
+    let (fonts, font_status) = configure_harpoon_fonts(mut sh)
+    initial.fonts = fonts
+    initial.font_status = font_status
+    let scene = ui.Scene.new<Msg>(1280.0, 820.0)
+    if initial.auto_refresh {
+        initial.startup_arm_pending = true
+        let _ = scene.step_host_with(initial, mut sh, draw)
+        scene.input_with(mut initial, .Key { key: ui.KeyIn.Char { ch: 'a' }, mods: ui.Mods {} }, draw, update)
+    }
+    sh.run_with(mut scene, mut initial, 16u64, draw, update)
+    0u8
+}
+
+pub struct LaunchOptions {
+    pub demo: bool = false,
+    pub provider: ProviderKind = .Docker,
+    pub cli_view: Option<MainView> = .None,
+    pub initial_tab: BottomTab = .Logs,
+    pub cli_theme: Option<ThemeMode> = .None,
+    pub open_settings: bool = false,
+    pub socket_path: str = "",
+    pub kube_url: str = "",
+    pub kube_namespace: str = "",
+}
+
+pub fn launch(options: LaunchOptions) -> u8
+    needs { docker.Transport, kube.Transport, kube.Ctl, kube.ContextSession, ui.WindowHost, std.tasks.Tasks, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env }
+{
+    let (saved_config, settings_file_path, settings_path) = if options.demo {
+        (UserSettings {}, "", "Demo mode (not persisted)")
+    } else {
+        let p = resolve_settings_path()
+        let lbl = if p.is_empty() { "Unavailable (HOME unset)" } else { p.clone() }
+        (load_settings_from_file(p), p, lbl)
+    }
+    let start_view = match options.cli_view {
+        .Some(v) => v,
+        .None => if saved_config.default_view == "topology" { MainView.Topology } else { MainView.List },
+    }
+    let initial = State.load_scoped(options.demo, options.provider, start_view, options.socket_path, options.kube_url, options.kube_namespace)
+    apply_user_settings(mut initial, saved_config, options.cli_theme, options.cli_view)
+    initial.settings_path = settings_path
+    initial.settings_open = options.open_settings
+    let want_tab = if options.provider == ProviderKind.Kubernetes {
+        options.initial_tab
+    } else if options.initial_tab != BottomTab.Events {
+        options.initial_tab
     } else {
         BottomTab.Logs
     }
     if want_tab != initial.bottom_tab {
-        provide { IoWorker.Sync, Clipboard.Live } {
+        provide { IoWorker.Sync, Clipboard.Live, SettingsStore.Memory } {
             let _ = update(mut initial, .SetBottomTab(want_tab), ui.Cmds.new<Msg>())
         }
     }
@@ -1656,8 +2543,14 @@ pub fn launch(
             resp_ch.close()
             let _ = worker.join()
         }
-        provide { IoWorker.Async(req_ch, resp_ch), Clipboard.Live } {
-            ui.run("Harpoon", 1280.0, 820.0, move initial, draw, update)
+        if options.demo {
+            provide { IoWorker.Async(req_ch, resp_ch), Clipboard.Live, SettingsStore.Memory } {
+                run_window_session(mut initial)
+            }
+        } else {
+            provide { IoWorker.Async(req_ch, resp_ch), Clipboard.Live, SettingsStore.File(settings_file_path) } {
+                run_window_session(mut initial)
+            }
         }
     }
 }

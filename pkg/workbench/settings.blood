@@ -1,0 +1,105 @@
+namespace workbench
+
+@derive(Eq, Show, std.Json)
+pub struct UserSettings {
+    pub theme: str = "obsidian",
+    pub auto_refresh_secs: u64 = 0u64,
+    pub logs_newest_first: bool = false,
+    pub default_view: str = "list",
+}
+
+pub fn normalize_settings(raw: UserSettings) -> UserSettings {
+    let theme = if raw.theme == "bone" { "bone" } else { "obsidian" }
+    let auto_refresh_secs = match raw.auto_refresh_secs {
+        2u64 | 5u64 | 10u64 => raw.auto_refresh_secs,
+        _ => 0u64,
+    }
+    let default_view = if raw.default_view == "topology" { "topology" } else { "list" }
+    UserSettings {
+        theme,
+        auto_refresh_secs,
+        logs_newest_first: raw.logs_newest_first,
+        default_view,
+    }
+}
+
+pub fn resolve_settings_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        let trimmed = xdg.trim()
+        if !trimmed.is_empty() {
+            return std.path.join(std.path.join(trimmed, "harpoon"), "settings.json")
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let trimmed = home.trim()
+        if !trimmed.is_empty() {
+            return std.path.join(std.path.join(std.path.join(trimmed, ".config"), "harpoon"), "settings.json")
+        }
+    }
+    ""
+}
+
+pub fn load_settings_from_file(path: str) -> UserSettings needs { std.sys.Fs } {
+    if path.is_empty() {
+        return UserSettings {}
+    }
+    match try std.sys.Fs.read_regular_bounded(path, 65_536u64) {
+        .Ok(raw_bytes) => match try std.json.decode_bytes<UserSettings>(raw_bytes.view_of()) {
+            .Ok(parsed) => normalize_settings(parsed),
+            .Err(_) => UserSettings {},
+        },
+        .Err(_) => UserSettings {},
+    }
+}
+
+pub fn save_settings_to_file(path: str, config: UserSettings) -> Result<(), str> needs { std.sys.Fs } {
+    if path.is_empty() {
+        return .Err("HOME / XDG_CONFIG_HOME unset; settings not persisted")
+    }
+    let clean = normalize_settings(config)
+    if (try std.path.parent(path)) is .Ok(parent_dir) && !parent_dir.is_empty() {
+        match try std.sys.Fs.make_dir_all(parent_dir) {
+            .Ok(_) => (),
+            .Err(err) => return .Err("failed to create config directory ($parent_dir): ${err.kind}"),
+        }
+    }
+    let raw_json = std.json.encode(clean)
+    let pretty = match try std.json.format_pretty(raw_json) {
+        .Ok(p) => "$p\n",
+        .Err(_) => "$raw_json\n",
+    }
+    match try std.sys.Fs.write_atomic(path, std.bytes.of_str(pretty)) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err("failed to save settings ($path): ${err.kind}"),
+    }
+}
+
+pub service SettingsStore {
+    fn load() -> UserSettings;
+    fn save(config: UserSettings) -> Result<(), str>;
+    fn path_label() -> str;
+}
+
+pub layer SettingsStore.Memory: SettingsStore {
+    fn load() -> UserSettings {
+        UserSettings {}
+    }
+    fn save(_config: UserSettings) -> Result<(), str> {
+        .Ok(())
+    }
+    fn path_label() -> str {
+        "Demo mode (not persisted)"
+    }
+}
+
+pub layer SettingsStore.File(path: str): SettingsStore needs { std.sys.Fs } {
+    fn load() -> UserSettings {
+        load_settings_from_file(path)
+    }
+    fn save(config: UserSettings) -> Result<(), str> {
+        save_settings_to_file(path, config)
+    }
+    fn path_label() -> str {
+        if path.is_empty() { "Unavailable (HOME unset)" } else { path.clone() }
+    }
+}

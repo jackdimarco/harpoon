@@ -101,8 +101,9 @@ priv fn http_execute(base_url: str, method: http.Method, path: str, body_json: s
 {
     let base = trim_trailing_slash(base_url)
     if !is_loopback_http_url(base) {
+        let safe_base = domain.scrub_runtime_secrets(base)
         fail Error.Transport {
-            detail: "refusing non-loopback plaintext Kubernetes URL '$base' (use local kubectl proxy on 127.0.0.1)",
+            detail: "refusing non-loopback plaintext Kubernetes URL '$safe_base' (use local kubectl proxy on 127.0.0.1)",
         }
     }
     let body = if body_json.is_empty() {

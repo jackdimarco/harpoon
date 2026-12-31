@@ -3,7 +3,7 @@ namespace workbench
 test "headless scene renders stacks, navigates with j/k, filters errors, and redacts secrets" {
     let clip = std.sync.Shared.new_mutex<str>("")
     defer std.sync.Shared.release_mutex(move clip)
-    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip) } {
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip), SettingsStore.Memory } {
         let s = State.load(true, .Docker, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
         assert s.connected
         assert !s.topo_loaded
@@ -39,7 +39,7 @@ test "headless scene renders stacks, navigates with j/k, filters errors, and red
 test "filtering to unhealthy workloads narrows visible list" {
     let clip = std.sync.Shared.new_mutex<str>("")
     defer std.sync.Shared.release_mutex(move clip)
-    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip) } {
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip), SettingsStore.Memory } {
         let s = State.load(true, .Docker, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
         let scene = ui.Scene.open<Msg>(128, 1280.0, 820.0)
         let sh = ui.FakeShell {}
@@ -55,7 +55,7 @@ test "filtering to unhealthy workloads narrows visible list" {
 test "switching between Docker and Kubernetes reloads namespaces, pods, and enforces two-step pod delete" {
     let clip = std.sync.Shared.new_mutex<str>("")
     defer std.sync.Shared.release_mutex(move clip)
-    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip) } {
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip), SettingsStore.Memory } {
         let s = State.load(true, .Docker, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
         let scene = ui.Scene.open<Msg>(128, 1280.0, 820.0)
         let sh = ui.FakeShell {}
@@ -85,7 +85,7 @@ test "switching between Docker and Kubernetes reloads namespaces, pods, and enfo
 test "toggling Topology map lazily loads Docker graph and clicking a node updates logs" {
     let clip = std.sync.Shared.new_mutex<str>("")
     defer std.sync.Shared.release_mutex(move clip)
-    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip) } {
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip), SettingsStore.Memory } {
         let s = State.load(true, .Docker, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
         assert !s.topo_loaded
 
@@ -126,7 +126,7 @@ test "toggling Topology map lazily loads Docker graph and clicking a node update
 test "live search focus does not steal typed shortcut letters and Escape clears search" {
     let clip = std.sync.Shared.new_mutex<str>("")
     defer std.sync.Shared.release_mutex(move clip)
-    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip) } {
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip), SettingsStore.Memory } {
         let s = State.load(true, .Docker, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
         let scene = ui.Scene.open<Msg>(128, 1280.0, 820.0)
         let sh = ui.FakeShell {}
@@ -144,6 +144,13 @@ test "live search focus does not steal typed shortcut letters and Escape clears 
         assert s.main_view == MainView.List
         assert visible_workloads(s).len() == 1u64
 
+        // First Escape unfocuses the search field while preserving the filter so j/k work immediately;
+        // second Escape clears the search query.
+        scene.input_with(mut s, .Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, draw, update)
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert s.search_query == "postgres"
+        assert visible_workloads(s).len() == 1u64
+
         scene.input_with(mut s, .Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, draw, update)
         assert s.search_query.is_empty()
         assert visible_workloads(s).len() == 5u64
@@ -153,7 +160,7 @@ test "live search focus does not steal typed shortcut letters and Escape clears 
 test "Kubernetes Events tab, multi-container switcher, log order, and generation-guarded auto-refresh" {
     let clip = std.sync.Shared.new_mutex<str>("")
     defer std.sync.Shared.release_mutex(move clip)
-    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip) } {
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip), SettingsStore.Memory } {
         let s = State.load(true, .Kubernetes, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
         let scene = ui.Scene.open<Msg>(128, 1280.0, 820.0)
         let sh = ui.FakeShell {}
@@ -219,7 +226,7 @@ test "Kubernetes Events tab, multi-container switcher, log order, and generation
 test "Inspect tab lazily loads live CPU and memory stats without slowing Logs navigation" {
     let clip = std.sync.Shared.new_mutex<str>("")
     defer std.sync.Shared.release_mutex(move clip)
-    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip) } {
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip), SettingsStore.Memory } {
         let s = State.load(true, .Kubernetes, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
         assert s.bottom_tab == BottomTab.Logs
         assert !s.stats_loaded
@@ -244,7 +251,7 @@ test "Inspect tab lazily loads live CPU and memory stats without slowing Logs na
 test "Kubernetes sidebar context switcher opens, switches context cleanly, and Docker skips context loading" {
     let clip = std.sync.Shared.new_mutex<str>("")
     defer std.sync.Shared.release_mutex(move clip)
-    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip) } {
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip), SettingsStore.Memory } {
         let s = State.load(true, .Docker, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
         assert !s.kube_contexts_loaded
         assert s.kube_contexts.is_empty()
@@ -342,7 +349,7 @@ test "background IoWorker keeps UI non-blocking during slow stop, rejects stale 
             }
             let clip = std.sync.Shared.new_mutex<str>("")
             defer std.sync.Shared.release_mutex(move clip)
-            provide { IoWorker.Async(req_ch, resp_ch), Clipboard.Memory(clip) } {
+            provide { IoWorker.Async(req_ch, resp_ch), Clipboard.Memory(clip), SettingsStore.Memory } {
                 // Stop returns immediately on UI thread while worker is blocked on the gate.
                 let stop_cmds = update(mut s, .StopSelected, ui.Cmds.new<Msg>())
                 assert s.mutation_in_flight
@@ -482,7 +489,7 @@ test "failed Kubernetes auto-refresh preserves context switcher availability and
             }
             let clip = std.sync.Shared.new_mutex<str>("")
             defer std.sync.Shared.release_mutex(move clip)
-            provide { IoWorker.Async(req_ch, resp_ch), Clipboard.Memory(clip) } {
+            provide { IoWorker.Async(req_ch, resp_ch), Clipboard.Memory(clip), SettingsStore.Memory } {
                 let _ = update(mut s, .ToggleAutoRefresh, ui.Cmds.new<Msg>())
                 let gen = s.auto_refresh_gen
                 let _ = update(mut s, .AutoRefreshTick(gen), ui.Cmds.new<Msg>())
@@ -522,7 +529,7 @@ test "Explain tab, in-pane log grep, and one-key clipboard brief and shell comma
         kube.Ctl.Sim,
         kube.ContextSession.Sim("prod-us-east"),
         IoWorker.Sync,
-        Clipboard.Memory(clip),
+        Clipboard.Memory(clip), SettingsStore.Memory,
     } {
         let s = State.load(true, .Docker, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
         let scene = ui.Scene.open<Msg>(128, 1280.0, 820.0)
@@ -701,7 +708,7 @@ test "topology connection summary caps high-fan-in neighbor lists so the graph s
     }
     let clip = std.sync.Shared.new_mutex<str>("")
     defer std.sync.Shared.release_mutex(move clip)
-    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip) } {
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip), SettingsStore.Memory } {
         let s = State.load(true, .Kubernetes, .Topology, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
         s.topology = domain.TopologyGraph { nodes: move nodes, edges: move edges }
         s.selected_id = "ns/db-0"
@@ -715,7 +722,7 @@ test "topology connection summary caps high-fan-in neighbor lists so the graph s
 test "namespace-scoped GUI restricts pods and topology to the requested namespace and renders namespace badge" {
     let clip = std.sync.Shared.new_mutex<str>("")
     defer std.sync.Shared.release_mutex(move clip)
-    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip) } {
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip), SettingsStore.Memory } {
         let s = State.load_scoped(true, .Kubernetes, .Topology, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL, "payments")
         assert s.connected
         assert s.kube_namespace == "payments"
@@ -739,7 +746,7 @@ test "namespace-scoped GUI restricts pods and topology to the requested namespac
 test "GUI opens cleanly when Docker transport is unavailable and can switch to Kubernetes" {
     let clip = std.sync.Shared.new_mutex<str>("")
     defer std.sync.Shared.release_mutex(move clip)
-    provide { docker.Transport.Unavailable("unsupported DOCKER_HOST (tcp://...)"), kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip) } {
+    provide { docker.Transport.Unavailable("unsupported DOCKER_HOST (tcp://...)"), kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip), SettingsStore.Memory } {
         let s = State.load_scoped(false, .Docker, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL, "")
         assert !s.connected
         assert s.status_banner.contains("unsupported DOCKER_HOST")
@@ -754,7 +761,7 @@ test "GUI opens cleanly when Docker transport is unavailable and can switch to K
 test "GUI Previous logs toggle, clickable K8s Service/Deployment alerts, and VerifySelected work end-to-end" {
     let clip = std.sync.Shared.new_mutex<str>("")
     defer std.sync.Shared.release_mutex(move clip)
-    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip) } {
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip), SettingsStore.Memory } {
         let s = State.load_scoped(true, .Kubernetes, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL, "")
         assert s.connected
         assert !s.kube_services.is_empty()
@@ -890,7 +897,7 @@ test "async IoWorker keeps pod DetailsLoaded alive on SelectKubeAlert, preserves
     let worker_stop = std.sync.Shared.new_atomic<bool>(false)
     defer std.sync.Shared.release_atomic(move worker_stop)
 
-    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), Clipboard.Memory(clip) } {
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), Clipboard.Memory(clip), SettingsStore.Memory } {
         let s = State.load_scoped(true, .Kubernetes, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL, "")
         provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
             scope {
@@ -964,7 +971,9 @@ test "async IoWorker keeps pod DetailsLoaded alive on SelectKubeAlert, preserves
                     let _ = resp_ch.send(.Verified {
                         session_gen: s.session_gen,
                         verify_gen: stale_vgen,
+                        target_kind: .KubePod,
                         target_id: s.selected_id.clone(),
+                        attempt: 2u64,
                         settled: true,
                         summary: "stale",
                     })
@@ -1008,14 +1017,39 @@ test "O(N + E) topology wire precomputation scales to 500 nodes and keeps port o
     // Symmetric ordering: first incoming edge has smallest y (topmost), last has largest y (bottommost).
     assert wires[0].dst_off < wires[499].dst_off
 
-    // Verify narrow (1040x720) and wide (1600x960) responsive layout steps cleanly with long names.
+    // Verify narrow (1040x720) and wide (1600x960) responsive layout steps cleanly with real geometry bounds (no multi-line wrapping).
     let clip = std.sync.Shared.new_mutex<str>("")
     defer std.sync.Shared.release_mutex(move clip)
-    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip) } {
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip), SettingsStore.Memory } {
         let s = State.load_scoped(true, .Kubernetes, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL, "")
+        // Ensure a multi-container pod with long colliding names and a long image stays unwrapped at 1040x720.
+        if !s.all_workloads.is_empty() {
+            let first = s.all_workloads[0]
+            s.all_workloads[0] = domain.Workload {
+                image: "ghcr.io/organization/very-long-service-image-name:2026.12.30-sha123456",
+                containers: [
+                    "otel-traces-opentelemetry-collector-sidecar",
+                    "otel-metrics-opentelemetry-collector-sidecar",
+                    "istio-proxy-envoy-sidecar",
+                ],
+                primary_container: "otel-traces-opentelemetry-collector-sidecar",
+                ..first.clone()
+            }
+            s.selected_id = s.all_workloads[0].id.clone()
+            s.selected_container = "otel-traces-opentelemetry-collector-sidecar"
+        }
         let narrow = ui.Scene.open<Msg>(128, 1040.0, 720.0)
         let sh1 = ui.FakeShell {}
         let _ = narrow.step_with(s, mut sh1, ui.OutlineText {}, draw)
+        let thead_rect = narrow.rect_of(ui.key("root").child("main").child("table_wrap").child("thead"))
+        assert thead_rect is .Some(r) && r.h <= 34.0
+        let tabbar_rect = narrow.rect_of(ui.key("root").child("main").child("bottom").child("tabbar"))
+        assert tabbar_rect is .Some(r) && r.h <= 46.0
+        let logbar_rect = narrow.rect_of(ui.key("root").child("main").child("bottom").child("logbar"))
+        assert logbar_rect is .Some(r) && r.h <= 44.0
+        let row0_rect = narrow.rect_of(ui.key("root").child("main").child("table_wrap").child("tbody").child("wrow").index(0u64))
+        assert row0_rect is .Some(r) && r.h <= 62.0
+
         let wide = ui.Scene.open<Msg>(128, 1600.0, 960.0)
         let sh2 = ui.FakeShell {}
         let _ = wide.step_with(s, mut sh2, ui.OutlineText {}, draw)
@@ -1067,7 +1101,7 @@ test "O(N + E) topology wire precomputation scales to 500 nodes and keeps port o
 test "GUI Kubernetes ALERTS bar surfaces failed Jobs, focuses Explain findings, copies brief/shell cmd, and runs Verify" {
     let clip = std.sync.Shared.new_mutex<str>("")
     defer std.sync.Shared.release_mutex(move clip)
-    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip) } {
+    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Sim("prod-us-east"), IoWorker.Sync, Clipboard.Memory(clip), SettingsStore.Memory } {
         let s = State.load_scoped(true, .Kubernetes, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL, "")
         let alerts = kube_alerts(s)
         let job_ix: Option<u64> = .None
@@ -1101,5 +1135,511 @@ test "GUI Kubernetes ALERTS bar surfaces failed Jobs, focuses Explain findings, 
         let _ = update(mut s, .VerifySelected, ui.Cmds.new<Msg>())
         assert s.verify_settled == .Some(false)
         assert s.verify_summary.contains("job/payments/ledger-reconcile")
+    }
+}
+
+test "workbench toggles between Obsidian dark and Bone light themes cleanly" {
+    let clip = std.sync.Shared.new_mutex<str>("")
+    defer std.sync.Shared.release_mutex(move clip)
+    provide {
+        docker.Transport.Sim,
+        kube.Transport.Sim,
+        kube.Ctl.Sim,
+        kube.ContextSession.Sim("prod-us-east"),
+        IoWorker.Sync,
+        Clipboard.Memory(clip), SettingsStore.Memory,
+    } {
+        let s = State.load(true, .Kubernetes, .Topology, "", "")
+        assert s.theme == ThemeMode.Obsidian
+        let scene_dark = ui.Scene.open<Msg>(128, 1280.0, 820.0)
+        let sh1 = ui.FakeShell {}
+        let _ = scene_dark.step_with(s, mut sh1, ui.OutlineText {}, draw)
+
+        let _ = update(mut s, .ToggleTheme, ui.Cmds.new<Msg>())
+        assert s.theme == ThemeMode.Bone
+        assert s.status_banner.contains("Bone")
+        let scene_light = ui.Scene.open<Msg>(128, 1280.0, 820.0)
+        let sh2 = ui.FakeShell {}
+        let _ = scene_light.step_with(s, mut sh2, ui.OutlineText {}, draw)
+
+        let _ = update(mut s, .ToggleTheme, ui.Cmds.new<Msg>())
+        assert s.theme == ThemeMode.Obsidian
+    }
+}
+
+test "multi-viewport geometry, EKS ARN disambiguation, CopyIncidentBrief for Controller, and Esc cascade" {
+    // EKS ARN formatting keeps cluster and region distinct across regions.
+    let c1 = format_kube_context_name("arn:aws:eks:us-east-1:123456789012:cluster/prod-cluster")
+    let c2 = format_kube_context_name("arn:aws:eks:us-west-2:123456789012:cluster/prod-cluster")
+    assert c1 == "prod-cluster (us-east-1)"
+    assert c2 == "prod-cluster (us-west-2)"
+    assert c1 != c2
+
+    // ECR image compaction preserves repo:tag instead of account ID prefix.
+    let img = format_image_compact("123456789012.dkr.ecr.us-east-1.amazonaws.com/payments/checkout-api:v2.4.1", 26u64)
+    assert !img.starts_with("123456")
+    assert img.contains("checkout") || img.contains("v2.4.1")
+
+    // Multi-viewport layout geometry across cramped (640x480, 800x600), portrait (900x1200), standard (1280x820), ultrawide (2560x1080).
+    let clip = std.sync.Shared.new_mutex<str>("")
+    defer std.sync.Shared.release_mutex(move clip)
+    provide {
+        docker.Transport.Sim,
+        kube.Transport.Sim,
+        kube.Ctl.Sim,
+        kube.ContextSession.Sim("prod-us-east"),
+        IoWorker.Sync,
+        Clipboard.Memory(clip), SettingsStore.Memory,
+    } {
+        let s = State.load(true, .Kubernetes, .List, "", "")
+        let sizes: [(f32, f32)] = [
+            (640.0, 480.0),
+            (800.0, 600.0),
+            (900.0, 1200.0),
+            (1040.0, 720.0),
+            (1280.0, 820.0),
+            (2560.0, 1080.0),
+        ]
+        for (w, h) in sizes {
+            let sc = ui.Scene.open<Msg>(128, w, h)
+            let sh = ui.FakeShell {}
+            let _ = sc.step_with(s, mut sh, ui.OutlineText {}, draw)
+            let tbody = sc.rect_of(ui.key("root").child("main").child("table_wrap").child("tbody"))
+            assert tbody is .Some(tr) && tr.h >= 80.0
+            let row0 = sc.rect_of(ui.key("root").child("main").child("table_wrap").child("tbody").child("wrow").index(0u64))
+            assert row0 is .Some(rr) && rr.h <= 66.0
+            let footer = sc.rect_of(ui.key("root").child("main").child("statusbar"))
+            assert footer is .Some(fr) && fr.y + fr.h <= h + 1.0
+        }
+
+        // Topology DATA lane must fit within stage width at 900px and 1040px.
+        let _ = update(mut s, .SetMainView(.Topology), ui.Cmds.new<Msg>())
+        let topo900 = ui.Scene.open<Msg>(128, 900.0, 720.0)
+        let sh_t = ui.FakeShell {}
+        let _ = topo900.step_with(s, mut sh_t, ui.OutlineText {}, draw)
+        let data_lane = topo900.rect_of(ui.key("root").child("main").child("topo_wrap").child("topo_scroll").child("topo_stage").child("topo_lanes_bg").child("lane_data"))
+        assert data_lane is .Some(dl) && dl.x + dl.w <= 905.0
+
+        // CopyIncidentBrief works for Controller alerts even when search hides all pods.
+        let alerts = kube_alerts(s)
+        let job_ix: Option<u64> = .None
+        for i in 0..alerts.len() {
+            if alerts[i].kind == ResourceFocusKind.Controller {
+                job_ix = .Some(i)
+                break
+            }
+        }
+        assert job_ix is .Some(_)
+        if job_ix is .Some(jix) {
+            let _ = update(mut s, .SelectKubeAlert(jix), ui.Cmds.new<Msg>())
+            let _ = update(mut s, .SetSearch("zzz-no-pods-match"), ui.Cmds.new<Msg>())
+            let _ = update(mut s, .CopyIncidentBrief, ui.Cmds.new<Msg>())
+            assert s.status_banner.contains("Copied incident brief for job/")
+        }
+
+        // Cascading Esc dismisses one layer per press.
+        s.confirm_recreate = true
+        s.context_picker_open = true
+        s.log_query = "err"
+        s.search_query = "checkout"
+        let _ = update(mut s, .CancelConfirm, ui.Cmds.new<Msg>())
+        assert !s.confirm_recreate && s.context_picker_open && s.log_query == "err" && s.search_query == "checkout"
+        let _ = update(mut s, .CancelConfirm, ui.Cmds.new<Msg>())
+        assert !s.context_picker_open && s.log_query == "err" && s.search_query == "checkout"
+        let _ = update(mut s, .CancelConfirm, ui.Cmds.new<Msg>())
+        assert s.selected_resource is .None && s.log_query == "err" && s.search_query == "checkout"
+        let _ = update(mut s, .CancelConfirm, ui.Cmds.new<Msg>())
+        assert s.log_query.is_empty() && s.search_query == "checkout"
+        let _ = update(mut s, .CancelConfirm, ui.Cmds.new<Msg>())
+        assert s.search_query.is_empty()
+
+        // Same-region multi-account EKS ARNs remain distinct after label formatting.
+        let acct_lbls = format_kube_context_labels(
+            [
+                "arn:aws:eks:us-east-1:111111111111:cluster/prod",
+                "arn:aws:eks:us-east-1:222222222222:cluster/prod",
+            ],
+            24u64,
+        )
+        assert acct_lbls.len() == 2u64
+        assert acct_lbls[0] != acct_lbls[1]
+        assert acct_lbls[0].contains("1111")
+        assert acct_lbls[1].contains("2222")
+    }
+}
+
+test "final review async regressions: SwitchContext clears refresh_in_flight, ContextSwitchFailed preserves topology, Esc clears alert verify, and Prev resets on pod vanish" {
+    let clip = std.sync.Shared.new_mutex<str>("")
+    defer std.sync.Shared.release_mutex(move clip)
+    let req_ch = std.sync.Channel.new<WorkerReq>(32u64)
+    defer std.sync.Channel.release(move req_ch)
+    let resp_ch = std.sync.Channel.new<WorkerResp>(32u64)
+    defer std.sync.Channel.release(move resp_ch)
+    provide {
+        docker.Transport.Sim,
+        kube.Transport.Sim,
+        kube.Ctl.Sim,
+        kube.ContextSession.Sim("prod-us-east"),
+        IoWorker.Async(req_ch, resp_ch),
+        Clipboard.Memory(clip), SettingsStore.Memory,
+    } {
+        let s = State.load(true, .Kubernetes, .Topology, "", "")
+        assert !s.topology.nodes.is_empty()
+        assert s.kube_contexts.len() >= 2u64
+
+        // 1. SwitchContext while a Refresh is in flight must clear refresh_in_flight,
+        // and ContextSwitchFailed must keep existing topology intact and recover details_loading.
+        let _ = update(mut s, .Refresh, ui.Cmds.new<Msg>())
+        assert s.refresh_in_flight
+        s.details_loading = true
+        let _ = update(mut s, .SwitchContext(1u64), ui.Cmds.new<Msg>())
+        assert !s.refresh_in_flight
+        assert s.mutation_in_flight
+        assert !s.topology.nodes.is_empty()
+        let _ = resp_ch.send(.ContextSwitchFailed {
+            session_gen: s.session_gen,
+            error_banner: "Context switch failed: unreachable",
+        })
+        let _ = update(mut s, .PollWorker, ui.Cmds.new<Msg>())
+        assert !s.mutation_in_flight
+        assert !s.refresh_in_flight
+        assert !s.topology.nodes.is_empty()
+
+        // 2. Esc leaving alert focus clears alert verification, and Verified rejects mismatched target_kind.
+        let alerts = kube_alerts(s)
+        assert !alerts.is_empty()
+        let _ = update(mut s, .SelectKubeAlert(0u64), ui.Cmds.new<Msg>())
+        let _ = update(mut s, .VerifySelected, ui.Cmds.new<Msg>())
+        assert s.verify_in_flight
+        let stale_vg = s.verify_gen
+        let _ = update(mut s, .CancelConfirm, ui.Cmds.new<Msg>())
+        assert s.selected_resource is .None
+        assert !s.verify_in_flight
+        assert s.verify_settled is .None
+        // Even if a VerifyTarget response for a Service shares the same ID as selected pod, kind mismatch drops it.
+        s.verify_in_flight = true
+        s.in_flight_ops += 1u64
+        let _ = resp_ch.send(.Verified {
+            session_gen: s.session_gen,
+            verify_gen: s.verify_gen,
+            target_kind: .KubeService,
+            target_id: s.selected_id.clone(),
+            attempt: 2u64,
+            settled: true,
+            summary: "wrong kind",
+        })
+        let _ = update(mut s, .PollWorker, ui.Cmds.new<Msg>())
+        assert !s.verify_in_flight
+        assert s.verify_settled is .None
+        assert stale_vg != s.verify_gen
+
+        // 3. When selected pod disappears during RefreshAll with Prev ON, logs_previous resets and old logs are replaced.
+        s.logs_previous = true
+        s.logs = [domain.LogLine { stream: .Stdout, timestamp: .None, text: "OLD_POD_PREV_CANARY" }]
+        let replacement = s.all_workloads[s.all_workloads.len() - 1u64]
+        let prev_id = s.selected_id.clone()
+        let new_id = if replacement.id != prev_id { replacement.id.clone() } else { "production/replacement-pod" }
+        let snap = RefreshSnapshot {
+            connected: true,
+            error_msg: "",
+            workloads: s.all_workloads.clone(),
+            kube_services: s.kube_services.clone(),
+            kube_deployments: s.kube_deployments.clone(),
+            kube_controllers: s.kube_controllers.clone(),
+            kube_resources_error: "",
+            topology: .None,
+            topo_error: "",
+            contexts_loaded: false,
+            contexts: [],
+            active_context: s.active_context.clone(),
+            kube_url: s.kube_url.clone(),
+            kube_managed_proxy: s.kube_managed_proxy,
+            can_switch_context: s.can_switch_context,
+            selected_id: new_id.clone(),
+            selected_uid: "new-uid-99",
+            selected_container: "",
+            selected_detail: .None,
+            detail_error: "",
+            logs: [domain.LogLine { stream: .Stdout, timestamp: .None, text: "NEW_POD_CURRENT_LOG" }],
+            logs_previous: false,
+            logs_error: "",
+            events: [],
+            events_error: "",
+            stats: .None,
+            stats_loaded: false,
+            stats_note: "",
+        }
+        s.in_flight_ops += 1u64
+        let _ = resp_ch.send(.Refreshed {
+            session_gen: s.session_gen,
+            selection_gen: s.selection_gen,
+            provider: .Kubernetes,
+            snapshot: move snap,
+            override_banner: "",
+            was_mutation: false,
+        })
+        let _ = update(mut s, .PollWorker, ui.Cmds.new<Msg>())
+        assert !s.logs_previous
+        assert s.logs.len() == 1u64
+        assert s.logs[0].text == "NEW_POD_CURRENT_LOG"
+    }
+}
+
+test "preferences view toggles cleanly, respects CLI overrides, and persists atomically to disk" {
+    // 1. Atomic disk save/load round-trip, normalization, and malformed JSON fallback.
+    provide { std.sys.MemFs } {
+        let cfg_path = "/cfg/harpoon/settings.json"
+        assert load_settings_from_file(cfg_path) == UserSettings {}
+
+        let saved = UserSettings {
+            theme: "bone",
+            auto_refresh_secs: 10u64,
+            logs_newest_first: true,
+            default_view: "topology",
+        }
+        assert save_settings_to_file(cfg_path, saved) is .Ok(_)
+        assert load_settings_from_file(cfg_path) == saved
+
+        // Out-of-range refresh interval normalizes cleanly to 0 (Off).
+        let weird = UserSettings {
+            theme: "unknown",
+            auto_refresh_secs: 999u64,
+            logs_newest_first: false,
+            default_view: "weird",
+        }
+        assert normalize_settings(weird) == UserSettings {}
+
+        // Malformed JSON falls back to defaults without crashing.
+        std.sys.Fs.write_atomic(cfg_path, std.bytes.of_str("{not valid json"))?
+        assert load_settings_from_file(cfg_path) == UserSettings {}
+    }
+
+    // 2. Preferences UI interaction, Esc dismissal, and CLI override precedence.
+    let clip = std.sync.Shared.new_mutex<str>("")
+    defer std.sync.Shared.release_mutex(move clip)
+    provide {
+        docker.Transport.Sim,
+        kube.Transport.Sim,
+        kube.Ctl.Sim,
+        kube.ContextSession.Sim("prod-us-east"),
+        IoWorker.Sync,
+        Clipboard.Memory(clip),
+        SettingsStore.Memory,
+    } {
+        let s = State.load(true, .Docker, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
+        apply_user_settings(
+            mut s,
+            UserSettings { theme: "bone", auto_refresh_secs: 2u64, logs_newest_first: true, default_view: "topology" },
+            .Some(ThemeMode.Obsidian),
+            .None,
+        )
+        assert s.theme == ThemeMode.Obsidian
+        assert s.main_view == MainView.Topology
+        assert s.default_view == MainView.Topology
+        assert s.auto_refresh && s.auto_refresh_secs == 2u64
+        assert s.logs_newest_first
+
+        let _ = update(mut s, .ToggleSettings, ui.Cmds.new<Msg>())
+        assert s.settings_open
+        let _ = update(mut s, .SetTheme(.Bone), ui.Cmds.new<Msg>())
+        assert s.theme == ThemeMode.Bone
+        let _ = update(mut s, .SetAutoRefreshSecs(10u64), ui.Cmds.new<Msg>())
+        assert s.auto_refresh && s.auto_refresh_secs == 10u64
+        let _ = update(mut s, .SetAutoRefreshSecs(0u64), ui.Cmds.new<Msg>())
+        assert !s.auto_refresh
+        let _ = update(mut s, .SetDefaultLogOrder(false), ui.Cmds.new<Msg>())
+        assert !s.logs_newest_first
+        let _ = update(mut s, .SetDefaultView(.List), ui.Cmds.new<Msg>())
+        assert s.default_view == MainView.List && s.main_view == MainView.List
+
+        let sc = ui.Scene.open<Msg>(128, 860.0, 560.0)
+        let sh = ui.FakeShell {}
+        let _ = sc.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let hdr = sc.rect_of(ui.key("root").child("main").child("settings_wrap").child("settings_hdr"))
+        assert hdr is .Some(r) && r.h > 20.0
+
+        // Esc closes Preferences view cleanly.
+        let _ = update(mut s, .CancelConfirm, ui.Cmds.new<Msg>())
+        assert !s.settings_open
+    }
+}
+
+test "final review regressions: CLI override persistence, context topology/prev reset, and UID pod recreation" {
+    // 1. Startup auto-refresh arming and non-theme edits never persist a CLI --light override.
+    provide { std.sys.MemFs } {
+        let cfg_path = "/cfg/harpoon/settings.json"
+        assert save_settings_to_file(cfg_path, UserSettings { theme: "obsidian", auto_refresh_secs: 2u64, logs_newest_first: false, default_view: "list" }) is .Ok(())
+        let clip = std.sync.Shared.new_mutex<str>("")
+        defer std.sync.Shared.release_mutex(move clip)
+        provide {
+            docker.Transport.Sim,
+            kube.Transport.Sim,
+            kube.Ctl.Sim,
+            kube.ContextSession.Sim("prod-us-east"),
+            IoWorker.Sync,
+            Clipboard.Memory(clip),
+            SettingsStore.File(cfg_path),
+        } {
+            let s = State.load(true, .Docker, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
+            apply_user_settings(mut s, load_settings_from_file(cfg_path), .Some(ThemeMode.Bone), .None)
+            s.settings_open = true
+            s.startup_arm_pending = true
+            let _ = update(mut s, .ToggleAutoRefresh, ui.Cmds.new<Msg>())
+            assert !s.startup_arm_pending && s.auto_refresh && s.auto_refresh_secs == 2u64
+            assert load_settings_from_file(cfg_path).theme == "obsidian"
+
+            // Persisting another setting keeps saved obsidian theme while CLI --light stays active.
+            let _ = update(mut s, .SetDefaultLogOrder(true), ui.Cmds.new<Msg>())
+            assert s.theme == ThemeMode.Bone
+            assert load_settings_from_file(cfg_path).theme == "obsidian"
+            assert load_settings_from_file(cfg_path).logs_newest_first
+
+            // Explicitly choosing Bone persists Bone even though CLI --light already set s.theme == Bone.
+            let _ = update(mut s, .SetTheme(.Bone), ui.Cmds.new<Msg>())
+            assert load_settings_from_file(cfg_path).theme == "bone"
+        }
+    }
+
+    // 2. Successful context switch in List view clears previous cluster topology;
+    //    failed switch preserves logs_previous; same-name UID change clears verify & reloads current logs.
+    let clip2 = std.sync.Shared.new_mutex<str>("")
+    defer std.sync.Shared.release_mutex(move clip2)
+    let req_ch = std.sync.Channel.new<WorkerReq>(16u64)
+    defer std.sync.Channel.release(move req_ch)
+    let resp_ch = std.sync.Channel.new<WorkerResp>(16u64)
+    defer std.sync.Channel.release(move resp_ch)
+    provide {
+        docker.Transport.Sim,
+        kube.Transport.Sim,
+        kube.Ctl.Sim,
+        kube.ContextSession.Sim("prod-us-east"),
+        IoWorker.Async(req_ch, resp_ch),
+        Clipboard.Memory(clip2),
+        SettingsStore.Memory,
+    } {
+        let s = State.load(true, .Kubernetes, .Topology, "", kube.DEFAULT_PROXY_URL)
+        assert !s.topology.nodes.is_empty()
+        let _ = update(mut s, .SetMainView(.List), ui.Cmds.new<Msg>())
+        s.logs_previous = true
+        s.verify_settled = .Some(true)
+        s.verify_summary = "old verified"
+
+        // Start context switch to index 1 (staging-us-west) then simulate failure: logs_previous stays true.
+        let _ = update(mut s, .SwitchContext(1u64), ui.Cmds.new<Msg>())
+        assert s.logs_previous
+        let _ = resp_ch.try_send(.ContextSwitchFailed { session_gen: s.session_gen, error_banner: "boom" })
+        let _ = update(mut s, .PollWorker, ui.Cmds.new<Msg>())
+        assert s.logs_previous
+
+        // Simulate successful context switch snapshot with no topology (List view): old topology must clear.
+        let _ = update(mut s, .SwitchContext(1u64), ui.Cmds.new<Msg>())
+        let new_pod = domain.Workload {
+            id: "production/postgres-0",
+            short_id: "postgres-0",
+            uid: "uid-new-ctx",
+            name: "postgres-0",
+            image: "postgres:17",
+            stack: .Some("production"),
+            service_name: .None,
+            state: domain.WorkloadState.Running,
+            health: domain.HealthStatus.Healthy,
+            status_text: "Running (1/1)",
+            created_unix: 1700000000,
+            ports: [],
+            networks: [],
+            primary_container: "postgres",
+            containers: ["postgres"],
+        }
+        let ctx_snap = RefreshSnapshot {
+            connected: true,
+            error_msg: "",
+            workloads: [new_pod.clone()],
+            kube_services: [],
+            kube_deployments: [],
+            kube_controllers: [],
+            kube_resources_error: "",
+            topology: .None,
+            topo_error: "",
+            contexts_loaded: false,
+            contexts: [],
+            active_context: "staging-us-west",
+            kube_url: kube.DEFAULT_PROXY_URL,
+            kube_managed_proxy: true,
+            can_switch_context: true,
+            selected_id: "production/postgres-0",
+            selected_uid: "uid-new-ctx",
+            selected_container: "postgres",
+            selected_detail: .None,
+            detail_error: "",
+            logs: [domain.LogLine { timestamp: .Some("2026-12-30T00:00:01Z"), stream: .Stdout, text: "fresh-ctx-log" }],
+            logs_previous: false,
+            logs_error: "",
+            events: [],
+            events_error: "",
+            stats: .None,
+            stats_loaded: false,
+            stats_note: "",
+        }
+        let _ = resp_ch.try_send(.Refreshed {
+            session_gen: s.session_gen,
+            selection_gen: s.selection_gen,
+            provider: .Kubernetes,
+            snapshot: move ctx_snap,
+            override_banner: "Switched",
+            was_mutation: true,
+        })
+        let _ = update(mut s, .PollWorker, ui.Cmds.new<Msg>())
+        assert s.active_context == "staging-us-west"
+        assert s.topology.nodes.is_empty()
+        assert !s.logs_previous
+        assert s.logs.len() == 1u64 && s.logs[0].text == "fresh-ctx-log"
+
+        // Same-name pod recreation (UID changed while Prev & verify active): clears verify, resets Prev, applies current logs.
+        s.logs_previous = true
+        s.verify_settled = .Some(true)
+        s.verify_summary = "stale-pod-verify"
+        let recreated_snap = RefreshSnapshot {
+            connected: true,
+            error_msg: "",
+            workloads: [domain.Workload { uid: "uid-recreated-2", ..new_pod }],
+            kube_services: [],
+            kube_deployments: [],
+            kube_controllers: [],
+            kube_resources_error: "",
+            topology: .None,
+            topo_error: "",
+            contexts_loaded: false,
+            contexts: [],
+            active_context: "staging-us-west",
+            kube_url: kube.DEFAULT_PROXY_URL,
+            kube_managed_proxy: true,
+            can_switch_context: true,
+            selected_id: "production/postgres-0",
+            selected_uid: "uid-recreated-2",
+            selected_container: "postgres",
+            selected_detail: .None,
+            detail_error: "",
+            logs: [domain.LogLine { timestamp: .Some("2026-12-30T00:00:05Z"), stream: .Stdout, text: "recreated-current-log" }],
+            logs_previous: false,
+            logs_error: "",
+            events: [],
+            events_error: "",
+            stats: .None,
+            stats_loaded: false,
+            stats_note: "",
+        }
+        let _ = resp_ch.try_send(.Refreshed {
+            session_gen: s.session_gen,
+            selection_gen: s.selection_gen,
+            provider: .Kubernetes,
+            snapshot: move recreated_snap,
+            override_banner: "",
+            was_mutation: false,
+        })
+        let _ = update(mut s, .PollWorker, ui.Cmds.new<Msg>())
+        assert s.selected_uid == "uid-recreated-2"
+        assert !s.logs_previous
+        assert s.verify_settled is .None
+        assert s.logs.len() == 1u64 && s.logs[0].text == "recreated-current-log"
     }
 }

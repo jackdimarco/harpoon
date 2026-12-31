@@ -87,7 +87,7 @@ spec:
   containers:
     - name: crasher
       image: busybox:1.36
-      command: ["sh", "-c", "echo 'ERROR fatal startup crash: missing config' >&2; exit 1"]
+      command: ["sh", "-c", "echo 'ERROR fatal startup crash: missing config' >&2; sleep 0.2; exit 1"]
       env:
         - name: DB_PASSWORD
           value: "LIVE_K8S_SECRET_99"
@@ -130,6 +130,10 @@ echo "$SVC_OUT" | grep -q "$NS/good-app"
 DEP_OUT="$("$BIN" --k8s -n "$NS" deployments)"
 echo "$DEP_OUT"
 echo "$DEP_OUT" | grep -q "$NS/good-app"
+
+CTRL_OUT="$("$BIN" --k8s -n "$NS" controllers)"
+echo "$CTRL_OUT"
+echo "$CTRL_OUT" | grep -q "deploy/$NS/good-app"
 
 echo "==> Testing harpoon --k8s explain on broken Service and crashing Pod"
 SVC_EXP="$("$BIN" --k8s -n "$NS" --json explain "svc/$NS/broken-svc")"

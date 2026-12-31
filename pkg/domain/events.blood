@@ -429,6 +429,54 @@ pub fn seed_event_watermarks(
     }
 }
 
+pub fn seed_initial_event_batch(
+    mut seen_count: Map<str, u64>,
+    mut seen_ts: Map<str, str>,
+    events: [RuntimeEvent],
+) -> Vec<RuntimeEvent> {
+    let best: Map<str, RuntimeEvent> = std.Map.new()
+    for e in events {
+        let k = event_identity_key(e)
+        match seen_count.lookup(k) {
+            .Some(pc) => {
+                let pts = seen_ts.lookup(k) ?? ""
+                let replace = is_event_newer(pc, pts, e)
+                let nc = if e.count > pc { e.count } else { pc }
+                let nts = if compare_timestamps_desc(e.last_seen, pts) == std.Ordering.Less {
+                    e.last_seen.clone()
+                } else {
+                    pts
+                }
+                seen_count.insert(k.clone(), nc)
+                seen_ts.insert(k.clone(), nts)
+                if replace {
+                    best.insert(k, e.clone())
+                }
+            },
+            .None => {
+                seen_count.insert(k.clone(), e.count)
+                seen_ts.insert(k.clone(), e.last_seen.clone())
+                best.insert(k, e.clone())
+            },
+        }
+    }
+    let out: Vec<RuntimeEvent> = []
+    for k in best.keys_view() {
+        if best.lookup(k) is .Some(ev) {
+            out.push(move ev)
+        }
+    }
+    out.sort_by { a, b =>
+        let ts_cmp = compare_timestamps_desc(b.last_seen, a.last_seen)
+        if ts_cmp != std.Ordering.Equal {
+            ts_cmp
+        } else {
+            a.object_ref.cmp(b.object_ref)
+        }
+    }
+    move out
+}
+
 pub fn advance_event_watermarks(
     mut seen_count: Map<str, u64>,
     mut seen_ts: Map<str, str>,

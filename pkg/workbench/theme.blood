@@ -1,5 +1,44 @@
 namespace workbench
 
+pub const RADIUS_LANE: f32 = 8.0
+pub const RADIUS_CARD: f32 = 6.0
+pub const RADIUS_CTRL: f32 = 5.0
+pub const RADIUS_BADGE: f32 = 4.0
+pub const RADIUS_DOT: f32 = 3.5
+
+pub const FACE_UI_REGULAR: u8 = 16u8
+pub const FACE_UI_MEDIUM: u8 = 17u8
+pub const FACE_UI_SEMIBOLD: u8 = 18u8
+pub const FACE_UI_BOLD: u8 = 19u8
+pub const FACE_MONO_REGULAR: u8 = 20u8
+
+@derive(Copy, Eq, Show)
+pub enum ThemeMode {
+    Obsidian,
+    Bone,
+}
+
+@derive(Copy, Eq)
+pub struct Fonts {
+    pub regular: u8,
+    pub medium: u8,
+    pub semibold: u8,
+    pub bold: u8,
+    pub mono: u8,
+    pub tabular_mono: u8,
+}
+
+pub fn Fonts.system() -> Fonts {
+    Fonts {
+        regular: ui.FACE_REGULAR,
+        medium: ui.FACE_MEDIUM,
+        semibold: ui.FACE_SEMIBOLD,
+        bold: ui.FACE_BOLD,
+        mono: ui.FACE_MONO,
+        tabular_mono: ui.FACE_TABULAR_MONO,
+    }
+}
+
 pub struct Palette {
     pub bg: ui.Color,
     pub sidebar: ui.Color,
@@ -7,51 +46,144 @@ pub struct Palette {
     pub surface_hover: ui.Color,
     pub surface_selected: ui.Color,
     pub selection_border: ui.Color,
+    pub focus_ring: ui.Color,
     pub bottom_pane: ui.Color,
     pub border: ui.Color,
     pub border_strong: ui.Color,
     pub text: ui.Color,
     pub text_secondary: ui.Color,
     pub text_muted: ui.Color,
+    pub emblem_top_r: f32,
+    pub emblem_top_g: f32,
+    pub emblem_top_b: f32,
+    pub emblem_mid_r: f32,
+    pub emblem_mid_g: f32,
+    pub emblem_mid_b: f32,
+    pub emblem_low_r: f32,
+    pub emblem_low_g: f32,
+    pub emblem_low_b: f32,
     pub crimson: ui.Color,
     pub crimson_hover: ui.Color,
     pub crimson_pressed: ui.Color,
-    pub crimson_soft: ui.Color,
+    pub danger_border: ui.Color,
+    pub danger_border_strong: ui.Color,
     pub crimson_text: ui.Color,
     pub danger_soft: ui.Color,
+    pub danger_selected: ui.Color,
     pub danger_badge_bg: ui.Color,
     pub danger_badge_text: ui.Color,
+    pub danger_btn_text: ui.Color,
+    pub ok_badge_bg: ui.Color,
+    pub ok_badge_border: ui.Color,
+    pub warn_badge_bg: ui.Color,
+    pub warn_badge_border: ui.Color,
+    pub wire_ok_muted: ui.Color,
+    pub wire_danger_muted: ui.Color,
     pub emerald: ui.Color,
     pub amber: ui.Color,
     pub danger: ui.Color,
     pub cyan: ui.Color,
 }
 
+pub fn Palette.for_theme(mode: ThemeMode) -> Palette {
+    match mode {
+        .Obsidian => Palette.obsidian(),
+        .Bone => Palette.bone(),
+    }
+}
+
 pub fn Palette.obsidian() -> Palette {
     Palette {
-        bg: ui.Color.srgb(8u8, 8u8, 10u8, 1.0),
-        sidebar: ui.Color.srgb(12u8, 12u8, 14u8, 1.0),
-        surface: ui.Color.srgb(17u8, 17u8, 20u8, 1.0),
-        surface_hover: ui.Color.srgb(24u8, 24u8, 29u8, 1.0),
-        surface_selected: ui.Color.srgb(34u8, 35u8, 42u8, 1.0),
-        selection_border: ui.Color.srgb(206u8, 208u8, 222u8, 1.0),
-        bottom_pane: ui.Color.srgb(10u8, 10u8, 12u8, 1.0),
-        border: ui.Color.srgb(30u8, 30u8, 35u8, 1.0),
-        border_strong: ui.Color.srgb(52u8, 52u8, 60u8, 1.0),
-        text: ui.Color.srgb(240u8, 240u8, 244u8, 1.0),
-        text_secondary: ui.Color.srgb(184u8, 184u8, 194u8, 1.0),
-        text_muted: ui.Color.srgb(146u8, 146u8, 156u8, 1.0),
-        crimson: ui.Color.srgb(116u8, 14u8, 24u8, 1.0),
-        crimson_hover: ui.Color.srgb(142u8, 18u8, 30u8, 1.0),
-        crimson_pressed: ui.Color.srgb(92u8, 10u8, 18u8, 1.0),
-        crimson_soft: ui.Color.srgb(116u8, 14u8, 24u8, 0.24),
-        crimson_text: ui.Color.srgb(235u8, 92u8, 104u8, 1.0),
-        danger_soft: ui.Color.srgb(116u8, 14u8, 24u8, 0.14),
-        danger_badge_bg: ui.Color.srgb(74u8, 18u8, 25u8, 1.0),
-        danger_badge_text: ui.Color.srgb(255u8, 184u8, 192u8, 1.0),
-        emerald: ui.Color.srgb(34u8, 197u8, 94u8, 1.0),
-        amber: ui.Color.srgb(224u8, 162u8, 36u8, 1.0),
-        danger: ui.Color.srgb(198u8, 38u8, 52u8, 1.0),
-        cyan: ui.Color.srgb(110u8, 174u8, 214u8, 1.0),
+        bg: ui.Color.srgb(11u8, 10u8, 11u8, 1.0),
+        sidebar: ui.Color.srgb(15u8, 13u8, 14u8, 1.0),
+        surface: ui.Color.srgb(21u8, 19u8, 20u8, 1.0),
+        surface_hover: ui.Color.srgb(29u8, 26u8, 27u8, 1.0),
+        surface_selected: ui.Color.srgb(35u8, 31u8, 31u8, 1.0),
+        selection_border: ui.Color.srgb(208u8, 192u8, 164u8, 0.24),
+        focus_ring: ui.Color.srgb(208u8, 192u8, 164u8, 0.52),
+        bottom_pane: ui.Color.srgb(10u8, 9u8, 10u8, 1.0),
+        border: ui.Color.srgb(34u8, 30u8, 32u8, 1.0),
+        border_strong: ui.Color.srgb(52u8, 46u8, 48u8, 1.0),
+        text: ui.Color.srgb(237u8, 228u8, 210u8, 1.0),
+        text_secondary: ui.Color.srgb(198u8, 186u8, 168u8, 1.0),
+        text_muted: ui.Color.srgb(152u8, 142u8, 132u8, 1.0),
+        emblem_top_r: 237.0,
+        emblem_top_g: 228.0,
+        emblem_top_b: 210.0,
+        emblem_mid_r: 226.0,
+        emblem_mid_g: 212.0,
+        emblem_mid_b: 188.0,
+        emblem_low_r: 208.0,
+        emblem_low_g: 192.0,
+        emblem_low_b: 164.0,
+        crimson: ui.Color.srgb(92u8, 8u8, 22u8, 1.0),
+        crimson_hover: ui.Color.srgb(117u8, 12u8, 29u8, 1.0),
+        crimson_pressed: ui.Color.srgb(75u8, 6u8, 17u8, 1.0),
+        danger_border: ui.Color.srgb(92u8, 8u8, 22u8, 1.0),
+        danger_border_strong: ui.Color.srgb(117u8, 12u8, 29u8, 1.0),
+        crimson_text: ui.Color.srgb(242u8, 116u8, 134u8, 1.0),
+        danger_soft: ui.Color.srgb(107u8, 10u8, 27u8, 0.14),
+        danger_selected: ui.Color.srgb(42u8, 22u8, 25u8, 1.0),
+        danger_badge_bg: ui.Color.srgb(52u8, 14u8, 22u8, 1.0),
+        danger_badge_text: ui.Color.srgb(248u8, 180u8, 190u8, 1.0),
+        danger_btn_text: ui.Color.srgb(237u8, 228u8, 210u8, 1.0),
+        ok_badge_bg: ui.Color.srgb(14u8, 32u8, 23u8, 1.0),
+        ok_badge_border: ui.Color.srgb(30u8, 72u8, 50u8, 0.75),
+        warn_badge_bg: ui.Color.srgb(40u8, 29u8, 13u8, 1.0),
+        warn_badge_border: ui.Color.srgb(98u8, 70u8, 24u8, 0.75),
+        wire_ok_muted: ui.Color.srgb(66u8, 206u8, 134u8, 0.34),
+        wire_danger_muted: ui.Color.srgb(242u8, 116u8, 134u8, 0.34),
+        emerald: ui.Color.srgb(66u8, 206u8, 134u8, 1.0),
+        amber: ui.Color.srgb(230u8, 170u8, 62u8, 1.0),
+        danger: ui.Color.srgb(220u8, 54u8, 74u8, 1.0),
+        cyan: ui.Color.srgb(120u8, 178u8, 214u8, 1.0),
+    }
+}
+
+pub fn Palette.bone() -> Palette {
+    Palette {
+        bg: ui.Color.srgb(246u8, 245u8, 242u8, 1.0),
+        sidebar: ui.Color.srgb(239u8, 237u8, 232u8, 1.0),
+        surface: ui.Color.srgb(255u8, 255u8, 255u8, 1.0),
+        surface_hover: ui.Color.srgb(243u8, 242u8, 239u8, 1.0),
+        surface_selected: ui.Color.srgb(255u8, 255u8, 255u8, 1.0),
+        selection_border: ui.Color.srgb(170u8, 169u8, 165u8, 1.0),
+        focus_ring: ui.Color.srgb(85u8, 84u8, 88u8, 1.0),
+        bottom_pane: ui.Color.srgb(252u8, 251u8, 249u8, 1.0),
+        border: ui.Color.srgb(226u8, 224u8, 219u8, 1.0),
+        border_strong: ui.Color.srgb(206u8, 203u8, 197u8, 1.0),
+        text: ui.Color.srgb(33u8, 30u8, 32u8, 1.0),
+        text_secondary: ui.Color.srgb(72u8, 70u8, 73u8, 1.0),
+        text_muted: ui.Color.srgb(107u8, 105u8, 104u8, 1.0),
+        emblem_top_r: 92.0,
+        emblem_top_g: 8.0,
+        emblem_top_b: 22.0,
+        emblem_mid_r: 75.0,
+        emblem_mid_g: 6.0,
+        emblem_mid_b: 17.0,
+        emblem_low_r: 34.0,
+        emblem_low_g: 3.0,
+        emblem_low_b: 8.0,
+        crimson: ui.Color.srgb(92u8, 8u8, 22u8, 1.0),
+        crimson_hover: ui.Color.srgb(117u8, 12u8, 29u8, 1.0),
+        crimson_pressed: ui.Color.srgb(75u8, 6u8, 17u8, 1.0),
+        danger_border: ui.Color.srgb(202u8, 157u8, 153u8, 1.0),
+        danger_border_strong: ui.Color.srgb(196u8, 141u8, 138u8, 1.0),
+        crimson_text: ui.Color.srgb(140u8, 17u8, 38u8, 1.0),
+        danger_soft: ui.Color.srgb(252u8, 238u8, 237u8, 1.0),
+        danger_selected: ui.Color.srgb(250u8, 231u8, 230u8, 1.0),
+        danger_badge_bg: ui.Color.srgb(251u8, 237u8, 236u8, 1.0),
+        danger_badge_text: ui.Color.srgb(92u8, 8u8, 22u8, 1.0),
+        danger_btn_text: ui.Color.srgb(237u8, 228u8, 210u8, 1.0),
+        ok_badge_bg: ui.Color.srgb(236u8, 246u8, 240u8, 1.0),
+        ok_badge_border: ui.Color.srgb(188u8, 220u8, 203u8, 1.0),
+        warn_badge_bg: ui.Color.srgb(255u8, 245u8, 225u8, 1.0),
+        warn_badge_border: ui.Color.srgb(234u8, 211u8, 167u8, 1.0),
+        wire_ok_muted: ui.Color.srgb(69u8, 132u8, 103u8, 1.0),
+        wire_danger_muted: ui.Color.srgb(176u8, 75u8, 85u8, 1.0),
+        emerald: ui.Color.srgb(9u8, 103u8, 69u8, 1.0),
+        amber: ui.Color.srgb(146u8, 84u8, 8u8, 1.0),
+        danger: ui.Color.srgb(174u8, 24u8, 48u8, 1.0),
+        cyan: ui.Color.srgb(35u8, 101u8, 130u8, 1.0),
     }
 }

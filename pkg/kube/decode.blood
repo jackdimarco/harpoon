@@ -708,6 +708,9 @@ priv fn pod_to_detail(pod: RawPod, redact_secrets: bool) -> domain.WorkloadDetai
     } else {
         move raw_cmd
     }
+    if redact_secrets && !entrypoint.is_empty() {
+        entrypoint = domain.scrub_runtime_secrets(entrypoint)
+    }
 
     domain.WorkloadDetail {
         workload: move final_workload,
@@ -733,7 +736,7 @@ pub fn decode_api_error_message(raw: [u8]) -> str {
         .Ok(err) if !err.message.is_empty() => err.message,
         _ => try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => "kubernetes api error" },
     }
-    domain.sanitize_inline_text(raw_msg)
+    domain.scrub_runtime_secrets(raw_msg)
 }
 
 pub fn decode_pod_list(raw: [u8]) -> Vec<domain.Workload> fails { Error } {

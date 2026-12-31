@@ -300,6 +300,56 @@ priv fn resolve_kube_deployment_targets(
     .Ok((lbl, move out, truncated))
 }
 
+priv fn label_exists(existing: [str], cand: str) -> bool {
+    for x in existing {
+        if x == cand {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cap_stack_source_label(raw: str, max_bytes: u64, existing: [str]) -> (str, bool) {
+    let (base, was_cut) = if raw.len() <= max_bytes {
+        (raw.clone(), false)
+    } else {
+        let dots = "..."
+        let avail = if max_bytes > dots.len() { max_bytes - dots.len() } else { max_bytes }
+        let tail_want = if avail > 28u64 { 24u64 } else { avail / 2u64 }
+        let head_want = avail - tail_want
+        let head_cut = head_want
+        while head_cut > 0u64 && head_cut < raw.len() && (raw.byte(head_cut) & 0xc0u8) == 0x80u8 {
+            head_cut -= 1u64
+        }
+        let tail_start = if raw.len() > tail_want { raw.len() - tail_want } else { 0u64 }
+        while tail_start < raw.len() && (raw.byte(tail_start) & 0xc0u8) == 0x80u8 {
+            tail_start += 1u64
+        }
+        let shortened = if max_bytes > dots.len() && head_cut < tail_start {
+            "${raw[0..head_cut]}$dots${raw[tail_start..raw.len()]}"
+        } else {
+            let (p, _) = truncate_utf8_prefix(raw, max_bytes)
+            p
+        }
+        (shortened, true)
+    }
+    let cand = base.clone()
+    let seq: u64 = 2u64
+    let renamed = false
+    while label_exists(existing, cand) {
+        let tag = "~$seq"
+        let keep = if max_bytes > tag.len() { max_bytes - tag.len() } else { 0u64 }
+        let trim = if base.len() < keep { base.len() } else { keep }
+        while trim > 0u64 && trim < base.len() && (base.byte(trim) & 0xc0u8) == 0x80u8 {
+            trim -= 1u64
+        }
+        cand = "${base[0..trim]}$tag"
+        renamed = true
+        seq += 1u64
+    }
+    (cand, was_cut || renamed)
+}
+
 priv fn fetch_merged_stack_logs(
     is_k8s: bool,
     target_ref: str,
@@ -337,10 +387,12 @@ priv fn fetch_merged_stack_logs(
     }
 
     let sources: Vec<str> = []
+    let used_labels: Vec<str> = []
     let sources_failed: Vec<str> = []
     let batches: Vec<Vec<domain.LogLine>> = []
     let any_ok = false
     let first_err = ""
+    let metadata_truncated = false
     for t in targets {
         let res: Result<Vec<domain.LogLine>, str> = if is_k8s {
             match try kube.tail_logs_options(t.workload_id, t.container, capped_tail, previous, 0u64) {
@@ -353,14 +405,32 @@ priv fn fetch_merged_stack_logs(
                 .Err(err) => .Err(docker_err_summary(err)),
             }
         }
+        let (src_lbl, lbl_cut) = if apply_mcp_budget {
+            cap_stack_source_label(t.label, 96u64, used_labels)
+        } else {
+            (t.label.clone(), false)
+        }
+        if lbl_cut {
+            metadata_truncated = true
+        }
+        used_labels.push(src_lbl.clone())
         match move res {
             .Ok(ls) => {
                 any_ok = true
-                sources.push(t.label.clone())
+                sources.push(src_lbl)
                 batches.push(move ls)
             },
             .Err(e) => {
-                sources_failed.push("${t.label}: $e")
+                let err_entry = "$src_lbl: $e"
+                if apply_mcp_budget {
+                    let (capped_err, err_cut) = truncate_utf8_prefix(err_entry, 160u64)
+                    if err_cut {
+                        metadata_truncated = true
+                    }
+                    sources_failed.push(capped_err)
+                } else {
+                    sources_failed.push(err_entry)
+                }
                 if first_err.is_empty() {
                     first_err = e
                 }
@@ -373,10 +443,18 @@ priv fn fetch_merged_stack_logs(
     let merged_all = domain.merge_tagged_logs(sources, batches, 0u64)
     let filtered = filter_tagged_lines(merged_all, only_errors, query)
     let prov = if is_k8s { "kubernetes" } else { "docker" }
-    let (final_lines, truncated) = if apply_mcp_budget {
+    let (safe_target, target_cut) = if apply_mcp_budget {
+        truncate_utf8_prefix(target_label, 128u64)
+    } else {
+        (target_label, false)
+    }
+    if target_cut {
+        metadata_truncated = true
+    }
+    let (final_lines, lines_truncated) = if apply_mcp_budget {
         let envelope = StackLogsResult {
             provider: prov.clone(),
-            target: target_label.clone(),
+            target: safe_target.clone(),
             sources_included: sources.clone(),
             sources_failed: sources_failed.clone(),
             sources_truncated,
@@ -398,12 +476,12 @@ priv fn fetch_merged_stack_logs(
     }
     .Ok(StackLogsResult {
         provider: prov,
-        target: target_label,
+        target: safe_target,
         sources_included: move sources,
         sources_failed: move sources_failed,
         sources_truncated,
         lines: move final_lines,
-        truncated,
+        truncated: lines_truncated || metadata_truncated,
         notice: STACK_LOGS_NOTICE,
     })
 }

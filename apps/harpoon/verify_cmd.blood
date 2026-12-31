@@ -301,7 +301,7 @@ priv fn run_verify_kube_controller(
                             workload_id: "$prefix/$target_id",
                             workload_name: "$prefix/$name",
                             stack_name: ns.clone(),
-                            severity: if ctrl.status == "Failed" || (ctrl.ready == 0u64 && ctrl.desired > 0u64) { .Critical } else { .Warning },
+                            severity: if ctrl.status == "Failed" || (ctrl.kind != "Job" && ctrl.ready == 0u64 && ctrl.desired > 0u64) { .Critical } else { .Warning },
                             summary: last_summary.clone(),
                         }]
                         if ctrl.kind == "Job" && ctrl.status == "Failed" {
@@ -411,6 +411,7 @@ pub fn run_verify_fix(
                                     }
                                 },
                             }
+                            let log_read_err = ""
                             match try kube.tail_logs_container(w.id, w.primary_container, 100u64) {
                                 .Ok(lines) => {
                                     if !has_base_logs {
@@ -423,10 +424,10 @@ pub fn run_verify_fix(
                                         last_new_errs = move capped_errs
                                     }
                                 },
-                                .Err(_) => (),
+                                .Err(lerr) => log_read_err = kube_err_summary(lerr),
                             }
                             let issues = domain.diagnose_workloads([w.clone()])
-                            let ready_ok = domain.is_pod_endpoint_ready(w) && issues.is_empty()
+                            let ready_ok = domain.is_pod_endpoint_ready(w) && issues.is_empty() && log_read_err.is_empty()
                             if ready_ok {
                                 return (false, .Some(VerifyResult {
                                     settled: true,
@@ -439,17 +440,29 @@ pub fn run_verify_fix(
                                     new_error_logs: move last_new_errs,
                                 }), "")
                             }
-                            last_summary = "Pod $pod_id not ready (${w.status_text})"
-                            last_issues = if !issues.is_empty() {
-                                move issues
-                            } else {
-                                [domain.HealthIssue {
+                            if !log_read_err.is_empty() {
+                                last_summary = "Pod $pod_id logs unavailable ($log_read_err)"
+                                issues.push(domain.HealthIssue {
                                     workload_id: w.id.clone(),
                                     workload_name: w.name.clone(),
                                     stack_name: ns.clone(),
                                     severity: .Warning,
-                                    summary: "Pod not endpoint-ready (${w.status_text})",
-                                }]
+                                    summary: "Logs unavailable during verification ($log_read_err)",
+                                })
+                                last_issues = move issues
+                            } else {
+                                last_summary = "Pod $pod_id not ready (${w.status_text})"
+                                last_issues = if !issues.is_empty() {
+                                    move issues
+                                } else {
+                                    [domain.HealthIssue {
+                                        workload_id: w.id.clone(),
+                                        workload_name: w.name.clone(),
+                                        stack_name: ns.clone(),
+                                        severity: .Warning,
+                                        summary: "Pod not endpoint-ready (${w.status_text})",
+                                    }]
+                                }
                             }
                         },
                         .Err(err) => {
@@ -480,7 +493,8 @@ pub fn run_verify_fix(
                 }), "")
             },
             .None => {
-                let target_lbl = if scope_filter.is_empty() { "kubernetes/cluster" } else { "kubernetes/$scope_filter" }
+                let safe_scope = domain.sanitize_inline_text(scope_filter)
+                let target_lbl = if safe_scope.is_empty() { "kubernetes/cluster" } else { "kubernetes/$safe_scope" }
                 let start_ms = VerifyWaiter.now_ms()
                 let polls: u64 = 0u64
                 let last_issues: Vec<domain.HealthIssue> = []
@@ -573,6 +587,7 @@ pub fn run_verify_fix(
                                 }
                             },
                         }
+                        let log_read_err = ""
                         match try docker.tail_logs(w.id, 100u64) {
                             .Ok(lines) => {
                                 if !has_base_logs {
@@ -585,13 +600,14 @@ pub fn run_verify_fix(
                                     last_new_errs = move capped_errs
                                 }
                             },
-                            .Err(_) => (),
+                            .Err(lerr) => log_read_err = docker_err_summary(lerr),
                         }
                         let issues = domain.diagnose_workloads([w.clone()])
                         let settled_ok = w.state == domain.WorkloadState.Running
                             && w.health != domain.HealthStatus.Starting
                             && w.health != domain.HealthStatus.Unhealthy
                             && issues.is_empty()
+                            && log_read_err.is_empty()
                         if settled_ok {
                             return (false, .Some(VerifyResult {
                                 settled: true,
@@ -604,11 +620,9 @@ pub fn run_verify_fix(
                                 new_error_logs: move last_new_errs,
                             }), "")
                         }
-                        last_summary = "Container ${w.name} not settled (${w.status_text})"
-                        last_issues = if !issues.is_empty() {
-                            move issues
-                        } else {
-                            [domain.HealthIssue {
+                        if !log_read_err.is_empty() {
+                            last_summary = "Container ${w.name} logs unavailable ($log_read_err)"
+                            issues.push(domain.HealthIssue {
                                 workload_id: w.short_id.clone(),
                                 workload_name: w.name.clone(),
                                 stack_name: match w.stack {
@@ -616,8 +630,25 @@ pub fn run_verify_fix(
                                     .None => "standalone",
                                 },
                                 severity: .Warning,
-                                summary: "Container ${w.name} is still ${w.status_text}",
-                            }]
+                                summary: "Logs unavailable during verification ($log_read_err)",
+                            })
+                            last_issues = move issues
+                        } else {
+                            last_summary = "Container ${w.name} not settled (${w.status_text})"
+                            last_issues = if !issues.is_empty() {
+                                move issues
+                            } else {
+                                [domain.HealthIssue {
+                                    workload_id: w.short_id.clone(),
+                                    workload_name: w.name.clone(),
+                                    stack_name: match w.stack {
+                                        .Some(st) => st.clone(),
+                                        .None => "standalone",
+                                    },
+                                    severity: .Warning,
+                                    summary: "Container ${w.name} is still ${w.status_text}",
+                                }]
+                            }
                         }
                     },
                     .Err(docker.Error.NotFound { .. }) => {
@@ -651,7 +682,8 @@ pub fn run_verify_fix(
             }), "")
         },
         .None => {
-            let target_lbl = if scope_filter.is_empty() { "docker/all" } else { "docker/$scope_filter" }
+            let safe_scope = domain.sanitize_inline_text(scope_filter)
+            let target_lbl = if safe_scope.is_empty() { "docker/all" } else { "docker/$safe_scope" }
             let start_ms = VerifyWaiter.now_ms()
             let polls: u64 = 0u64
             let last_issues: Vec<domain.HealthIssue> = []

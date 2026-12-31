@@ -710,6 +710,53 @@ priv fn sim_stats_json(path: str) -> str {
 }"#
 }
 
+priv fn sim_resolve_container_key(path: str) -> Option<str> {
+    if !path.starts_with("/containers/") {
+        return .None
+    }
+    let rest = path[12..path.len()].clone()
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' {
+            end = i
+            break
+        }
+    }
+    let raw_ref = rest[0..end].clone()
+    if raw_ref == "a1b2c3d4e5f6"
+        || raw_ref == "a1b2c3d4e5f678901234567890abcdef1234567890abcdef1234567890abcdef"
+        || raw_ref == "shop-web-1"
+    {
+        return .Some("a1b2c3d4e5f6")
+    }
+    if raw_ref == "b2c3d4e5f678"
+        || raw_ref == "b2c3d4e5f678901234567890abcdef1234567890abcdef1234567890abcdef12"
+        || raw_ref == "shop-api-1"
+    {
+        return .Some("b2c3d4e5f678")
+    }
+    if raw_ref == "c3d4e5f67890"
+        || raw_ref == "c3d4e5f678901234567890abcdef1234567890abcdef1234567890abcdef1234"
+        || raw_ref == "shop-postgres-1"
+    {
+        return .Some("c3d4e5f67890")
+    }
+    if raw_ref == "d4e5f6789012"
+        || raw_ref == "d4e5f678901234567890abcdef1234567890abcdef1234567890abcdef123456"
+        || raw_ref == "shop-worker-1"
+    {
+        return .Some("d4e5f6789012")
+    }
+    if raw_ref == "e5f678901234"
+        || raw_ref == "e5f678901234567890abcdef1234567890abcdef1234567890abcdef12345678"
+        || raw_ref == "local-redis"
+    {
+        return .Some("e5f678901234")
+    }
+    .None
+}
+
 pub layer Transport.Sim: Transport {
     fn request(method: http.Method, path: str) -> RawResponse fails { Error } {
         if method == http.Method.Get && path.starts_with("/containers/json") {
@@ -719,51 +766,51 @@ pub layer Transport.Sim: Transport {
             }
         }
         if method == http.Method.Get && path.contains("/stats") {
-            if path.contains("missing") {
-                return RawResponse {
+            return match sim_resolve_container_key(path) {
+                .Some(key) => RawResponse {
+                    status: 200u16,
+                    body: std.bytes.of_str(sim_stats_json("/containers/$key/stats")),
+                },
+                .None => RawResponse {
                     status: 404u16,
-                    body: std.bytes.of_str(r#"{"message":"No such container: missing"}"#),
-                }
-            }
-            return RawResponse {
-                status: 200u16,
-                body: std.bytes.of_str(sim_stats_json(path)),
+                    body: std.bytes.of_str(r#"{"message":"No such container"}"#),
+                },
             }
         }
         if method == http.Method.Get && path.contains("/logs") {
-            if path.contains("missing") {
-                return RawResponse {
+            return match sim_resolve_container_key(path) {
+                .Some(key) => RawResponse {
+                    status: 200u16,
+                    body: sim_logs_for_path("/containers/$key/logs"),
+                },
+                .None => RawResponse {
                     status: 404u16,
-                    body: std.bytes.of_str(r#"{"message":"No such container: missing"}"#),
-                }
-            }
-            return RawResponse {
-                status: 200u16,
-                body: sim_logs_for_path(path),
+                    body: std.bytes.of_str(r#"{"message":"No such container"}"#),
+                },
             }
         }
         if method == http.Method.Get && path.starts_with("/containers/") && path.ends_with("/json") {
-            if path.contains("missing") {
-                return RawResponse {
+            return match sim_resolve_container_key(path) {
+                .Some(key) => RawResponse {
+                    status: 200u16,
+                    body: std.bytes.of_str(sim_inspect_json("/containers/$key/json")),
+                },
+                .None => RawResponse {
                     status: 404u16,
-                    body: std.bytes.of_str(r#"{"message":"No such container: missing"}"#),
-                }
-            }
-            return RawResponse {
-                status: 200u16,
-                body: std.bytes.of_str(sim_inspect_json(path)),
+                    body: std.bytes.of_str(r#"{"message":"No such container"}"#),
+                },
             }
         }
         if method == http.Method.Post
             && (path.ends_with("/start") || path.ends_with("/stop") || path.ends_with("/restart"))
         {
-            if path.contains("missing") {
-                return RawResponse {
+            return match sim_resolve_container_key(path) {
+                .Some(_) => RawResponse { status: 204u16, body: [] },
+                .None => RawResponse {
                     status: 404u16,
-                    body: std.bytes.of_str(r#"{"message":"No such container: missing"}"#),
-                }
+                    body: std.bytes.of_str(r#"{"message":"No such container"}"#),
+                },
             }
-            return RawResponse { status: 204u16, body: [] }
         }
         RawResponse {
             status: 404u16,

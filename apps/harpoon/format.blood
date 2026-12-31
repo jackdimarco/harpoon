@@ -332,10 +332,14 @@ pub fn format_services(services: [domain.ServiceSummary]) -> str {
     }
     let out = std.bytes.Bytes.new()
     for svc in services {
-        let status = if !svc.endpoints_known {
+        let status = if svc.service_type == "ExternalName" {
+            "external"
+        } else if !svc.endpoints_known {
             "unknown (${svc.endpoints_note})"
         } else if svc.is_broken {
             "BROKEN (${svc.issue_summary})"
+        } else if !svc.has_selector && svc.endpoint_source == "endpointslice" {
+            "${svc.ready_pods}/${svc.matched_pods} ready (selectorless)"
         } else if !svc.has_selector {
             "selectorless"
         } else if !svc.issue_summary.is_empty() {
@@ -409,6 +413,15 @@ pub fn format_controllers(controllers: [domain.ControllerSummary], skipped: [str
         }
     }
     try { out.to_str()? } catch { std.Malformed { .. } => "<format error>\n" }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SingleMutationResult {
+    pub action: str,
+    pub provider: str,
+    pub id: str,
+    pub ok: bool,
+    pub message: str,
 }
 
 @derive(Eq, Show, std.Json)

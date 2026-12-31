@@ -797,5 +797,205 @@ test "Docker stack mutations, K8s controllers MCP/explain/verify, and controller
             },
             .Err(_) => assert false,
         }
+
+        // Dogfood regressions: Sim Docker resolves container names and 404s unknown IDs,
+        // MCP tail_logs validates tail/since_seconds bounds and enforces 32 KiB JSON cap,
+        // and list_events/list_services/list_deployments reject out-of-range limits.
+        let (pg_err, pg_out) = dispatch_mcp_tool_text("verify_fix", r#"{"id":"shop-postgres-1","timeout_seconds":1}"#, "docker", false)
+        assert !pg_err
+        assert pg_out.contains("\"settled\":true")
+        assert pg_out.contains("shop-postgres-1")
+        assert dispatch_mcp_tool_text("inspect_workload", r#"{"id":"nonexistent-container"}"#, "docker", false).0
+
+        assert dispatch_mcp_tool_text("tail_logs", r#"{"id":"shop-api-1","tail":0}"#, "docker", false).0
+        assert dispatch_mcp_tool_text("tail_logs", r#"{"id":"shop-api-1","tail":501}"#, "docker", false).0
+        assert dispatch_mcp_tool_text("tail_logs", r#"{"id":"shop-api-1","since_seconds":0}"#, "docker", false).0
+        assert dispatch_mcp_tool_text("tail_logs", r#"{"id":"production/checkout-api-7f9b8c-xk2p9","since_seconds":0}"#, "kubernetes", false).0
+
+        assert dispatch_mcp_tool_text("list_events", r#"{"limit":0}"#, "kubernetes", false).0
+        assert dispatch_mcp_tool_text("list_events", r#"{"limit":501}"#, "kubernetes", false).0
+        assert dispatch_mcp_tool_text("list_services", r#"{"limit":0}"#, "kubernetes", false).0
+        assert dispatch_mcp_tool_text("list_services", r#"{"limit":501}"#, "kubernetes", false).0
+        assert dispatch_mcp_tool_text("list_deployments", r#"{"limit":0}"#, "kubernetes", false).0
+        assert dispatch_mcp_tool_text("list_deployments", r#"{"limit":501}"#, "kubernetes", false).0
+        assert dispatch_mcp_tool_text("diagnose_unhealthy", r#"{"unhealthy_only":true}"#, "docker", false).0
+
+        let huge: Vec<domain.LogLine> = []
+        let big_txt = std.bytes.Bytes.new()
+        for _ in 0u64..1000u64 { big_txt.push_byte('x') }
+        let big_s = try { big_txt.to_str()? } catch { std.Malformed { .. } => "x" }
+        for k in 0u64..200u64 {
+            huge.push(domain.LogLine { stream: .Stdout, timestamp: .Some("2026-12-30T10:00:00Z"), text: "line-$k-$big_s" })
+        }
+        let (capped, was_cut) = budget_mcp_log_lines(huge, 200u64, 32_768u64)
+        assert was_cut
+        assert std.json.encode(capped).len() <= 32_768u64
+        assert !capped.is_empty()
+        assert capped[capped.len() - 1u64].text.starts_with("line-199-")
+
+        // Final review regressions:
+        // 1. Namespace-bound pod tools must reject 2-segment typed-prefix lookalikes (svc/test, job/test, sts/test).
+        assert dispatch_mcp_tool_text_scoped("tail_logs", r#"{"id":"svc/test"}"#, "kubernetes", false, "production").0
+        assert dispatch_mcp_tool_text_scoped("inspect_workload", r#"{"id":"job/test"}"#, "kubernetes", false, "production").0
+        assert dispatch_mcp_tool_text_scoped("get_stats", r#"{"id":"sts/test"}"#, "kubernetes", false, "production").0
+        assert dispatch_mcp_tool_text_scoped("list_events", r#"{"id":"deploy/test"}"#, "kubernetes", false, "production").0
+        assert dispatch_mcp_tool_text_scoped("explain_failure", r#"{"id":"svc/test"}"#, "kubernetes", false, "production").0
+        assert dispatch_mcp_tool_text_scoped("verify_fix", r#"{"id":"job/test"}"#, "kubernetes", false, "production").0
+
+        // 2. Per-line truncation (>512 bytes) propagates truncated=true in TailLogsPage, and EventsPage enforces 32 KiB cap.
+        let one_big = [domain.LogLine { stream: .Stdout, timestamp: .Some("2026-12-30T10:00:00Z"), text: "prefix-$big_s" }]
+        let enc_big = encode_budgeted_tail_logs(one_big, 10u64, 32_768u64)
+        assert enc_big.len() <= 32_768u64
+        assert enc_big.contains("\"truncated\":true")
+
+        let many_evs: Vec<domain.RuntimeEvent> = []
+        for k in 0u64..120u64 {
+            many_evs.push(domain.RuntimeEvent {
+                uid: "ev-$k",
+                severity: .Warning,
+                object_ref: "Pod/app-$k",
+                reason: "BackOff",
+                source: "kubelet",
+                message: "msg-$k-$big_s",
+                count: 1u64,
+                last_seen: "2026-12-30T10:00:00Z",
+            })
+        }
+        let enc_evs = encode_budgeted_events_page(many_evs, 120u64, 120u64, 32_768u64)
+        assert enc_evs.len() <= 32_768u64
+        assert enc_evs.contains("\"truncated\":true")
+        assert enc_evs.contains("untrusted_runtime_text_notice")
+
+        // Blitz regressions: MCP namespace scoping, empty provider rejection, untrusted notices,
+        // Docker catalog filtering, controller triage prompt refs, and K8s-on-Docker CLI rejection.
+        assert dispatch_mcp_tool_text("list_workloads", r#"{"provider":""}"#, "docker", false).0
+        let (ns_ok_err, ns_ok_body) = dispatch_mcp_tool_text_scoped("list_workloads", "{}", "kubernetes", false, "production")
+        assert !ns_ok_err
+        assert ns_ok_body.contains("production/")
+        assert !ns_ok_body.contains("payments/")
+        assert dispatch_mcp_tool_text_scoped("list_workloads", r#"{"namespace":"payments"}"#, "kubernetes", false, "production").0
+        assert dispatch_mcp_tool_text_scoped("inspect_workload", r#"{"id":"payments/billing-worker-5d2a1b-9v7lp"}"#, "kubernetes", false, "production").0
+        assert dispatch_mcp_tool_text_scoped("tail_logs", r#"{"id":"payments/billing-worker-5d2a1b-9v7lp"}"#, "kubernetes", false, "production").0
+        assert dispatch_mcp_tool_text_scoped("list_events", r#"{"namespace":"payments"}"#, "kubernetes", false, "production").0
+        assert dispatch_mcp_tool_text_scoped("list_services", r#"{"namespace":"payments"}"#, "kubernetes", false, "production").0
+        match dispatch_mcp_resource_scoped("harpoon://health", "kubernetes", "production") {
+            .Some((false, _, body)) => {
+                assert !body.contains("payments/")
+            },
+            _ => assert false,
+        }
+        let (tl_err, tl_body) = dispatch_mcp_tool_text("tail_logs", r#"{"id":"shop-api-1","tail":5}"#, "docker", false)
+        assert !tl_err && tl_body.contains("untrusted_runtime_text_notice")
+        let (ev_err, ev_body) = dispatch_mcp_tool_text("list_events", r#"{"limit":5}"#, "kubernetes", false)
+        assert !ev_err && ev_body.contains("untrusted_runtime_text_notice")
+        assert build_triage_prompt([("id", "sts/production/postgres")], "kubernetes") is .Some(_)
+        assert build_triage_prompt([("id", "ds/kube-system/node-agent")], "kubernetes") is .Some(_)
+        assert build_triage_prompt([("id", "job/payments/ledger-reconcile")], "kubernetes") is .Some(_)
+        assert build_triage_prompt_scoped([("id", "job/payments/ledger-reconcile")], "kubernetes", "production") is .None
+        let _ = build_catalog("docker", false)?
+        let _ = build_catalog("kubernetes", false)?
     }
+}
+
+test "blitz CLI regressions: K8s flags rejected on Docker, --version, entrypoint/error redaction, event dedup" {
+    let stop = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move stop)
+    // Reject K8s flags on Docker mutations.
+    let cfg_ns = parse_cli(["-n", "blue", "restart", "shop-api-1", "--confirm"], .None)
+    let cfg_ctx = parse_cli(["--context", "blue", "stop", "shop-api-1"], .None)
+    let cfg_url = parse_cli(["--k8s-url", "http://127.0.0.1:8001", "start", "shop-api-1"], .None)
+    let cfg_ver = parse_cli(["--version"], .None)
+    let cfg_mcp_bad = parse_cli(["mcp", "--unknown"], .None)
+    assert is_version_request(cfg_ver)
+    assert !cfg_ns.k8s && cfg_ns.kube_namespace == "blue"
+    assert !cfg_ctx.k8s && cfg_ctx.kube_context == "blue"
+    assert !cfg_url.k8s && cfg_url.kube_url_cli_explicit
+    assert cfg_mcp_bad.command == "mcp"
+
+    // Docker & K8s entrypoint and API error secret redaction.
+    let raw_doc_err = std.bytes.of_str(r#"{"message":"failed: password=SUPER_CANARY_99"}"#)
+    let scrubbed_doc_err = docker.decode_api_error_message(raw_doc_err)
+    assert !scrubbed_doc_err.contains("SUPER_CANARY_99")
+    let raw_k8s_err = std.bytes.of_str(r#"{"message":"bad token=KUBE_CANARY_99"}"#)
+    let scrubbed_k8s_err = kube.decode_api_error_message(raw_k8s_err)
+    assert !scrubbed_k8s_err.contains("KUBE_CANARY_99")
+
+    // Initial event batch deduplication keeps single entry for duplicate UID.
+    let dup_ev = domain.RuntimeEvent {
+        uid: "uid-dup-1",
+        severity: .Warning,
+        object_ref: "Pod/a",
+        reason: "BackOff",
+        source: "kubelet",
+        message: "restarting",
+        count: 1u64,
+        last_seen: "2026-12-30T00:00:03Z",
+    }
+    let sc: Map<str, u64> = std.Map.new()
+    let st: Map<str, str> = std.Map.new()
+    let dedup = domain.seed_initial_event_batch(mut sc, mut st, [dup_ev.clone(), dup_ev])
+    assert dedup.len() == 1u64
+
+    // MCP error budget cap (<= 32 KiB even for 40 KB invalid args) and colliding stack source label disambiguation.
+    let huge_buf = std.text.Builder.new()
+    for _ in 0..4000u64 {
+        huge_buf.push_str("abcdefghij")
+    }
+    let huge_arg = huge_buf.to_str()
+    let clk = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move clk)
+    provide {
+        docker.Transport.Sim,
+        kube.Transport.Sim,
+        kube.Ctl.Sim,
+        kube.ContextSession.Sim("prod-us-east"),
+        VerifyWaiter.Instant(clk),
+    } {
+        let (is_err, err_text) = dispatch_mcp_tool_text_scoped(
+            "tail_logs",
+            "{\"$huge_arg\":1}",
+            "kubernetes",
+            false,
+            "production",
+        )
+        assert is_err && err_text.len() <= 32_768u64 && err_text.ends_with("...<truncated>")
+        let (is_err2, err_text2) = dispatch_mcp_tool_text_scoped(
+            "list_events",
+            "{\"namespace\":\"$huge_arg\"}",
+            "kubernetes",
+            false,
+            "",
+        )
+        assert is_err2 && err_text2.len() <= 32_768u64
+    }
+
+    let long_prefix = "very-long-compose-service-prefix-that-exceeds-ninety-six-bytes-easily-1234567890-abcdef-1234567890-"
+    let used: Vec<str> = []
+    let (lbl1, cut1) = cap_stack_source_label("${long_prefix}alpha", 96u64, used)
+    used.push(lbl1.clone())
+    let (lbl2, cut2) = cap_stack_source_label("${long_prefix}beta", 96u64, used)
+    used.push(lbl2.clone())
+    let (lbl3, cut3) = cap_stack_source_label("${long_prefix}mid1-same-ending-suffix-12345678901234567890", 96u64, used)
+    used.push(lbl3.clone())
+    let (lbl4, cut4) = cap_stack_source_label("${long_prefix}mid2-same-ending-suffix-12345678901234567890", 96u64, used)
+    assert cut1 && cut2 && cut3 && cut4
+    assert lbl1 != lbl2 && lbl3 != lbl4
+    assert lbl1.len() <= 96u64 && lbl2.len() <= 96u64 && lbl3.len() <= 96u64 && lbl4.len() <= 96u64
+
+    // Multibyte UTF-8 colliding labels (trim == base.len() boundary) and short-vs-truncated collision.
+    let utf8_head = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    let utf8_tail = "zzzzzzzzzzzzzzzzzzzzz"
+    let used_utf8: Vec<str> = []
+    let (u1, ucut1) = cap_stack_source_label("${utf8_head}🍏a🍏${utf8_tail}", 96u64, used_utf8)
+    used_utf8.push(u1.clone())
+    let (u2, ucut2) = cap_stack_source_label("${utf8_head}🍏b🍏${utf8_tail}", 96u64, used_utf8)
+    assert ucut1 && ucut2 && u1 != u2 && u1.len() <= 96u64 && u2.len() <= 96u64
+
+    let short_head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let short_tail = "zzzzzzzzzzzzzzzzzzzzzzzz"
+    let used_mix: Vec<str> = []
+    let (m1, mcut1) = cap_stack_source_label("${short_head}-long-${short_tail}", 96u64, used_mix)
+    used_mix.push(m1.clone())
+    let (m2, mcut2) = cap_stack_source_label("${short_head}...${short_tail}", 96u64, used_mix)
+    assert mcut1 && mcut2 && m1 != m2 && m1.len() <= 96u64 && m2.len() <= 96u64
 }

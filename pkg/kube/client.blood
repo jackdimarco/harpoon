@@ -292,7 +292,7 @@ pub fn list_events(ns: str) -> Vec<domain.RuntimeEvent>
         "/api/v1/namespaces/$ns/events"
     }
     let resp = Transport.request(http.Method.Get, path)?
-    check_status(resp, ns)?
+    check_status(resp, "")?
     decode_events(resp.body)?
 }
 

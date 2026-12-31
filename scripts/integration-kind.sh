@@ -84,10 +84,23 @@ metadata:
     app: crash-pod
 spec:
   restartPolicy: Always
+  volumes:
+    - name: attempts
+      emptyDir: {}
   containers:
     - name: crasher
       image: busybox:1.36
-      command: ["sh", "-c", "echo 'ERROR fatal startup crash: missing config' >&2; sleep 0.2; exit 1"]
+      volumeMounts:
+        - name: attempts
+          mountPath: /attempts
+      command:
+        - sh
+        - -c
+        - |
+          if [ -f /attempts/failed ]; then exec sleep 300; fi
+          touch /attempts/failed
+          echo 'ERROR fatal startup crash: missing config' >&2
+          exit 1
       env:
         - name: DB_PASSWORD
           value: "LIVE_K8S_SECRET_99"
@@ -135,7 +148,7 @@ CTRL_OUT="$("$BIN" --k8s -n "$NS" controllers)"
 echo "$CTRL_OUT"
 echo "$CTRL_OUT" | grep -q "deploy/$NS/good-app"
 
-echo "==> Testing harpoon --k8s explain on broken Service and crashing Pod"
+echo "==> Testing harpoon --k8s explain on broken Service and restarted Pod"
 SVC_EXP="$("$BIN" --k8s -n "$NS" --json explain "svc/$NS/broken-svc")"
 python3 - "$SVC_EXP" << 'PY'
 import json, sys
@@ -154,6 +167,7 @@ assert "K8S_MYSQL_SECRET" not in raw, "MYSQL_URL secret leaked!"
 data = json.loads(raw)
 codes = {f["code"] for f in data["findings"]}
 assert "LOCALHOST_IN_CONTAINER" in codes, data["findings"]
+assert "KUBE_PREVIOUS_CRASH" in codes, data["findings"]
 assert "fatal startup crash" in raw, "crash log missing from explain"
 print("ok: live K8s crash-pod explain verified (codes:", sorted(codes), ")")
 PY

@@ -999,3 +999,40 @@ test "blitz CLI regressions: K8s flags rejected on Docker, --version, entrypoint
     let (m2, mcut2) = cap_stack_source_label("${short_head}...${short_tail}", 96u64, used_mix)
     assert mcut1 && mcut2 && m1 != m2 && m1.len() <= 96u64 && m2.len() <= 96u64
 }
+
+test "fixed-URL one-shot Kubernetes CLI commands use lightweight runtime while streaming and managed paths keep signal watcher" {
+    let fixed_topo = parse_cli(["--k8s", "--k8s-url", "http://127.0.0.1:8001", "topology"], .None)
+    assert uses_fixed_kube_session(fixed_topo)
+    assert uses_lightweight_runtime(fixed_topo)
+
+    let fixed_explain = parse_cli(["--k8s", "--k8s-url", "http://127.0.0.1:8001", "explain", "default/app"], .None)
+    assert uses_lightweight_runtime(fixed_explain)
+
+    let fixed_env = parse_cli(["--k8s", "diagnose"], .Some("http://127.0.0.1:8001"))
+    assert uses_lightweight_runtime(fixed_env)
+
+    let managed_topo = parse_cli(["--k8s", "topology"], .None)
+    assert !uses_fixed_kube_session(managed_topo)
+    assert !uses_lightweight_runtime(managed_topo)
+
+    let fixed_verify = parse_cli(["--k8s", "--k8s-url", "http://127.0.0.1:8001", "verify", "default/app"], .None)
+    assert !uses_lightweight_runtime(fixed_verify)
+
+    let fixed_mcp = parse_cli(["--k8s", "--k8s-url", "http://127.0.0.1:8001", "mcp"], .None)
+    assert !uses_lightweight_runtime(fixed_mcp)
+
+    let fixed_ui = parse_cli(["--k8s", "--k8s-url", "http://127.0.0.1:8001", "ui"], .None)
+    assert !uses_lightweight_runtime(fixed_ui)
+
+    let fixed_contexts = parse_cli(["--k8s", "--k8s-url", "http://127.0.0.1:8001", "contexts"], .None)
+    assert !uses_lightweight_runtime(fixed_contexts)
+
+    let fixed_logs_follow = parse_cli(["--k8s", "--k8s-url", "http://127.0.0.1:8001", "logs", "default/app", "-f"], .None)
+    assert !uses_lightweight_runtime(fixed_logs_follow)
+
+    let fixed_events_follow = parse_cli(["--k8s", "--k8s-url", "http://127.0.0.1:8001", "events", "--follow"], .None)
+    assert !uses_lightweight_runtime(fixed_events_follow)
+
+    let docker_ps = parse_cli(["ps", "-a"], .None)
+    assert uses_lightweight_runtime(docker_ps)
+}

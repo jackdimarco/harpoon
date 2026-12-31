@@ -626,12 +626,16 @@ priv fn build_refresh_snapshot(
         }
         kube_url = kube.ContextSession.active_url()
         if need_contexts {
-            match try kube.list_contexts() {
-                .Ok(ctxs) => {
-                    contexts = move ctxs
-                    contexts_loaded = true
-                },
-                .Err(_) => (),
+            if !can_switch_context {
+                contexts_loaded = true
+            } else {
+                match try kube.list_contexts() {
+                    .Ok(ctxs) => {
+                        contexts = move ctxs
+                        contexts_loaded = true
+                    },
+                    .Err(_) => (),
+                }
             }
         }
     }

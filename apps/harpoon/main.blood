@@ -215,6 +215,18 @@ priv fn needs_signal_watcher(cfg: CliConfig) -> bool {
     false
 }
 
+priv fn uses_fixed_kube_session(cfg: CliConfig) -> bool {
+    cfg.kube_url_explicit
+        || (!cfg.k8s && cfg.command != "ui" && cfg.command != "contexts" && !cfg.allow_all_providers)
+}
+
+priv fn uses_lightweight_runtime(cfg: CliConfig) -> bool {
+    uses_fixed_kube_session(cfg)
+        && cfg.command != "ui"
+        && cfg.command != "contexts"
+        && !needs_signal_watcher(cfg)
+}
+
 priv fn extract_ns_arg(cmd_name: str, base_ns: str, rest: [str]) -> Result<(str, Vec<str>), str> {
     let ns = base_ns.clone()
     let rem: Vec<str> = []
@@ -1669,28 +1681,40 @@ pub fn main() -> u8 {
             } {
                 run_command(cfg, demo_stop)
             }
-        } else if !cfg.k8s && cfg.command != "ui" && cfg.command != "contexts" && !cfg.allow_all_providers && !needs_signal_watcher(cfg) {
+        } else if uses_lightweight_runtime(cfg) {
             let sock = cfg.socket_path.clone()
             let kurl = cfg.kube_url.clone()
             let fixed_stop = std.sync.Shared.new_atomic<bool>(false)
             defer std.sync.Shared.release_atomic(move fixed_stop)
             let fixed_caps = std.sync.Shared.new_atomic<u64>(0u64)
             defer std.sync.Shared.release_atomic(move fixed_caps)
-            provide {
-                std.tasks.PoolTasks,
-                docker.Transport.UnixSocket(sock),
-                kube.Transport.Http(kurl),
-                kube.Ctl.Live(kube.DEFAULT_KUBECTL_BIN, fixed_stop, fixed_caps),
-                kube.ContextSession.Fixed(kurl, ""),
-            } {
-                run_command(cfg, fixed_stop)
+            if !docker_unavailable_err.is_empty() {
+                provide {
+                    std.tasks.PoolTasks,
+                    docker.Transport.Unavailable(docker_unavailable_err),
+                    kube.Transport.Http(kurl),
+                    kube.Ctl.Live(kube.DEFAULT_KUBECTL_BIN, fixed_stop, fixed_caps),
+                    kube.ContextSession.Fixed(kurl, ""),
+                } {
+                    run_command(cfg, fixed_stop)
+                }
+            } else {
+                provide {
+                    std.tasks.PoolTasks,
+                    docker.Transport.UnixSocket(sock),
+                    kube.Transport.Http(kurl),
+                    kube.Ctl.Live(kube.DEFAULT_KUBECTL_BIN, fixed_stop, fixed_caps),
+                    kube.ContextSession.Fixed(kurl, ""),
+                } {
+                    run_command(cfg, fixed_stop)
+                }
             }
         } else {
             let sock = cfg.socket_path.clone()
             let kurl = cfg.kube_url.clone()
             let init_ctx = cfg.kube_context.clone()
             let read_only = cfg.command == "mcp"
-            let use_fixed = cfg.kube_url_explicit || (!cfg.k8s && cfg.command != "ui" && cfg.command != "contexts" && !cfg.allow_all_providers)
+            let use_fixed = uses_fixed_kube_session(cfg)
             // Open signal watcher on main thread before PoolTasks spawns worker threads (POSIX Linux sigprocmask contract).
             let sig_watcher_opt: Option<std.sys.SignalWatcher> = match try std.sys.Signals.open([
                 std.sys.Signal.Int,

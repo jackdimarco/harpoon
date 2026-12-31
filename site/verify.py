@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 
 ROOT = Path(__file__).resolve().parent
+ORIGIN = "https://harpoon.jdimarco.com"
 PALETTE = set("""
     0B0A0B 100205 180207 220308 3A040E 42050F 4B0611 5C0816 6B0A1B 7C0F20 9E1429
     B81D33 D12B42 EDE4D2 E2D4BC D0C0A4 988E84 F6F5F2 FFFFFF E2E0DB 211E20
@@ -46,16 +47,15 @@ class Page(HTMLParser):
             require(key not in self.ids, f"Duplicate ID: {key}")
             self.ids.add(key)
         if tag == "meta" and attr.get("property") == "og:image":
-            url = urlsplit(attr["content"])
-            require(url.scheme == "https" and url.netloc and url.path.endswith("/assets/social/open-graph.png"),
-                    "Link previews need an absolute HTTPS image URL")
+            require(attr["content"] == ORIGIN + "/assets/social/open-graph.png",
+                    "Link previews must use the published image")
             self.refs.append("/assets/social/open-graph.png")
         for field in ("href", "src", "data-src"):
             if field in attr:
                 self.refs.append(attr[field])
         if tag == "img":
             require("alt" in attr, f"Image missing alt text: {attr}")
-        if tag != "a":
+        if tag != "a" and not (tag == "link" and attr.get("rel") == "canonical"):
             require(not attr.get("src", attr.get("href", "")).startswith(("http", "//")),
                     f"Remote dependency: {attr}")
 
@@ -63,7 +63,12 @@ class Page(HTMLParser):
 def verify_assets(pages, files):
     for name, source in files.items():
         if name in pages:
-            refs = pages[name].refs
+            page = pages[name]
+            canonical = ORIGIN + "/" + name.removesuffix("index.html")
+            require([s.get("href") for s in page.tags["link"] if s.get("rel") == "canonical"] == [canonical]
+                    and [s.get("content") for s in page.tags["meta"] if s.get("property") == "og:url"] == [canonical]
+                    and "/assets/social/open-graph.png" in page.refs, f"Incorrect sharing metadata in {name}")
+            refs = page.refs
         elif name.endswith(".css"):
             refs = re.findall(r"""url\(['"]?([^'")]+)""", source)
         else:
@@ -100,7 +105,7 @@ def verify_budget(name, page, limit):
     resources = {ROOT / name}
     for tag in page.tags["script"] + page.tags["link"] + page.tags["img"]:
         src = tag.get("src") or tag.get("href")
-        if not src or tag.get("rel") == "apple-touch-icon":
+        if not src or tag.get("rel") in {"apple-touch-icon", "canonical"}:
             continue
         path = (ROOT / name).parent.joinpath(src).resolve()
         resources.add(path)
@@ -238,7 +243,6 @@ def verify_examples(page, html, binary):
 
 def verify_page(page, html, app, binary):
     require(len(page.tags["title"]) == 1 and "<title>Harpoon</title>" in html, "Unexpected browser tab title")
-    require("/assets/social/open-graph.png" in page.refs, "Missing social preview image")
     require(html.index("</header>") < html.index("<main>") and 'href="#headline"' in html,
             "Keep site navigation before the main landmark and provide a skip link")
     verify_examples(page, html, binary)
@@ -498,6 +502,23 @@ def verify_benchmarks(page, html, css, js):
     verify_measurements(evidence, chart, js, html)
 
 
+def verify_publication(binary):
+    config = json.loads((ROOT.parent / "wrangler.json").read_text(encoding="utf-8"))
+    require((ROOT.parent / config["assets"]["directory"]).resolve() == ROOT
+            and config["routes"] == [{"pattern": urlsplit(ORIGIN).hostname, "custom_domain": True}],
+            "The deployment must publish only the site at its canonical host")
+    readme = (ROOT.parent / "README.md").read_text(encoding="utf-8")
+    for path in ("/", "/docs/"):
+        require(f"]({ORIGIN}{path})" in readme, f"Missing README link to {path}")
+    for ref in re.findall(r"\]\(([^)]+)\)", readme):
+        if not urlsplit(ref).scheme and not ref.startswith("#"):
+            require((ROOT.parent / ref).exists(), f"Broken README link to {ref}")
+    if binary:
+        logs = subprocess.check_output([binary, "--demo", "logs", "--stack", "shop", "--errors"],
+                                       text=True, timeout=10)
+        require(f"```text\n{logs.rstrip()}\n```" in readme, "Stale Compose log example in README")
+
+
 def verify_guide(guide, source, binary):
     require(RELEASES in guide.refs and "../" in guide.refs and "../app.js" in guide.refs
             and "../styles.css" in guide.refs and "theme" in guide.ids, "Missing guide navigation or shared controls")
@@ -579,6 +600,7 @@ def main():
     verify_assets(pages, files)
     verify_budget("index.html", Page(re.sub(r"<noscript>.*?</noscript>", "", html, flags=re.S)), 165_000)
     verify_budget("docs/index.html", pages["docs/index.html"], 70_000)
+    verify_publication(args.bin)
     verify_guide(pages["docs/index.html"], files["docs/index.html"], args.bin)
     verify_scenes(page, files)
     verify_page(page, html, files["app.js"], args.bin)

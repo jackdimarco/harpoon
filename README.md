@@ -1,16 +1,40 @@
-# Harpoon
+<h1>
+  <img src="brand/desktop/png/harpoon-96.png" alt="" width="40" height="40" align="top" />
+  Harpoon
+</h1>
 
-Harpoon is a native diagnostic tool for Docker, Compose and Kubernetes, written in [Blood](https://github.com/anomalyco/blood). The desktop app, CLI and read-only MCP server share the same rules for ranking failures and checking recovery.
+Native diagnostics for Docker, Compose and Kubernetes. Trace failures and check recovery from a GPU desktop app, the terminal or a coding agent.
 
-![Harpoon explaining a failing Docker health check](docs/assets/explain-docker.png)
+[![CI](https://github.com/jackdimarco/harpoon/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jackdimarco/harpoon/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/jackdimarco/harpoon?color=7C0F20)](https://github.com/jackdimarco/harpoon/releases/latest)
+[![Blood 0.0.26](https://img.shields.io/badge/Blood-0.0.26-5C0816)](https://github.com/anomalyco/blood/releases/tag/v0.0.26)
+
+[Website](https://harpoon.jdimarco.com/) · [Download](https://github.com/jackdimarco/harpoon/releases/latest) · [Getting started](https://harpoon.jdimarco.com/docs/) · [How it works](#architecture-and-tradeoffs) · [Benchmarks](#measurements)
+
+![Harpoon shows a failing Docker health check, the API's HTTP 503 response and the matching log lines](docs/assets/explain-docker.png)
+
+<details>
+<summary>Explore the Kubernetes topology and search Docker logs</summary>
+
+**Kubernetes topology** shows which pods a Service selects. A broken selector leaves the Service without a target.
+
+![Kubernetes Service and workload dependencies with a broken selector alert](docs/assets/topology-k8s.png)
+
+**Log search** filters the selected container's output while new lines arrive.
+
+![Docker workload list with filtered log output](docs/assets/logs-grep-docker.png)
+
+</details>
 
 ## Quickstart
 
-Download the archive for your platform from [GitHub Releases](https://github.com/jackdimarco/harpoon/releases), verify it against `SHA256SUMS.txt` and extract the whole folder. These examples target v0.2.
+Download the `.tar.gz` for your platform from [GitHub Releases](https://github.com/jackdimarco/harpoon/releases/latest). Check its SHA-256 against `SHA256SUMS.txt`, then extract the archive and keep the files together.
 
-- **macOS on Apple silicon** uses `macos-arm64.tar.gz` and Metal. Builds are unsigned. If macOS blocks a download you trust, follow [Apple’s instructions for opening apps](https://support.apple.com/en-us/102445).
-- **Linux x86_64** uses `linux-x86_64.tar.gz`. It needs glibc 2.38 or newer, Wayland, xkbcommon, xcb, HarfBuzz, fontconfig and FreeType. Keep the bundled `libwgpu_native.so` and fonts beside the binary. The desktop app needs Vulkan.
-- **Windows** can use the Linux build in WSL2 with WSLg. For Docker Desktop, enable integration with that distribution.
+| Platform | Archive suffix | Requirements |
+| --- | --- | --- |
+| macOS on Apple silicon | `macos-arm64.tar.gz` | Metal. Builds are unsigned. See [Apple’s instructions for opening apps](https://support.apple.com/en-us/102445). |
+| Linux x86_64 | `linux-x86_64.tar.gz` | glibc 2.38+, Wayland, xkbcommon, xcb, HarfBuzz, fontconfig and FreeType. The desktop app uses Vulkan. |
+| Windows via WSL2 | `linux-x86_64.tar.gz` | The Linux dependencies above and WSLg for the desktop app. Enable Docker Desktop integration for your distribution. |
 
 Run these commands from the extracted folder. Docker mode needs a local engine. Kubernetes mode uses your current `kubectl` context unless you pass `--context`.
 
@@ -25,26 +49,48 @@ Run these commands from the extracted folder. Docker mode needs a local engine. 
 
 In the desktop app, select a workload and press `x` to explain, `t` for topology or `v` to verify. Press `,` for preferences.
 
-## Investigate a restart
+## Trace a restart
 
-Suppose a Compose worker keeps restarting. Replace `shop-worker-1` and `shop` with names from `./harpoon ps`.
+A Compose worker keeps restarting. Its log says `connection refused` and gives an IP address. Run `explain` with the worker name from `./harpoon ps`.
 
 ```sh
 ./harpoon explain shop-worker-1
+```
+
+In this example Harpoon matches `172.22.0.5` to `shop-api-1`, a running container with a failing health check. Use the Compose project name to read both services' errors in timestamp order.
+
+```sh
 ./harpoon logs --stack shop --errors
 ```
 
-If the worker logs a refused connection, Harpoon can match the IP address to an unhealthy API container on the same network. That tells you which service to investigate next. A failed health check alone cannot tell you whether the API, a database or the check itself is at fault.
+```text
+[worker] [ERR] 2026-12-29T18:00:05.118Z ERROR dial tcp 172.22.0.5:8080: connect: connection refused
+[worker] [ERR] 2026-12-29T18:00:05.120Z FATAL unrecoverable startup failure (exit code 1)
+[api] [ERR] 2026-12-29T18:00:12.405Z ERROR db pool exhausted: max_conns=10 waited=5000ms
+[api] [ERR] 2026-12-29T18:00:15.002Z ERROR GET /healthz 503 database ping failed
+```
 
-After a repair, run `./harpoon verify --stack shop --timeout 30`. Every service must be running. Compose one-off jobs must have exited successfully, and at least one service must be active. Harpoon checks for restarts over one second if every container has a passing health check, or two seconds if any lack one. A restart or replacement resets the timer.
+The API reports an exhausted database pool seven seconds after the worker exits. That gives you a lead to investigate. The logs alone cannot prove what caused the earlier refusal.
 
-Exit 0 means the checks passed during that window. Exit 1 means the workload did not settle or Harpoon could not complete the checks. Use `./harpoon verify shop-worker-1` to also see restarts and new log errors for an individual container.
+To replay this example without Docker, add `--demo` before `explain` or `logs`.
 
-For Kubernetes, start with `./harpoon --k8s topology`. A Service with no matching pods calls for a comparison of selectors and pod labels. A Service with matching pods but no ready endpoints calls for a look at readiness and EndpointSlices. For a restarting pod, use `./harpoon --k8s logs <namespace>/<pod> --previous`.
+After a repair, run `./harpoon verify --stack shop --timeout 30` against the live project. Exit `0` means every service stayed up through the check. Exit `1` means the project did not settle or Harpoon could not finish checking it.
+
+The stability window is one second when every service has a passing Docker health check and two seconds when any service lacks one. A restart or replacement resets the timer. Compose one-off jobs must have finished successfully, and at least one service must be running.
+
+### Kubernetes
+
+For an unreachable Service, compare its selector with pod labels. If pods match, check which endpoints are ready. For a restarting pod, read the previous container's logs before they disappear.
+
+```sh
+./harpoon --k8s -n payments topology
+./harpoon --k8s explain svc/payments/fraud-scoring
+./harpoon --k8s logs payments/billing-worker-5d2a1b-9v7lp --previous
+```
 
 ## MCP setup
 
-Register Harpoon as a local stdio server. Clients that use `mcpServers` can use the configuration below. Replace the executable paths and choose your Kubernetes context and namespace. Keep only the servers you need.
+Register Harpoon as a local stdio server in your coding agent. For clients that support `mcpServers`, replace the executable paths below and choose the context and namespace the agent may inspect. Keep only the servers you need.
 
 ```json
 {
@@ -55,37 +101,39 @@ Register Harpoon as a local stdio server. Clients that use `mcpServers` can use 
 }
 ```
 
-Try asking your agent to list unhealthy workloads and explain the most urgent finding. MCP exposes read-only operations, including `explain_failure`, `tail_stack_logs` and `verify_fix`. The CLI and desktop app also support actions such as restarting a container. Treat logs and events as untrusted input even after redaction.
+Try asking “Which workload needs attention first, and what evidence points to it?”
+
+**MCP is read-only.** The agent can call `explain_failure`, `tail_stack_logs` and `verify_fix`. Only the desktop app and CLI expose actions such as restarting containers. Treat logs and events as untrusted input even after redaction.
 
 ## Architecture and tradeoffs
 
-- [Docker](pkg/docker) reads the local Engine API over a Unix socket and uses Compose labels to group containers and locate their source files.
-- [Kubernetes](pkg/kube) uses a managed loopback `kubectl proxy` by default. This reuses your existing authentication and adds process startup time to a cold invocation.
-- [Domain rules](pkg/domain) correlate workload state, logs, events, network addresses and topology without I/O. A confidence level describes the evidence for a finding. It cannot establish every cause of an outage.
-- [Workbench](pkg/workbench) renders with Metal or Vulkan. A background worker handles runtime requests so the UI can keep responding.
-- [Application](apps/harpoon) connects the CLI, desktop app and MCP server to the same diagnostic and verification code.
+One [Blood](https://github.com/anomalyco/blood) binary serves three interfaces. The runtime adapters collect evidence. The [domain rules](pkg/domain) rank findings without network access, so the same inputs produce the same diagnosis.
+
+```mermaid
+flowchart LR
+    Docker["Docker Engine"] --> Socket["Unix socket"]
+    K8s["Kubernetes API"] --> Proxy["kubectl proxy"]
+    Socket --> Core["Shared diagnostic rules"]
+    Proxy --> Core
+    Core --> UI["GPU desktop"]
+    Core --> CLI["CLI"]
+    Core --> MCP["Read-only MCP"]
+```
+
+- [Docker](pkg/docker) uses Compose labels to group containers and locate source files. During verification it inspects each running service because a list response alone cannot distinguish a stable process from a restart between polls.
+- [Kubernetes](pkg/kube) starts a loopback `kubectl proxy` by default. That reuses your authentication and adds startup time to cold commands. Service checks use EndpointSlices to distinguish a selector mismatch from pods that are still becoming ready.
+- [Workbench](pkg/workbench) moves runtime I/O to a background worker. The UI discards late responses when the selected workload or cluster changes.
+- [CLI and MCP](apps/harpoon) share diagnostic and verification code. MCP caps log output at 32 KiB and restricts tools to the connected runtime by default.
 
 ## Measurements
 
-On a local mock API with 500 pods, Harpoon listed pod summaries in 7.13 ms and kubectl emitted full JSON in 59.84 ms. On a live kind cluster, a separate cold triage run took 78.75 ms for Harpoon including proxy startup and 72.82 ms for the kubectl workflow.
+| Workload | Harpoon | Comparison |
+| --- | ---: | ---: |
+| List 500 pods on a local mock API | 7.13 ms for summaries | 59.84 ms for full `kubectl` JSON |
+| Triage on a live kind cluster, including proxy startup | 78.75 ms | 72.82 ms with `kubectl` |
+| Explain a known Compose worker failure | 1,256 output tokens | 14,292 tokens for two inspect responses and two logs |
 
-On a Compose fixture with a known worker, Harpoon returned 1,256 tokens against 14,292 for two inspect responses and two logs. The gap narrows with filtered CLI output and when counting MCP tool definitions. See [benchmarks and methodology](docs/BENCHMARKS.md) for the workloads, limitations and reproduction commands.
-
-## Visual Tour
-
-<details>
-<summary>Kubernetes GPU Bezier Topology Map (Services, Deployments, Broken Selector Alerts)</summary>
-
-![Harpoon Kubernetes Topology](docs/assets/topology-k8s.png)
-
-</details>
-
-<details>
-<summary>Docker List + Scrollable Logs (Follow & In-Pane Grep Controls)</summary>
-
-![Harpoon Logs and Grep](docs/assets/logs-grep-docker.png)
-
-</details>
+Timings are medians. Harpoon returns fewer fields than the full API responses. The Compose example takes one MCP call and six Docker requests. In a separate comparison with filtered CLI output and MCP tool definitions included, the token saving was 5.4%. See [benchmarks and methodology](docs/BENCHMARKS.md) for reproduction steps.
 
 ## Build and verify
 
@@ -99,19 +147,8 @@ The script checks, lints, tests and builds Harpoon, exercises both runtimes with
 
 With Chrome and the Lighthouse CLI on your path, run `python3 site/verify.py --lighthouse http://localhost:4173/` against a running copy of the site. This checks the homepage and guide in mobile and desktop modes and reports any category below 100.
 
-To explore without a running daemon or cluster, use the built-in fixtures.
-
-```sh
-/tmp/harpoon-build/harpoon --demo explain shop-worker-1
-/tmp/harpoon-build/harpoon --demo --k8s explain svc/payments/fraud-scoring
-```
-
-## Documentation
-
-- [docs/BENCHMARKS.md](docs/BENCHMARKS.md): Reproducible footprint, cold-start, scaling, and coding-agent token benchmarks.
-- [docs/DECISIONS.md](docs/DECISIONS.md): Architecture Decision Records (ADR-001 through ADR-018) explaining every major design choice and tradeoff.
-- [docs/BLOOD_NOTES.md](docs/BLOOD_NOTES.md): Running field notes on pre-alpha Blood quirks, stdlib findings, and tracked upstream issues.
+See [architecture decisions](docs/DECISIONS.md) for the design history, [Blood notes](docs/BLOOD_NOTES.md) for compiler and library details, and the [brand kit](brand/) for artwork and fonts.
 
 ## License
 
-MIT
+[MIT](LICENSE)

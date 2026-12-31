@@ -280,13 +280,33 @@ test "Kubernetes sidebar context switcher opens, switches context cleanly, and D
         assert s.status_banner.contains("staging-us-west")
     }
 
-    // Fixed external proxy URL must NOT guess local kubeconfig's current-context.
-    provide { docker.Transport.Sim, kube.Transport.Sim, kube.Ctl.Sim, kube.ContextSession.Fixed("http://127.0.0.1:8001", "") } {
+    // Fixed external proxy URL must NOT guess local kubeconfig's current-context or invoke kubectl context listing.
+    let fixed_ctl_calls = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move fixed_ctl_calls)
+    provide { docker.Transport.Sim, kube.Transport.Sim, CountingKubeCtl(fixed_ctl_calls), kube.ContextSession.Fixed("http://127.0.0.1:8001", "") } {
         let ext = State.load(true, .Kubernetes, .List, docker.DEFAULT_SOCKET_PATH, kube.DEFAULT_PROXY_URL)
         assert ext.active_context.is_empty()
         assert !ext.can_switch_context
         assert !ext.kube_managed_proxy
+        assert ext.kube_contexts_loaded
+        assert ext.kube_contexts.is_empty()
+
+        let snap = build_refresh_snapshot(
+            .Kubernetes,
+            "",
+            true,
+            false,
+            false,
+            "",
+            "",
+            "",
+            false,
+        )
+        assert snap.contexts_loaded
+        assert snap.contexts.is_empty()
+        assert !snap.can_switch_context
     }
+    assert fixed_ctl_calls.with { c => c.load(.Acquire) } == 0u64
 
     // Middle truncation preserves distinguishing EKS/GKE cluster suffixes and UTF-8 boundaries.
     let arn_prod = truncate_middle_label("arn:aws:eks:us-east-1:123456789012:cluster/prod-core", 24u64)
@@ -296,6 +316,13 @@ test "Kubernetes sidebar context switcher opens, switches context cleanly, and D
     assert arn_stage.ends_with("stage-core")
     let utf8_lbl = truncate_middle_label("cluster-éééééééééééééé-prod", 20u64)
     assert utf8_lbl.len() <= 20u64
+}
+
+priv layer CountingKubeCtl(calls: std.sync.Shared<std.sync.Atomic<u64>>): kube.Ctl {
+    fn list_contexts() -> Vec<kube.Context> fails { kube.Error } {
+        calls.with { c => let _ = c.fetch_add(1u64, .AcqRel) }
+        fail kube.Error.Transport { detail: "unexpected kube.Ctl.list_contexts call on fixed session" }
+    }
 }
 
 priv layer GatedStopDockerTransport(

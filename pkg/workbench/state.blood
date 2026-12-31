@@ -1058,6 +1058,10 @@ priv fn load_kube_contexts(mut s: State) needs { kube.Ctl, kube.ContextSession }
     }
     // Never guess an external --k8s-url proxy's cluster from local kubeconfig.
     s.active_context = sess_ctx
+    if !s.can_switch_context {
+        s.kube_contexts = []
+        return
+    }
     match try kube.list_contexts() {
         .Ok(ctxs) => {
             s.kube_contexts = move ctxs

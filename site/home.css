@@ -9,7 +9,9 @@ h1 span { display: block; }
 .download svg { stroke-width: 2.1; width: 17px; height: 17px; }
 .github { font-weight: 600; font-size: 15px; min-height: 44px; }
 .github svg { width: 14px; }
-.platforms { margin: 12px 0 clamp(24px, 3.6svh, 42px); color: var(--secondary); font: 11.5px/1.3 var(--mono); }
+.platforms { margin: 12px 0 20px; color: var(--secondary); font: 11.5px/1.3 var(--mono); }
+.brew { width: fit-content; max-width: 100%; margin-bottom: 12px; border: 1px solid var(--rule); border-radius: 7px; padding: 4px 5px 4px 12px; gap: 10px; }
+.brew code { color: var(--secondary); font-size: clamp(12px, 1vw, 13px); }
 .start-link { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 500; padding-block: 6px; }
 .start-link svg { width: 16px; }
 
@@ -141,7 +143,7 @@ footer nav span { width: 2px; height: 2px; border-radius: 50%; background: var(-
     .actions { gap: 16px; }
     .download { font-size: 14.5px; padding: 10px 16px; }
     .github { font-size: 14.5px; }
-    .platforms { font-size: 11px; margin: 10px 0 clamp(18px, 2.9svh, 28px); }
+    .platforms { font-size: 11px; margin: 10px 0 16px; }
     .features, .charts { display: flex; flex-direction: column; }
     .features canvas { height: clamp(190px, 46vw, 240px); margin-bottom: 18px; }
     .stat { font-size: 16px; flex-wrap: wrap; gap: 4px 8px; }

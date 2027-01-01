@@ -59,6 +59,7 @@
                     <a class="github" href="https://github.com/jackdimarco/harpoon">GitHub <svg aria-hidden="true"><use href="#external"/></svg></a>
                 </div>
                 <div class="platforms">macOS Apple Silicon &amp; Linux x86_64</div>
+                <div class="run brew" data-copy="Copy Homebrew install command"><code>brew install jackdimarco/tap/harpoon</code></div>
                 <a class="start-link" href="docs/">Getting started <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 10h15m-6-6 6 6-6 6"/></svg></a>
             </div>
         </section>
@@ -120,7 +121,7 @@
                     </figcaption>
                 </figure>
                 <div class="example" data-interface="cli" hidden>
-                    <div class="run" data-copy="Copy CLI command"><code>./harpoon explain</code></div>
+                    <div class="run" data-copy="Copy CLI command"><code>harpoon explain</code></div>
                     <div class="transcript">
                         <p>Harpoon checks Docker and explains the most severe issue it finds.</p>
                         <h3>Example output</h3>
@@ -178,7 +179,7 @@ Root-Cause Findings (1):
                     </figcaption>
                 </figure>
                 <div class="example" data-interface="cli" hidden>
-                    <div class="run" data-copy="Copy CLI command"><code>./harpoon --k8s topology</code></div>
+                    <div class="run" data-copy="Copy CLI command"><code>harpoon --k8s topology</code></div>
                     <div class="transcript">
                         <p>Check Services and their endpoints in your current Kubernetes context.</p>
                         <h3>Example output</h3>
@@ -234,9 +235,9 @@ Root-Cause Findings (1):
                     </figcaption>
                 </figure>
                 <div class="example" data-interface="cli" hidden>
-                    <div class="run" data-copy="Copy CLI command"><code>./harpoon logs --stack shop --errors</code></div>
+                    <div class="run" data-copy="Copy CLI command"><code>harpoon logs --stack shop --errors</code></div>
                     <div class="transcript">
-                        <p>Use <code>./harpoon ps</code> to find your Compose project name, then replace <code>shop</code> with it.</p>
+                        <p>Use <code>harpoon ps</code> to find your Compose project name, then replace <code>shop</code> with it.</p>
                         <h3>Example output</h3>
                         <pre>[worker] [ERR] 2026-12-29T18:00:05.118Z ERROR dial tcp 172.22.0.5:8080: connect: <mark>connection refused</mark>
 [worker] [ERR] 2026-12-29T18:00:05.120Z FATAL unrecoverable startup failure (exit code 1)

@@ -18,6 +18,8 @@ PALETTE = set("""
     1D1B1C 2D292A 544E4F 5F585A 6B6466 A39B94 484649
 """.split())
 RELEASES = "https://github.com/jackdimarco/harpoon/releases/latest"
+BREW_INSTALL = "brew install jackdimarco/tap/harpoon"
+BREW_COPY = f'<div class="run brew" data-copy="Copy Homebrew install command"><code>{BREW_INSTALL}</code></div>'
 
 
 def require(condition, message):
@@ -221,7 +223,7 @@ def verify_examples(page, html, binary):
         require(re.findall(r'data-interface="(\w+)"', panel) == ["desktop", "cli", "mcp"],
                 f"Missing interface in {name}")
         command, question = re.findall(r'<div class="run"[^>]*><code>(.*?)</code>', panel)
-        require(command == f"./harpoon {cli}" and question and not question.startswith("./harpoon"),
+        require(command == f"harpoon {cli}" and question and not question.startswith("harpoon "),
                 f"Expected a CLI command and an agent question for {name}")
         require('<details class="exchange">' in panel and f'<code>{tool}</code>' in panel
                 and "Example answer" in panel and "Example output" in panel, f"Missing usage example for {name}")
@@ -287,6 +289,7 @@ def verify_page(page, html, app, binary):
     require(header.refs.count("docs/") == 1 and len(header.tags["button"]) == 1,
             "Expected a documentation link and theme control")
     hero = html.split("</section>", 1)[0]
+    require(hero.count(BREW_COPY) == 1, "Missing copyable Homebrew command in the hero")
     require("--demo" not in html + app and "agent-setup" not in html and 'class="command"' not in hero,
             "Keep setup in the documentation and real examples on the homepage")
     require(page.refs.count(RELEASES) == 1 and RELEASES in hero and 'class="start-link" href="docs/' in hero,
@@ -508,6 +511,8 @@ def verify_publication(binary):
             and config["routes"] == [{"pattern": urlsplit(ORIGIN).hostname, "custom_domain": True}],
             "The deployment must publish only the site at its canonical host")
     readme = (ROOT.parent / "README.md").read_text(encoding="utf-8")
+    require(f"```sh\n{BREW_INSTALL}\n```" in readme and "`brew upgrade harpoon`" in readme,
+            "Missing Homebrew instructions in README")
     for path in ("/", "/docs/"):
         require(f"]({ORIGIN}{path})" in readme, f"Missing README link to {path}")
     for ref in re.findall(r"\]\(([^)]+)\)", readme):
@@ -529,8 +534,10 @@ def verify_guide(guide, source, binary):
     release = (ROOT.parent / ".github/workflows/release.yml").read_text(encoding="utf-8")
     for platform in re.findall(r"\bhost: ([\w-]+)", release):
         require(platform + ".tar.gz" in source, f"Missing archive for {platform}")
-    commands = re.findall(r"<code>(\./harpoon[^<]*)</code>", source)
-    require("./harpoon" in commands and "./harpoon --k8s" in commands and "--demo" not in source,
+    require(source.count(BREW_COPY) == 1 and "<code>brew upgrade harpoon</code>" in source
+            and "<code>./harpoon</code>" in source, "Missing Homebrew or manual install instructions")
+    commands = re.findall(r"<code>(harpoon\b[^<]*)</code>", source)
+    require("harpoon" in commands and "harpoon --k8s" in commands and "--demo" not in source,
             "Guide must show both launch commands for live workloads")
     match = re.search(r"<pre><code>(\{.*?\})</code></pre>", source, re.S)
     require(match, "Missing MCP configuration example")

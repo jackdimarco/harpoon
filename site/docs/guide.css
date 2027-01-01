@@ -11,7 +11,7 @@ main a:hover { text-decoration-color: var(--highlight); }
 p code { white-space: nowrap; }
 section { margin-top: 34px; border-top: 1px solid var(--rule); padding-top: 32px; }
 p, .run, details { margin-top: 14px; }
-dl { margin-top: 14px; font-size: 14px; }
+dl { margin-block: 14px; font-size: 14px; }
 dl div { display: flex; gap: 10px; }
 dt { flex: 0 0 108px; }
 dd { min-width: 0; }

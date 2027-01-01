@@ -28,7 +28,15 @@ Native diagnostics for Docker, Compose and Kubernetes. Trace failures and check 
 
 ## Quickstart
 
-Download the `.tar.gz` for your platform from [GitHub Releases](https://github.com/jackdimarco/harpoon/releases/latest). Check its SHA-256 against `SHA256SUMS.txt`, then extract the archive and keep the files together.
+Install the desktop app, CLI, and MCP server from the [Homebrew tap](https://github.com/jackdimarco/homebrew-tap).
+
+```sh
+brew install jackdimarco/tap/harpoon
+```
+
+To upgrade, run `brew update` followed by `brew upgrade harpoon`.
+
+For a manual install, download the `.tar.gz` for your platform from [GitHub Releases](https://github.com/jackdimarco/harpoon/releases/latest). Check its SHA-256 against `SHA256SUMS.txt` and keep the extracted files together. From that folder, use `./harpoon` in place of `harpoon` in the examples below.
 
 | Platform | Archive suffix | Requirements |
 | --- | --- | --- |
@@ -36,31 +44,31 @@ Download the `.tar.gz` for your platform from [GitHub Releases](https://github.c
 | Linux x86_64 | `linux-x86_64.tar.gz` | glibc 2.38+, Wayland, xkbcommon, xcb, HarfBuzz, fontconfig and FreeType. The desktop app uses Vulkan. |
 | Windows via WSL2 | `linux-x86_64.tar.gz` | The Linux dependencies above and WSLg for the desktop app. Enable Docker Desktop integration for your distribution. |
 
-Run these commands from the extracted folder. Docker mode needs a local engine. Kubernetes mode uses your current `kubectl` context unless you pass `--context`.
+Docker mode needs a local engine. Kubernetes mode uses your current `kubectl` context unless you pass `--context`.
 
 ```sh
-./harpoon --version
-./harpoon                       # Desktop, Docker
-./harpoon --k8s                 # Desktop, Kubernetes
-./harpoon ps                    # List containers and Compose projects
-./harpoon --k8s -n default ps   # List pods in one namespace
-./harpoon help
+harpoon --version
+harpoon                       # Desktop, Docker
+harpoon --k8s                 # Desktop, Kubernetes
+harpoon ps                    # List containers and Compose projects
+harpoon --k8s -n default ps   # List pods in one namespace
+harpoon help
 ```
 
 In the desktop app, select a workload and press `x` to explain, `t` for topology or `v` to verify. Press `,` for preferences.
 
 ## Trace a restart
 
-A Compose worker keeps restarting. Its log says `connection refused` and gives an IP address. Run `explain` with the worker name from `./harpoon ps`.
+A Compose worker keeps restarting. Its log says `connection refused` and gives an IP address. Run `explain` with the worker name from `harpoon ps`.
 
 ```sh
-./harpoon explain shop-worker-1
+harpoon explain shop-worker-1
 ```
 
 In this example Harpoon matches `172.22.0.5` to `shop-api-1`, a running container with a failing health check. Use the Compose project name to read both services' errors in timestamp order.
 
 ```sh
-./harpoon logs --stack shop --errors
+harpoon logs --stack shop --errors
 ```
 
 ```text
@@ -74,7 +82,7 @@ The API reports an exhausted database pool seven seconds after the worker exits.
 
 To replay this example without Docker, add `--demo` before `explain` or `logs`.
 
-After a repair, run `./harpoon verify --stack shop --timeout 30` against the live project. Exit `0` means every service stayed up through the check. Exit `1` means the project did not settle or Harpoon could not finish checking it.
+After a repair, run `harpoon verify --stack shop --timeout 30` against the live project. Exit `0` means every service stayed up through the check. Exit `1` means the project did not settle or Harpoon could not finish checking it.
 
 The stability window is one second when every service has a passing Docker health check and two seconds when any service lacks one. A restart or replacement resets the timer. Compose one-off jobs must have finished successfully, and at least one service must be running.
 
@@ -83,14 +91,14 @@ The stability window is one second when every service has a passing Docker healt
 For an unreachable Service, compare its selector with pod labels. If pods match, check which endpoints are ready. For a restarting pod, read the previous container's logs before they disappear.
 
 ```sh
-./harpoon --k8s -n payments topology
-./harpoon --k8s explain svc/payments/fraud-scoring
-./harpoon --k8s logs payments/billing-worker-5d2a1b-9v7lp --previous
+harpoon --k8s -n payments topology
+harpoon --k8s explain svc/payments/fraud-scoring
+harpoon --k8s logs payments/billing-worker-5d2a1b-9v7lp --previous
 ```
 
 ## MCP setup
 
-Register Harpoon as a local stdio server in your coding agent. For clients that support `mcpServers`, replace the executable paths below and choose the context and namespace the agent may inspect. Keep only the servers you need.
+Register Harpoon as a local stdio server in your coding agent. With Homebrew, run `command -v harpoon` to find the executable path. For clients that support `mcpServers`, replace the paths below and choose the context and namespace the agent may inspect. Keep only the servers you need.
 
 ```json
 {

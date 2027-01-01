@@ -95,6 +95,7 @@ b { font-weight: 600; }
 .run code { overflow-wrap: anywhere; }
 .run button { display: flex; flex-shrink: 0; align-items: center; gap: 7px; font-size: 13px; font-weight: 500; padding: 6px 9px; border-radius: 5px; }
 .run button:hover { background: var(--rule); }
+.brew button { min-width: 6.75em; justify-content: center; }
 kbd { font: 12px var(--mono); color: var(--text); padding: 0 5px 1px; border: 1px solid var(--rule); border-radius: 4px; }
 details { border-top: 1px solid var(--rule); }
 summary { display: flex; width: fit-content; gap: 10px; align-items: center; cursor: pointer; padding: 14px 0; color: var(--muted); font: 13px/1.5 var(--mono); }
@@ -120,6 +121,9 @@ details[open] summary::after { content: "−"; }
     .run button { padding-inline: 5px; }
 }
 @media (max-width: 420px) {
+    .run.brew { gap: 4px; padding-inline: 9px 5px; }
+    .run.brew code { font-size: clamp(11px, 3vw, 12px); }
+    .run.brew button { min-width: 6em; font-size: 12px; }
     .logo { width: 114px; }
     .site-nav { gap: 14px; }
 }

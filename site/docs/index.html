@@ -48,13 +48,19 @@
     </header>
     <main id="getting-started" class="wrap" tabindex="-1">
         <h1>Getting started</h1>
-        <p>Choose a <a href="https://github.com/jackdimarco/harpoon/releases/latest">Harpoon release <svg aria-hidden="true"><use href="#external"/></svg></a> for your machine. This guide covers v0.2.</p>
-        <dl>
-            <div><dt>Apple silicon</dt><dd><code>macos-arm64.tar.gz</code></dd></div>
-            <div><dt>Linux or WSL2</dt><dd><code>linux-x86_64.tar.gz</code></dd></div>
-        </dl>
+        <p>Install Harpoon with Homebrew on Apple silicon or x86-64 Linux.</p>
+        <div class="run brew" data-copy="Copy Homebrew install command"><code>brew install jackdimarco/tap/harpoon</code></div>
+        <p>To upgrade, run <code>brew update</code> then <code>brew upgrade harpoon</code>. Check with <code>harpoon --version</code>.</p>
+        <details>
+            <summary>Download without Homebrew</summary>
+            <p>Choose a <a href="https://github.com/jackdimarco/harpoon/releases/latest">Harpoon release <svg aria-hidden="true"><use href="#external"/></svg></a>. This guide covers v0.2.</p>
+            <dl>
+                <div><dt>Apple silicon</dt><dd><code>macos-arm64.tar.gz</code></dd></div>
+                <div><dt>Linux or WSL2</dt><dd><code>linux-x86_64.tar.gz</code></dd></div>
+            </dl>
+            <p>Keep the files together. In the extracted folder, run <code>./harpoon</code> instead of <code>harpoon</code>.</p>
+        </details>
         <p>Linux requires glibc 2.38 or newer. The macOS build is unsigned. See the <a href="https://github.com/jackdimarco/harpoon#quickstart">platform requirements</a>.</p>
-        <p>Keep the extracted files together. In that folder, run <code>./harpoon --version</code>.</p>
 
         <section id="desktop">
             <h2>Open the desktop app</h2>
@@ -62,31 +68,31 @@
                 <div>
                     <h3>Docker</h3>
                     <p>Start your local Docker engine.</p>
-                    <div class="run" data-copy="Copy Docker command"><code>./harpoon</code></div>
+                    <div class="run" data-copy="Copy Docker command"><code>harpoon</code></div>
                 </div>
                 <div>
                     <h3>Kubernetes</h3>
                     <p>Harpoon uses your <code>kubectl</code> context.</p>
-                    <div class="run" data-copy="Copy Kubernetes command"><code>./harpoon --k8s</code></div>
+                    <div class="run" data-copy="Copy Kubernetes command"><code>harpoon --k8s</code></div>
                 </div>
             </div>
-            <p>Select a container or pod. Press <kbd>x</kbd> to see the evidence behind a finding. After making a fix, press <kbd>v</kbd> to check for recovery.</p>
+            <p>Select a container or pod. Press <kbd>x</kbd> to see the evidence, then <kbd>v</kbd> after a fix to verify recovery.</p>
         </section>
 
         <section id="cli">
             <h2>Investigate from the terminal</h2>
-            <p>For a restarting Compose worker, replace <code>shop-worker-1</code> and <code>shop</code> with the container and project names from <code>./harpoon ps</code>.</p>
-            <div class="run" data-copy="Copy diagnostic commands"><pre><code>./harpoon explain shop-worker-1
-./harpoon logs --stack shop --errors</code></pre></div>
-            <p>If the worker’s connection failed and the destination belongs to an unhealthy API, check the API logs next. After a repair, check the whole project.</p>
-            <div class="run"><code>./harpoon verify --stack shop</code></div>
+            <p>For a restarting Compose worker, replace <code>shop-worker-1</code> and <code>shop</code> with the container and project names from <code>harpoon ps</code>.</p>
+            <div class="run" data-copy="Copy diagnostic commands"><pre><code>harpoon explain shop-worker-1
+harpoon logs --stack shop --errors</code></pre></div>
+            <p>If the worker couldn’t reach an unhealthy API, check the API logs. After a repair, verify the project.</p>
+            <div class="run"><code>harpoon verify --stack shop</code></div>
             <p>Services must stay up for one to two seconds without restarting. Compose one-off jobs must finish successfully.</p>
-            <p>For Kubernetes, try <code>./harpoon --k8s topology</code>. Run <code>./harpoon help</code> for all commands.</p>
+            <p>For Kubernetes, try <code>harpoon --k8s topology</code>. Run <code>harpoon help</code> for all commands.</p>
         </section>
 
         <section id="mcp">
             <h2>Connect a coding agent</h2>
-            <p>Add a local <code>stdio</code> server in your agent’s MCP settings. Set the command to the full path of the Harpoon executable. Use <code>mcp</code> for Docker or <code>--k8s</code> and <code>mcp</code> as separate arguments for Kubernetes.</p>
+            <p>Add a local <code>stdio</code> server in your agent’s MCP settings. For Homebrew, run <code>command -v harpoon</code> to find the executable path.</p>
             <details>
                 <summary>Example for clients using mcpServers</summary>
                 <p>Replace the paths and keep the server you need. Change <code>default</code> to your Kubernetes namespace.</p>
@@ -103,7 +109,7 @@
   }
 }</code></pre></div>
             </details>
-            <p>Harpoon’s MCP tools are read-only. Try asking “Which workloads are unhealthy, and what evidence did Harpoon find?”</p>
+            <p>Harpoon’s MCP tools are read-only. Try asking “Which workloads are unhealthy and why?”</p>
         </section>
         <a class="back" href="../">← Back to Harpoon</a>
     </main>

@@ -161,3 +161,9 @@ jobs:
           files: |
             dist/harpoon-*.tar.gz
             dist/SHA256SUMS.txt
+
+  homebrew:
+    needs: publish
+    if: github.event_name == 'push' && !contains(github.ref_name, '-')
+    permissions: {}
+    uses: ./.github/workflows/homebrew.yml

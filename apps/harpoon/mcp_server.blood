@@ -1497,7 +1497,7 @@ pub fn run_mcp_stdio(
                             .Some((false, mime, text)) => {
                                 let _ = session.reply_resource_contents(req.id, [
                                     .Text { uri: req.uri, mime_type: .Some(mime), text },
-                                ])
+                                ])?
                             },
                             .Some((true, _, err_msg)) => {
                                 let _ = session.reply_error(req.id, jsonrpc.RpcError.internal_error(err_msg))

@@ -50,12 +50,12 @@ jobs:
           fi
           rm -rf "$RUNNER_TEMP/wgpu" "$RUNNER_TEMP/wgpu.zip"
 
-      - name: Install Blood 0.0.26
+      - name: Install pinned Blood toolchain
         run: |
           set -euo pipefail
-          ver=0.0.26
-          archive="blood-${ver}-${{ matrix.host }}.tar.gz"
-          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          source scripts/blood-env.sh
+          archive="blood-${BLOOD_VERSION}-${{ matrix.host }}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
           mkdir -p "$HOME/.local/blood"
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
@@ -70,7 +70,7 @@ jobs:
           INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
           set -euo pipefail
-          export PATH="$HOME/.local/blood:$PATH"
+          source scripts/blood-env.sh
           if [ "${{ runner.os }}" = "Linux" ]; then
             chmod +x scripts/wgpu-clang
             export BLOOD_CC="$PWD/scripts/wgpu-clang"

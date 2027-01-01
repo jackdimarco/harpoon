@@ -2,4 +2,5 @@
 *.sh text eol=lf
 *.blood text eol=lf
 brand/** -text
+brand/guide.html linguist-documentation
 *.woff2 binary

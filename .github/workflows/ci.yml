@@ -44,12 +44,12 @@ jobs:
           fi
           rm -rf "$RUNNER_TEMP/wgpu" "$RUNNER_TEMP/wgpu.zip"
 
-      - name: Install Blood 0.0.26
+      - name: Install pinned Blood toolchain
         run: |
           set -euo pipefail
-          ver=0.0.26
-          archive="blood-${ver}-${{ matrix.host }}.tar.gz"
-          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          source scripts/blood-env.sh
+          archive="blood-${BLOOD_VERSION}-${{ matrix.host }}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
           mkdir -p "$HOME/.local/blood"
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
@@ -67,9 +67,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
-          export PATH="$HOME/.local/blood:$PATH"
-          export BLOOD_DB=/tmp/harpoon-blood-store
-          export BLOOD_CACHE_DIR=/tmp/harpoon-blood-cache
+          source scripts/blood-env.sh
           export BLOOD_CC="$PWD/scripts/wgpu-clang"
           blood build harpoon.main --release -o /tmp/harpoon-build/harpoon-release
           strip /tmp/harpoon-build/harpoon-release

@@ -1366,9 +1366,8 @@ priv fn draw_logs_view(s: State, p: Palette, lines: [domain.LogLine], mut v: ui.
         font: ui.Font.sized(11.0, f.tabular_mono),
         color: .Some(p.crimson_text),
     })
-    // Workaround for anomalyco/blood#12244: 12.0pt mono underscores clip in centered 20pt rows on Linux.
     let log_txt = v.style(ui.Style {
-        font: ui.Font.sized(12.5, f.mono),
+        font: ui.Font.sized(12.0, f.mono),
         color: .Some(p.text),
     })
     let err_bar = v.style(ui.Style {

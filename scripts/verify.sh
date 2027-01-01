@@ -4,9 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-export PATH="$HOME/.local/blood:$PATH"
-export BLOOD_DB="${BLOOD_DB:-/tmp/harpoon-blood-store}"
-export BLOOD_CACHE_DIR="${BLOOD_CACHE_DIR:-/tmp/harpoon-blood-cache}"
+source scripts/blood-env.sh
 mkdir -p "$BLOOD_CACHE_DIR"
 
 if [ "$(uname -s)" = "Linux" ] && [ -f /usr/local/include/webgpu/wgpu.h ] && [ -z "${BLOOD_CC:-}" ]; then
@@ -145,6 +143,11 @@ sys.exit(2)
     assert '"active_context":"stage"' in r2["result"]["content"][0]["text"], r2
     r3 = rpc({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "list_workloads", "arguments": {}}})
     assert "pod-stage" in r3["result"]["content"][0]["text"], r3
+    uri = "harpoon://topology"
+    reply = rpc({"jsonrpc": "2.0", "id": 5, "method": "resources/read", "params": {"uri": uri}})
+    resource, = reply["result"]["contents"]
+    assert resource["uri"] == uri and resource["mimeType"] == "application/json", reply
+    assert "pod-stage" in resource["text"] and "pod-prod" not in resource["text"], reply
     pid2 = int(open(pid_file).read().strip())
 
     # SIGTERM to harpoon must cleanly terminate the managed kubectl proxy!

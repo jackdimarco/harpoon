@@ -7,7 +7,7 @@ Native diagnostics for Docker, Compose and Kubernetes. Trace failures and check 
 
 [![CI](https://github.com/jackdimarco/harpoon/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jackdimarco/harpoon/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/jackdimarco/harpoon?color=7C0F20)](https://github.com/jackdimarco/harpoon/releases/latest)
-[![Blood 0.0.26](https://img.shields.io/badge/Blood-0.0.26-5C0816)](https://github.com/anomalyco/blood/releases/tag/v0.0.26)
+[![Blood 0.0.30](https://img.shields.io/badge/Blood-0.0.30-5C0816)](https://github.com/anomalyco/blood/releases/tag/v0.0.30)
 
 [Website](https://harpoon.jdimarco.com/) · [Download](https://github.com/jackdimarco/harpoon/releases/latest) · [Getting started](https://harpoon.jdimarco.com/docs/) · [How it works](#architecture-and-tradeoffs) · [Benchmarks](#measurements)
 
@@ -145,7 +145,7 @@ Timings are medians. Harpoon returns fewer fields than the full API responses. T
 
 ## Build and verify
 
-Use Blood 0.0.26 and Python 3.10 or later. On Linux, install Clang 19 and wgpu-native v29.0.1.1. The [CI workflow](.github/workflows/ci.yml) lists the system packages.
+Use Blood 0.0.30 and Python 3.10 or later. On Linux, install Clang 19 and wgpu-native v29.0.1.1. The [CI workflow](.github/workflows/ci.yml) lists the system packages.
 
 ```sh
 bash scripts/verify.sh

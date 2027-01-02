@@ -144,6 +144,45 @@ priv fn is_completed_job_pod(w: Workload) -> bool {
         && !w.oom_killed
 }
 
+pub fn pod_verification_issues(pods: [Workload]) -> Vec<HealthIssue> {
+    let issues: Vec<HealthIssue> = []
+    for w in pods {
+        if is_pod_endpoint_ready(w) || is_completed_job_pod(w) {
+            continue
+        }
+        let faults = diagnose_workloads([w.clone()])
+        if faults.is_empty() {
+            issues.push(HealthIssue {
+                workload_id: w.id.clone(),
+                workload_name: w.name.clone(),
+                stack_name: w.stack.clone() ?? "standalone",
+                severity: .Warning,
+                summary: "Pod ${w.id} readiness unconfirmed (${w.status_text})",
+            })
+        } else {
+            for fault in faults {
+                issues.push(fault.clone())
+            }
+        }
+    }
+    move issues
+}
+
+pub fn service_verification_problem(svc: ServiceSummary) -> str {
+    if svc.service_type == "ExternalName" {
+        return ""
+    }
+    if !svc.endpoints_known || svc.endpoint_source != "endpointslice" {
+        let reason = if svc.endpoints_note.is_empty() { "EndpointSlices unavailable" } else { svc.endpoints_note.clone() }
+        return "endpoints unknown ($reason)"
+    }
+    if svc.is_broken { svc.issue_summary.clone() } else { "" }
+}
+
+pub fn deployment_settled(dep: DeploymentSummary) -> bool {
+    !dep.is_unhealthy && (dep.rollout_status == "Healthy" || dep.rollout_status == "ScaledToZero")
+}
+
 priv fn deployment_covers_selector(dep: DeploymentSummary, svc_sel: [LabelEntry]) -> bool {
     if dep.has_match_expressions || dep.selector.is_empty() || svc_sel.is_empty() {
         return false

@@ -53,7 +53,7 @@
         <p>To upgrade, run <code>brew update</code> then <code>brew upgrade harpoon</code>. Check with <code>harpoon --version</code>.</p>
         <details>
             <summary>Download without Homebrew</summary>
-            <p>Choose a <a href="https://github.com/jackdimarco/harpoon/releases/latest">Harpoon release <svg aria-hidden="true"><use href="#external"/></svg></a>. This guide covers v0.2.</p>
+            <p>Choose a <a href="https://github.com/jackdimarco/harpoon/releases/latest">Harpoon release <svg aria-hidden="true"><use href="#external"/></svg></a>. This guide covers v0.2.1.</p>
             <dl>
                 <div><dt>Apple silicon</dt><dd><code>macos-arm64.tar.gz</code></dd></div>
                 <div><dt>Linux or WSL2</dt><dd><code>linux-x86_64.tar.gz</code></dd></div>
@@ -81,13 +81,13 @@
 
         <section id="cli">
             <h2>Investigate from the terminal</h2>
-            <p>For a restarting Compose worker, replace <code>shop-worker-1</code> and <code>shop</code> with the container and project names from <code>harpoon ps</code>.</p>
+            <p>Use the worker and project names from <code>harpoon ps</code>.</p>
             <div class="run" data-copy="Copy diagnostic commands"><pre><code>harpoon explain shop-worker-1
 harpoon logs --stack shop --errors</code></pre></div>
-            <p>If the worker couldn’t reach an unhealthy API, check the API logs. After a repair, verify the project.</p>
+            <p>Check the API logs for a refused connection. Then verify the repair.</p>
             <div class="run"><code>harpoon verify --stack shop</code></div>
-            <p>Services must stay up for one to two seconds without restarting. Compose one-off jobs must finish successfully.</p>
-            <p>For Kubernetes, try <code>harpoon --k8s topology</code>. Run <code>harpoon help</code> for all commands.</p>
+            <p>Discovered containers must run for 1–2 seconds without restarting. One-off jobs must succeed. Missing services and replicas are invisible.</p>
+            <p>Use <code>harpoon --k8s -n default verify</code> for pod readiness and rollouts. Service checks need EndpointSlices. See <code>harpoon help</code>.</p>
         </section>
 
         <section id="mcp">

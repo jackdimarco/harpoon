@@ -347,8 +347,23 @@ pub fn diagnose_in_namespace(ns: str) -> Vec<domain.HealthIssue>
     needs { Transport }
     fails { Error }
 {
+    let (_, issues) = assess_namespace(ns, false)?
+    move issues
+}
+
+pub fn verify_namespace(ns: str) -> (u64, Vec<domain.HealthIssue>)
+    needs { Transport }
+    fails { Error }
+{
+    assess_namespace(ns, true)?
+}
+
+priv fn assess_namespace(ns: str, verifying: bool) -> (u64, Vec<domain.HealthIssue>)
+    needs { Transport }
+    fails { Error }
+{
     let workloads = list_workloads_in_namespace(ns)?
-    let issues = domain.diagnose_workloads(workloads)
+    let issues = if verifying { domain.pod_verification_issues(workloads) } else { domain.diagnose_workloads(workloads) }
     let scope_lbl = if ns.is_empty() { "cluster" } else { ns.clone() }
     // Only RBAC/unavailable 403/404 degrades gracefully (with an explicit warning note); 500/decode errors fail loudly.
     let deployments: Vec<domain.DeploymentSummary> = match try list_deployments(ns) {
@@ -367,15 +382,15 @@ pub fn diagnose_in_namespace(ns: str) -> Vec<domain.HealthIssue>
             .None => fail err,
         },
     }
-    let (slice_items, has_slices): (Vec<domain.EndpointSliceItem>, bool) = match try list_endpoint_slices(ns) {
-        .Ok(items) => (move items, true),
+    let (slice_items, slice_note): (Vec<domain.EndpointSliceItem>, str) = match try list_endpoint_slices(ns) {
+        .Ok(items) => (move items, ""),
         .Err(err) => match is_rbac_or_missing(err) {
-            .Some(_) => ([], false),
+            .Some(code) => ([], "EndpointSlices HTTP $code"),
             .None => fail err,
         },
     }
     let services: Vec<domain.ServiceSummary> = match try list_services_raw(ns) {
-        .Ok(raw) => domain.resolve_services_with_endpointslices(raw, workloads, deployments, slice_items, has_slices),
+        .Ok(raw) => domain.resolve_services_with_endpointslices(raw, workloads, deployments, slice_items, slice_note.is_empty()),
         .Err(err) => match is_rbac_or_missing(err) {
             .Some(code) => {
                 issues.push(domain.HealthIssue {
@@ -392,6 +407,35 @@ pub fn diagnose_in_namespace(ns: str) -> Vec<domain.HealthIssue>
     }
     for res_issue in domain.diagnose_kube_resources(services, deployments) {
         issues.push(res_issue.clone())
+    }
+    if verifying {
+        for svc in services {
+            let problem = if !slice_note.is_empty() && svc.service_type != "ExternalName" {
+                "endpoints unknown ($slice_note)"
+            } else {
+                domain.service_verification_problem(svc)
+            }
+            if !svc.is_broken && !problem.is_empty() {
+                issues.push(domain.HealthIssue {
+                    workload_id: "svc/${svc.id}",
+                    workload_name: "svc/${svc.name}",
+                    stack_name: svc.ns.clone(),
+                    severity: .Warning,
+                    summary: "Service ${svc.name}: $problem",
+                })
+            }
+        }
+        for dep in deployments {
+            if !dep.is_unhealthy && !domain.deployment_settled(dep) {
+                issues.push(domain.HealthIssue {
+                    workload_id: "deploy/${dep.id}",
+                    workload_name: "deploy/${dep.name}",
+                    stack_name: dep.ns.clone(),
+                    severity: .Warning,
+                    summary: "Deployment ${dep.name} ${dep.rollout_status}",
+                })
+            }
+        }
     }
     let extra_controllers: Vec<domain.ControllerSummary> = []
     let skipped_ctrls: Vec<str> = []
@@ -431,7 +475,7 @@ pub fn diagnose_in_namespace(ns: str) -> Vec<domain.HealthIssue>
     for ctrl_issue in domain.diagnose_kube_controllers(extra_controllers) {
         issues.push(ctrl_issue.clone())
     }
-    move issues
+    (workloads.len(), move issues)
 }
 
 pub fn diagnose() -> Vec<domain.HealthIssue>

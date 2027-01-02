@@ -2200,7 +2200,7 @@ priv fn draw_settings_view(s: State, p: Palette, main_w: f32, mut v: ui.View<Msg
                     v.row("d_ver", ui.Box { h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
                         v.text("k", "Version", row_hint_st)
                         v.space()
-                        v.text("v", "Harpoon 0.2.0", mono_val_st)
+                        v.text("v", "Harpoon 0.2.1", mono_val_st)
                     }
                     v.row("d_doc", ui.Box { h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
                         v.text("k", "Docker Socket", row_hint_st)

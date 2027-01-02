@@ -58,6 +58,7 @@ priv struct RawDeploymentCondition {
 
 @derive(std.Json)
 priv struct RawDeploymentStatus {
+    pub replicas: Option<i64> = .None,
     @std.Json(rename: "observedGeneration") pub observed_generation: Option<i64> = .None,
     @std.Json(rename: "readyReplicas") pub ready_replicas: Option<i64> = .None,
     @std.Json(rename: "availableReplicas") pub available_replicas: Option<i64> = .None,
@@ -306,7 +307,7 @@ pub fn decode_deployment_list(raw: [u8]) -> Vec<domain.DeploymentSummary> fails 
                 },
                 .None => (1u64, false, [], false),
             }
-            let (obs_gen, ready, available, updated, unavailable, stalled, not_avail, rep_fail, cond_msg) = match item.status {
+            let (obs_gen, total, ready, available, updated, unavailable, stalled, not_avail, rep_fail, cond_msg) = match item.status {
                 .Some(st) => {
                     let og = clamp_nonneg_i64(st.observed_generation, 0u64)
                     let r = clamp_nonneg_i64(st.ready_replicas, 0u64)
@@ -339,14 +340,16 @@ pub fn decode_deployment_list(raw: [u8]) -> Vec<domain.DeploymentSummary> fails 
                             }
                         }
                     }
-                    (og, r, a, u, un, is_stalled, is_not_avail, is_rep_fail, msg)
+                    (og, clamp_nonneg_i64(st.replicas, 0u64), r, a, u, un, is_stalled, is_not_avail, is_rep_fail, msg)
                 },
-                .None => (0u64, 0u64, 0u64, 0u64, 0u64, false, false, false, ""),
+                .None => (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, false, false, false, ""),
             }
 
-            let stale_gen = generation > 0u64 && obs_gen < generation
+            let converged = generation > 0u64 && obs_gen >= generation
+                && total == desired && ready == desired && available == desired
+                && updated == desired && unavailable == 0u64
             let (rollout_status, is_unhealthy) = if desired == 0u64 {
-                ("ScaledToZero", false)
+                if converged { ("ScaledToZero", false) } else { ("Progressing", false) }
             } else if rep_fail {
                 ("Degraded", true)
             } else if stalled {
@@ -359,7 +362,7 @@ pub fn decode_deployment_list(raw: [u8]) -> Vec<domain.DeploymentSummary> fails 
                 } else {
                     ("Degraded", true)
                 }
-            } else if stale_gen || updated < desired || unavailable > 0u64 {
+            } else if !converged {
                 ("Progressing", false)
             } else {
                 ("Healthy", false)
@@ -541,11 +544,10 @@ pub fn list_services(ns: str) -> Vec<domain.ServiceSummary>
             slice_items = items.clone()
             has_slices = true
         },
-        .Err(Error.Api { status: 403u16, .. }) => (),
-        .Err(Error.Api { status: 404u16, .. }) => (),
-        .Err(Error.NotFound { .. }) => (),
-        .Err(Error.Api { status, .. }) => slice_err_note = "selector-inferred (EndpointSlices HTTP $status)",
-        .Err(_) => slice_err_note = "selector-inferred (EndpointSlices unavailable)",
+        .Err(Error.NotFound { .. }) => slice_err_note = "EndpointSlices HTTP 404",
+        .Err(Error.Api { status, .. }) => slice_err_note = "EndpointSlices HTTP $status",
+        .Err(Error.Decode { .. }) => slice_err_note = "EndpointSlices decode error",
+        .Err(_) => slice_err_note = "EndpointSlices unavailable",
     }
     let pods_path = if ns.is_empty() {
         "/api/v1/pods"
@@ -563,8 +565,9 @@ pub fn list_services(ns: str) -> Vec<domain.ServiceSummary>
                 if !slice_err_note.is_empty() {
                     let annotated: Vec<domain.ServiceSummary> = []
                     for svc in resolved {
-                        if svc.has_selector && svc.endpoints_note.is_empty() {
+                        if svc.service_type != "ExternalName" {
                             annotated.push(domain.ServiceSummary {
+                                endpoints_known: false,
                                 endpoints_note: slice_err_note.clone(),
                                 ..svc.clone()
                             })

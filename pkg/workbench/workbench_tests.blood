@@ -473,6 +473,38 @@ test "background IoWorker keeps UI non-blocking during slow stop, rejects stale 
     }
 }
 
+priv layer MissingEndpointSlices(status: u16): kube.Transport {
+    fn request(method: http.Method, path: str) -> kube.RawResponse fails { kube.Error } {
+        if path.contains("/endpointslices") {
+            return kube.RawResponse { status, body: std.bytes.of_str("{}") }
+        }
+        provide { kube.Transport.Sim } {
+            kube.Transport.request(method, path)?
+        }
+    }
+
+    fn request_json(method: http.Method, path: str, body_json: str) -> kube.RawResponse fails { kube.Error } {
+        provide { kube.Transport.Sim } {
+            kube.Transport.request_json(method, path, body_json)?
+        }
+    }
+}
+
+test "desktop verifies the routed Service even when its selector matches ready pods" {
+    let window = docker.StabilityWindow {}
+    for status in [403u16, 404u16, 500u16, 200u16] {
+        provide { docker.Transport.Sim, MissingEndpointSlices(status) } {
+            let (ok, summary) = verify_target_once(.KubeService, "production/postgres", "", mut window, 0u64)
+            assert !ok && summary.contains("EndpointSlices")
+        }
+    }
+    provide { docker.Transport.Sim, kube.Transport.Sim } {
+        assert verify_target_once(.KubeService, "production/postgres", "", mut window, 0u64).0
+        assert verify_target_once(.KubeDeployment, "production/web-frontend", "", mut window, 0u64).0
+        assert verify_target_once(.KubePod, "production/postgres-0", "", mut window, 0u64).0
+    }
+}
+
 priv layer FailingPodsKubeTransport: kube.Transport {
     fn request(_method: http.Method, _path: str) -> kube.RawResponse fails { kube.Error } {
         kube.RawResponse { status: 500u16, body: std.bytes.of_str(r#"{"message":"apiserver down"}"#) }

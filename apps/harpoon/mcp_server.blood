@@ -231,7 +231,7 @@ priv fn build_catalog(bound_provider: str, allow_all_providers: bool) -> mcp.Cat
         r#"{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","description":"Optional container ID/name, Kubernetes namespace/pod, svc/<ns>/<name>, deploy/<ns>/<name>, sts/<ns>/<name>, ds/<ns>/<name>, or job/<ns>/<name>. When omitted, automatically explains the highest-severity unhealthy workload."},"namespace":{"type":"string","description":"Optional Kubernetes namespace filter (kubernetes only)."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider."}}}"#,
     )?
     let verify_schema = mcp.Schema.parse(
-        r#"{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","description":"Optional container ID/name, Kubernetes namespace/pod, svc/<ns>/<name>, deploy/<ns>/<name>, sts/<ns>/<name>, ds/<ns>/<name>, or job/<ns>/<name>. Omit to verify the entire stack/namespace."},"namespace":{"type":"string","description":"Optional Kubernetes namespace scope (kubernetes only)."},"stack":{"type":"string","description":"Optional Docker Compose stack scope (docker only)."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":60,"description":"Bounded settle window in seconds (1-60, default 20). Returns early as soon as target settles."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider."}}}"#,
+        r#"{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","description":"Optional container ID/name, Kubernetes namespace/pod, svc/<ns>/<name>, deploy/<ns>/<name>, sts/<ns>/<name>, ds/<ns>/<name>, or job/<ns>/<name>. Omit to check discovered containers or the namespace."},"namespace":{"type":"string","description":"Optional Kubernetes namespace scope (kubernetes only)."},"stack":{"type":"string","description":"Only discovered containers in this Compose stack. Missing services or replicas cannot be detected."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":60,"description":"Bounded settle window in seconds (1-60, default 20). Returns early as soon as target settles."},"provider":{"type":"string","enum":["docker","kubernetes"],"description":"Target runtime provider."}}}"#,
     )?
     let contexts_schema = mcp.Schema.parse(
         r#"{"type":"object","additionalProperties":false,"properties":{"provider":{"type":"string","enum":["kubernetes"],"description":"Target runtime provider (kubernetes only)."}}}"#,
@@ -1484,7 +1484,7 @@ pub fn run_mcp_stdio(
     provide { VerifyWaiter.Live(stop_flag) } {
         try {
             let catalog = build_catalog(bound_provider, allow_all_providers)?
-            let session = mcp.Session.new(mcp.Session.Config.new("harpoon", "0.2.0"), move catalog)?
+            let session = mcp.Session.new(mcp.Session.Config.new("harpoon", "0.2.1"), move catalog)?
             let runner = mcp.stdio.Runner.new()
             while runner.next(mut session)? is .Some(event) {
                 match move event {

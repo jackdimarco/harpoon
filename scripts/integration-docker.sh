@@ -181,6 +181,13 @@ wait "$V_PID"
 cat "$TMP_DIR/verify_live.out"
 grep -q "\[SETTLED\]" "$TMP_DIR/verify_live.out"
 
+echo "==> Checking a stale connection error after its peer recovered"
+"$BIN" --json explain "$WORKER_ID" | python3 -c '
+import json, sys
+findings = json.load(sys.stdin)["findings"]
+assert all(f["code"] != "IP_TO_UNHEALTHY_PEER" for f in findings), findings
+'
+
 echo "==> Checking the crash loop between restarts, alone and with healthy peers"
 expect_unsettled "$WORKER_ID" --timeout 4
 expect_unsettled --stack "$PROJECT" --timeout 4

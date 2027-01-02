@@ -82,13 +82,15 @@ The API reports an exhausted database pool seven seconds after the worker exits.
 
 To replay this example without Docker, add `--demo` before `explain` or `logs`.
 
-After a repair, run `harpoon verify --stack shop --timeout 30` against the live project. Exit `0` means every service stayed up through the check. Exit `1` means the project did not settle or Harpoon could not finish checking it.
+After a repair, run `harpoon verify --stack shop --timeout 30`. Exit `0` means the containers Docker reported for the project met the checks below. Exit `1` means they did not settle or Harpoon could not complete the check. Harpoon reads Compose labels, so it cannot detect a missing service or replica. Compare with `docker compose config --services` if you suspect a service was never created.
 
-The stability window is one second when every service has a passing Docker health check and two seconds when any service lacks one. A restart or replacement resets the timer. Compose one-off jobs must have finished successfully, and at least one service must be running.
+The stability window is one second when every discovered service container has a passing Docker health check and two seconds when any service lacks one. A restart or replacement resets the timer. Compose one-off jobs must have finished successfully, and at least one service must be running.
 
 ### Kubernetes
 
-For an unreachable Service, compare its selector with pod labels. If pods match, check which endpoints are ready. For a restarting pod, read the previous container's logs before they disappear.
+Run `harpoon --k8s -n production verify` to check a namespace. Active pods need a positive Ready condition and all containers ready. Successfully completed pods count as settled. An empty scope, a terminating pod or a pending rollout keeps the check open. A previous OOM remains diagnostic evidence after recovery.
+
+For an unreachable Service, compare its selector with pod labels. If pods match, check which endpoints are ready. Harpoon can infer candidates from labels during diagnosis, but verification needs EndpointSlice data. For a restarting pod, read the previous container's logs before they disappear.
 
 ```sh
 harpoon --k8s -n payments topology

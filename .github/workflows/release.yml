@@ -9,7 +9,7 @@ on:
       tag:
         description: "Release tag label (dry-run packaging only; never publishes)"
         required: false
-        default: "v0.2.0-dryrun"
+        default: "v0.2.1-dryrun"
 
 permissions:
   contents: read
@@ -76,7 +76,7 @@ jobs:
             export BLOOD_CC="$PWD/scripts/wgpu-clang"
           fi
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            TAG="${INPUT_TAG:-v0.2.0-dryrun}"
+            TAG="${INPUT_TAG:-v0.2.1-dryrun}"
           else
             TAG="${GITHUB_REF_NAME}"
           fi

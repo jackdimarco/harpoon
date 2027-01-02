@@ -698,7 +698,7 @@ test "root-cause engine correlates IP-in-error to unhealthy peer, localhost misc
     let findings = analyze_workload_root_causes(
         worker_detail,
         .None,
-        [api_w, worker_detail.workload.clone()],
+        [api_w.clone(), worker_detail.workload.clone()],
         graph,
         [],
         err_logs,
@@ -721,6 +721,38 @@ test "root-cause engine correlates IP-in-error to unhealthy peer, localhost misc
         if f.code == "KUBE_PREVIOUS_CRASH" { has_prev = true }
     }
     assert has_ip_peer
+    let observer = WorkloadDetail {
+        workload: Workload {
+            state: .Running,
+            health: .Healthy,
+            status_text: "Running",
+            ..worker_detail.workload.clone()
+        },
+        env: [],
+        oom_killed: false,
+        exit_code: 0i64,
+        health_output: "",
+        health_failing_streak: 0u64,
+        restart_count: 1u64,
+        ..worker_detail.clone()
+    }
+    let benign = [LogLine { stream: .Stderr, timestamp: .None, text: "INFO stopped for maintenance" }]
+    for message in [
+        "ERROR login rejected for client 172.22.0.5",
+        "ERROR dial tcp 172.22.0.50:8080: connection refused",
+        "ERROR client 172.22.0.5 failed to connect to 172.22.0.4:8080",
+        "ERROR invalid configuration",
+    ] {
+        let lines = [LogLine { stream: .Stderr, timestamp: .None, text: message.clone() }]
+        let result = analyze_workload_root_causes(observer, .None, [api_w.clone()], graph, [], lines, benign)
+        for f in result {
+            assert f.code != "IP_TO_UNHEALTHY_PEER" && f.code != "KUBE_PREVIOUS_CRASH"
+        }
+    }
+    let hit = analyze_workload_root_causes(observer, .None, [api_w.clone()], graph, [], err_logs, benign)
+    assert hit.len() == 1u64 && hit[0].code == "IP_TO_UNHEALTHY_PEER"
+    let duplicate = Workload { id: "other", name: "other", ..api_w.clone() }
+    assert analyze_workload_root_causes(observer, .None, [api_w, duplicate], graph, [], err_logs, []).is_empty()
     assert has_oom
     assert has_hc
     assert has_localhost

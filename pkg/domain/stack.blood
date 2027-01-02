@@ -121,7 +121,7 @@ pub fn diagnose_workloads(workloads: [Workload]) -> Vec<HealthIssue> {
                     workload_name: w.name.clone(),
                     stack_name,
                     severity: .Warning,
-                    summary: "Workload recently OOMKilled$rc (${w.status_text})",
+                    summary: "Previous run OOMKilled$rc (${w.status_text})",
                 })
             },
             .Created if w.health == HealthStatus.Unhealthy => issues.push(HealthIssue {

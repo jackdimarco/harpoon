@@ -607,9 +607,9 @@ test "kube Services and Deployments decode nullable payloads, detect broken endp
     let raw_deps = r#"{
   "items": [
     {
-      "metadata": {"name": "scaled-zero", "namespace": "prod"},
+      "metadata": {"name": "scaled-zero", "namespace": "prod", "generation": 1},
       "spec": {"replicas": 0, "selector": null},
-      "status": {"readyReplicas": null, "availableReplicas": null, "conditions": null}
+      "status": {"observedGeneration": 1, "readyReplicas": null, "availableReplicas": null, "conditions": null}
     },
     {
       "metadata": {"name": "default-one", "namespace": "prod"},
@@ -932,6 +932,8 @@ test "kube EndpointSlices provide ground-truth readiness, handle dual-stack and 
         assert svcs_403[0].name == "api"
         assert svcs_403[0].endpoint_source == "selector"
         assert svcs_403[0].ready_pods == 2u64
+        assert !svcs_403[0].endpoints_known
+        assert domain.service_verification_problem(svcs_403[0]).contains("HTTP 403")
         assert svcs_403[3].name == "lag-svc"
         assert !svcs_403[3].is_broken
     }

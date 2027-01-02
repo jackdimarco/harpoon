@@ -185,7 +185,7 @@ priv fn sim_pods_json() -> str {
         ]
       },
       "status": {
-        "phase": "Running",
+        "phase": "Running", "conditions": [{"type": "Ready", "status": "False"}],
         "podIP": "10.244.1.18",
         "startTime": "2026-12-29T16:10:00Z",
         "initContainerStatuses": [
@@ -229,7 +229,7 @@ priv fn sim_pods_json() -> str {
         ]
       },
       "status": {
-        "phase": "Running",
+        "phase": "Running", "conditions": [{"type": "Ready", "status": "True"}],
         "podIP": "10.244.2.11",
         "startTime": "2026-12-29T12:00:00Z",
         "containerStatuses": [
@@ -257,7 +257,7 @@ priv fn sim_pods_json() -> str {
         ]
       },
       "status": {
-        "phase": "Running",
+        "phase": "Running", "conditions": [{"type": "Ready", "status": "True"}],
         "podIP": "10.244.1.5",
         "startTime": "2026-12-27T08:00:00Z",
         "containerStatuses": [
@@ -367,7 +367,7 @@ priv fn sim_single_pod_json(path: str) -> Option<str> {
     }]
   },
   "status": {
-    "phase": "Running",
+    "phase": "Running", "conditions": [{"type": "Ready", "status": "False"}],
     "podIP": "10.244.1.18",
     "startTime": "2026-12-29T16:10:00Z",
     "containerStatuses": [{
@@ -450,7 +450,7 @@ priv fn sim_single_pod_json(path: str) -> Option<str> {
     }]
   },
   "status": {
-    "phase": "Running",
+    "phase": "Running", "conditions": [{"type": "Ready", "status": "True"}],
     "podIP": "10.244.2.11",
     "startTime": "2026-12-29T12:00:00Z",
     "containerStatuses": [{"name": "web", "ready": true, "restartCount": 0}]
@@ -465,7 +465,7 @@ priv fn sim_single_pod_json(path: str) -> Option<str> {
     "containers": [{"name": "postgres", "image": "postgres:17-alpine", "ports": [{"containerPort": 5432, "protocol": "TCP"}], "resources": {"limits": {"cpu": "1000m", "memory": "2Gi"}}}]
   },
   "status": {
-    "phase": "Running",
+    "phase": "Running", "conditions": [{"type": "Ready", "status": "True"}],
     "podIP": "10.244.1.5",
     "startTime": "2026-12-27T08:00:00Z",
     "containerStatuses": [{"name": "postgres", "ready": true, "restartCount": 0}]
@@ -476,14 +476,14 @@ priv fn sim_single_pod_json(path: str) -> Option<str> {
         return .Some(r#"{
   "metadata": {"name": "bare-debug-pod", "namespace": "production"},
   "spec": {"containers": [{"name": "debug", "image": "alpine:3.20"}]},
-  "status": {"phase": "Running", "containerStatuses": [{"name": "debug", "ready": true, "restartCount": 0}]}
+  "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}], "containerStatuses": [{"name": "debug", "ready": true, "restartCount": 0}]}
 }"#)
     }
     if path.contains("configmap-owned-pod") {
         return .Some(r#"{
   "metadata": {"name": "configmap-owned-pod", "namespace": "production", "ownerReferences": [{"kind": "ConfigMap", "name": "settings", "controller": false}]},
   "spec": {"containers": [{"name": "app", "image": "alpine:3.20"}]},
-  "status": {"phase": "Running", "containerStatuses": [{"name": "app", "ready": true, "restartCount": 0}]}
+  "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}], "containerStatuses": [{"name": "app", "ready": true, "restartCount": 0}]}
 }"#)
     }
     .None
@@ -847,11 +847,11 @@ priv fn sim_services_json(path: str) -> str {
 
 priv fn sim_deployments_json(path: str) -> str {
     let prod_deps = [
-        r#"{"metadata":{"name":"checkout-api","namespace":"production"},"spec":{"replicas":2,"selector":{"matchLabels":{"app":"checkout-api"}}},"status":{"readyReplicas":0,"availableReplicas":0,"updatedReplicas":2,"unavailableReplicas":2,"conditions":[{"type":"Progressing","status":"False","reason":"ProgressDeadlineExceeded","message":"ReplicaSet checkout-api-7f9b8c has timed out progressing."},{"type":"Available","status":"False","reason":"MinimumReplicasUnavailable","message":"Deployment does not have minimum availability."}]}}"#,
-        r#"{"metadata":{"name":"web-frontend","namespace":"production"},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"web-frontend"}}},"status":{"readyReplicas":1,"availableReplicas":1,"updatedReplicas":1,"unavailableReplicas":0,"conditions":[{"type":"Available","status":"True","reason":"MinimumReplicasAvailable"}]}}"#,
+        r#"{"metadata":{"name":"checkout-api","namespace":"production","generation":1},"spec":{"replicas":2,"selector":{"matchLabels":{"app":"checkout-api"}}},"status":{"observedGeneration":1,"replicas":0,"readyReplicas":0,"availableReplicas":0,"updatedReplicas":2,"unavailableReplicas":2,"conditions":[{"type":"Progressing","status":"False","reason":"ProgressDeadlineExceeded","message":"ReplicaSet checkout-api-7f9b8c has timed out progressing."},{"type":"Available","status":"False","reason":"MinimumReplicasUnavailable","message":"Deployment does not have minimum availability."}]}}"#,
+        r#"{"metadata":{"name":"web-frontend","namespace":"production","generation":1},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"web-frontend"}}},"status":{"observedGeneration":1,"replicas":1,"readyReplicas":1,"availableReplicas":1,"updatedReplicas":1,"unavailableReplicas":0,"conditions":[{"type":"Available","status":"True","reason":"MinimumReplicasAvailable"}]}}"#,
     ]
     let pay_deps = [
-        r#"{"metadata":{"name":"billing-worker","namespace":"payments"},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"billing-worker"}}},"status":{"readyReplicas":0,"availableReplicas":0,"updatedReplicas":1,"unavailableReplicas":1,"conditions":[{"type":"Available","status":"False","reason":"MinimumReplicasUnavailable","message":"0 of 1 replicas available."}]}}"#,
+        r#"{"metadata":{"name":"billing-worker","namespace":"payments","generation":1},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"billing-worker"}}},"status":{"observedGeneration":1,"replicas":0,"readyReplicas":0,"availableReplicas":0,"updatedReplicas":1,"unavailableReplicas":1,"conditions":[{"type":"Available","status":"False","reason":"MinimumReplicasUnavailable","message":"0 of 1 replicas available."}]}}"#,
     ]
     let items: Vec<str> = []
     if path == "/apis/apps/v1/deployments" || path == "/apis/apps/v1/namespaces/production/deployments" {

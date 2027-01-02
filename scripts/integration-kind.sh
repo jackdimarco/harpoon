@@ -23,6 +23,29 @@ for _ in $(seq 1 20); do
   sleep 1
 done
 
+echo "==> Checking pod and namespace verification before and after a readiness gate opens"
+kubectl apply -n "$NS" -f - << 'EOF'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gated
+spec:
+  readinessGates:
+    - conditionType: example.com/approved
+  containers:
+    - name: app
+      image: busybox:1.36
+      command: ["sleep", "300"]
+EOF
+kubectl wait -n "$NS" --for=condition=ContainersReady pod/gated --timeout=90s
+kubectl wait -n "$NS" --for=condition=Ready=false pod/gated --timeout=30s
+python3 -B scripts/verify-kube.py "$BIN" "$NS" blocked
+kubectl patch -n "$NS" pod gated --subresource=status --type=strategic \
+  -p '{"status":{"conditions":[{"type":"example.com/approved","status":"True"}]}}'
+kubectl wait -n "$NS" --for=condition=Ready pod/gated --timeout=60s
+python3 -B scripts/verify-kube.py "$BIN" "$NS" ready
+kubectl delete -n "$NS" pod gated --grace-period=1
+
 kubectl apply -n "$NS" -f - << 'EOF'
 apiVersion: apps/v1
 kind: Deployment
@@ -215,8 +238,8 @@ print("ok: live K8s MCP verified with zero orphaned kubectl proxy processes")
 PY
 
 echo "==> Live ABBA head-to-head receipt: harpoon vs official kubectl CLI (real kind cluster)"
-python3 - "$BIN" "$NS" << 'PY'
-import os, statistics, subprocess, sys, time
+python3 - "${HARPOON_BENCH_BIN:-$BIN}" "$NS" << 'PY'
+import json, os, statistics, subprocess, sys, time
 
 bin_path, ns = sys.argv[1], sys.argv[2]
 
@@ -259,6 +282,27 @@ try:
         ["kubectl", "get", "pods,svc,deploy,events", "-n", ns, "-o", "json"],
         ["kubectl", "logs", "-n", ns, "crash-pod", "--previous"],
     ]
+    if "HARPOON_BENCH_OUTPUT" in os.environ:
+        cmds = {
+            "cold": [[bin_path, "--k8s", "-n", ns, "--json", "explain", f"{ns}/crash-pod"]],
+            "warm": hp_cmds,
+            "kubectl": kb_cmds,
+        }
+        def measure(name):
+            start = time.perf_counter_ns()
+            data = [subprocess.check_output(cmd, timeout=30) for cmd in cmds[name]]
+            elapsed = (time.perf_counter_ns() - start) / 1e6
+            assert all(data) and b"crash-pod" in data[0]
+            return round(elapsed, 3)
+
+        for name in cmds:
+            measure(name)
+        samples = {name: [] for name in cmds}
+        for _ in range(10):
+            for name in [*cmds, *reversed(cmds)]:
+                samples[name].append(measure(name))
+        with open(os.environ["HARPOON_BENCH_OUTPUT"], "w") as result:
+            json.dump(samples, result, indent=2)
     run_measured(hp_cmds)
     run_measured(kb_cmds)
     wa, wb = [], []

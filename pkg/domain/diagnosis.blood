@@ -149,6 +149,15 @@ priv fn shares_non_node_network(a: Workload, b: Workload) -> bool {
     false
 }
 
+priv fn connection_target(line: str, ip: str) -> bool {
+    for prefix in ["dial tcp ", "dial tcp4 ", "connect to ", "connecting to ", "connect econnrefused ", "connect etimedout "] {
+        if line.contains("$prefix$ip:") || line.ends_with("$prefix$ip") || line.contains("$prefix$ip ") {
+            return true
+        }
+    }
+    false
+}
+
 pub fn analyze_workload_root_causes(
     detail: WorkloadDetail,
     stats: Option<ResourceStats>,
@@ -221,10 +230,9 @@ pub fn analyze_workload_root_causes(
         })
     }
 
-    // 4. Previous terminated container crash trace (only when an actual error/stderr line exists).
     let prev_crash_line: Option<str> = .None
     for pl in previous_error_logs {
-        if text_has_error_signal(pl.text) || pl.stream == LogStreamKind.Stderr {
+        if text_has_error_signal(pl.text) && detail.restart_count > 0u64 {
             prev_crash_line = .Some(pl.text.clone())
         }
     }
@@ -232,9 +240,9 @@ pub fn analyze_workload_root_causes(
         push_unique_finding(mut findings, RootCauseFinding {
             code: "KUBE_PREVIOUS_CRASH",
             confidence: .High,
-            title: "Previous container instance crashed before restart (${detail.restart_count} restarts)",
+            title: "Previous container logged an error (${detail.restart_count} restarts)",
             evidence: scrub_runtime_secrets(crash_txt),
-            next_step: "Fix the crash in the previous container trace before recreating the pod",
+            next_step: "Compare the previous log with the termination reason and exit code",
         })
     }
 
@@ -275,8 +283,9 @@ pub fn analyze_workload_root_causes(
         probe_texts.push(l.text.clone())
     }
     for txt in probe_texts {
+        let lower = ascii_lower_str(txt)
         for ip in extract_ipv4_addresses(txt) {
-            if ambiguous_ips.lookup(ip) is .Some(_) {
+            if ambiguous_ips.lookup(ip) is .Some(_) || !connection_target(lower, ip) {
                 continue
             }
             if ip_to_peer.lookup(ip) is .Some(pix) {
@@ -285,7 +294,7 @@ pub fn analyze_workload_root_causes(
                     push_unique_finding(mut findings, RootCauseFinding {
                         code: "IP_TO_UNHEALTHY_PEER",
                         confidence: .High,
-                        title: "Error output dials ${peer.name} ($ip), which is currently unhealthy (${peer.status_text})",
+                        title: "Connection target $ip matches ${peer.name}, currently unhealthy (${peer.status_text})",
                         evidence: scrub_runtime_secrets(txt),
                         next_step: "Diagnose peer ${peer.short_id} first (harpoon explain ${peer.short_id})",
                     })

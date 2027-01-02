@@ -556,7 +556,7 @@ def verify_guide(guide, source, binary):
                 args = command.split()[1:]
                 if args in ([], ["--k8s"]):
                     continue
-                verifying = args[0] == "verify"
+                verifying = "verify" in args
                 if verifying:
                     args.extend(["--timeout", "1"])
                 test = subprocess.run([binary, "--demo", *args], capture_output=True, text=True, timeout=10)

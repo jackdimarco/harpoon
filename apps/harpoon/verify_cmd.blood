@@ -95,7 +95,8 @@ priv fn run_verify_kube_service(
                 }
                 match move found {
                     .Some(svc) => {
-                        if svc.endpoints_known && !svc.is_broken {
+                        let msg = domain.service_verification_problem(svc)
+                        if msg.is_empty() {
                             return (false, .Some(VerifyResult {
                                 settled: true,
                                 target: "svc/$target_id",
@@ -104,11 +105,6 @@ priv fn run_verify_kube_service(
                                 polls,
                                 summary: "Service svc/$target_id settled (${svc.ready_pods}/${svc.matched_pods} ready endpoints)",
                             }), "")
-                        }
-                        let msg = if !svc.endpoints_known {
-                            "endpoints unknown (${svc.endpoints_note})"
-                        } else {
-                            svc.issue_summary.clone()
                         }
                         last_summary = "Service svc/$target_id not settled: $msg"
                         last_issues = [domain.HealthIssue {
@@ -182,11 +178,7 @@ priv fn run_verify_kube_deployment(
                 }
                 match move found {
                     .Some(dep) => {
-                        let complete = !dep.is_unhealthy
-                            && dep.rollout_status != "Progressing"
-                            && dep.ready_replicas >= dep.desired_replicas
-                            && dep.updated_replicas >= dep.desired_replicas
-                        if complete {
+                        if domain.deployment_settled(dep) {
                             return (false, .Some(VerifyResult {
                                 settled: true,
                                 target: "deploy/$target_id",
@@ -426,8 +418,8 @@ pub fn run_verify_fix(
                                 },
                                 .Err(lerr) => log_read_err = kube_err_summary(lerr),
                             }
-                            let issues = domain.diagnose_workloads([w.clone()])
-                            let ready_ok = domain.is_pod_endpoint_ready(w) && issues.is_empty() && log_read_err.is_empty()
+                            let issues = domain.pod_verification_issues([w.clone()])
+                            let ready_ok = issues.is_empty() && log_read_err.is_empty()
                             if ready_ok {
                                 return (false, .Some(VerifyResult {
                                     settled: true,
@@ -452,17 +444,7 @@ pub fn run_verify_fix(
                                 last_issues = move issues
                             } else {
                                 last_summary = "Pod $pod_id not ready (${w.status_text})"
-                                last_issues = if !issues.is_empty() {
-                                    move issues
-                                } else {
-                                    [domain.HealthIssue {
-                                        workload_id: w.id.clone(),
-                                        workload_name: w.name.clone(),
-                                        stack_name: ns.clone(),
-                                        severity: .Warning,
-                                        summary: "Pod not endpoint-ready (${w.status_text})",
-                                    }]
-                                }
+                                last_issues = move issues
                             }
                         },
                         .Err(err) => {
@@ -501,12 +483,8 @@ pub fn run_verify_fix(
                 let last_summary = "Kubernetes runtime not settled"
                 loop {
                     polls += 1u64
-                    let matched_pods: u64 = match try kube.list_workloads_in_namespace(scope_filter) {
-                        .Ok(ws) => ws.len(),
-                        .Err(err) => return (true, .None, kube_err_summary(err)),
-                    }
-                    match try kube.diagnose_in_namespace(scope_filter) {
-                        .Ok(issues) => {
+                    match try kube.verify_namespace(scope_filter) {
+                        .Ok((matched_pods, issues)) => {
                             if matched_pods == 0u64 {
                                 last_summary = "No workloads found in $target_lbl"
                                 last_issues = [domain.HealthIssue {
@@ -523,7 +501,7 @@ pub fn run_verify_fix(
                                     provider: "kubernetes",
                                     elapsed_ms: elapsed_since_ms(start_ms),
                                     polls,
-                                    summary: "All $matched_pods workload(s) in $target_lbl are healthy and settled",
+                                    summary: "All $matched_pods pod(s) in $target_lbl are ready or completed",
                                 }), "")
                             } else {
                                 last_summary = "${issues.len()} issue(s) remaining across $matched_pods workload(s) in $target_lbl"
@@ -531,7 +509,8 @@ pub fn run_verify_fix(
                             }
                         },
                         .Err(err) => {
-                            return (true, .None, kube_err_summary(err))
+                            last_summary = "Cannot verify $target_lbl: ${kube_err_summary(err)}"
+                            last_issues = []
                         },
                     }
                     if !verify_poll_wait(start_ms, timeout_ms) {
@@ -721,7 +700,7 @@ pub fn run_verify_fix(
                             provider: "docker",
                             elapsed_ms: elapsed_since_ms(start_ms),
                             polls,
-                            summary: "$running running container(s) settled in $target_lbl, $completed completed one-off job(s)",
+                            summary: "$running running container(s) settled in $target_lbl (discovered containers only), $completed completed one-off job(s)",
                         }), "")
                     } else {
                         last_summary = "Waiting for stable services in $target_lbl without restarts"

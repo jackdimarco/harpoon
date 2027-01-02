@@ -25,6 +25,9 @@ echo "==> blood build"
 mkdir -p /tmp/harpoon-build
 blood build harpoon.main -o /tmp/harpoon-build/harpoon
 
+echo "==> Kubernetes verification contracts"
+python3 -B scripts/verify-kube.py /tmp/harpoon-build/harpoon
+
 echo "==> smoke run (demo Docker mode)"
 /tmp/harpoon-build/harpoon --demo ps
 /tmp/harpoon-build/harpoon --demo diagnose
@@ -97,7 +100,7 @@ if sys.argv[1:2] == ["proxy"]:
             body = json.dumps({{"items": [{{
                 "metadata": {{"name": f"pod-{{ctx}}", "namespace": "default", "uid": "11111111-1111-4111-8111-111111111111"}},
                 "spec": {{"containers": [{{"name": "app", "image": "alpine"}}]}},
-                "status": {{"phase": "Running", "containerStatuses": [{{"name": "app", "ready": True, "restartCount": 0, "state": {{"running": {{}}}}}}]}}
+                "status": {{"phase": "Running", "conditions": [{{"type": "Ready", "status": "True"}}], "containerStatuses": [{{"name": "app", "ready": True, "restartCount": 0, "state": {{"running": {{}}}}}}]}}
             }}]}}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")

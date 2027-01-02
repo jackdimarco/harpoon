@@ -372,7 +372,7 @@ priv fn evaluate_pod_status(pod: RawPod) -> PodSummaryEval {
     }
 
     match pod.status.phase {
-        "Running" => PodSummaryEval { state: .Running, health: .Healthy, status_text: "Running", ready_count: total_count, total_count, restarts, exit_code: 0i64, has_exit_code: false, oom_killed: had_last_oom, err_msg: "", focus_container },
+        "Running" => PodSummaryEval { state: .Running, health: .Starting, status_text: "Running (container status unknown)", ready_count: 0u64, total_count, restarts, exit_code: 0i64, has_exit_code: false, oom_killed: had_last_oom, err_msg: "", focus_container },
         "Pending" => {
             let unsched = false
             let sched_reason = ""
@@ -436,7 +436,7 @@ priv fn pod_is_endpoint_ready(pod: RawPod, eval: PodSummaryEval) -> bool {
             }
         }
     }
-    true
+    false
 }
 
 priv fn pod_to_workload(pod: RawPod) -> domain.Workload {

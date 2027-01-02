@@ -1,7 +1,7 @@
 namespace harpoon
 
 priv const USAGE: str = """
-harpoon 0.2.0 - fast native diagnostic workstation for Docker, Compose, and Kubernetes
+harpoon 0.2.1 - fast native diagnostic workstation for Docker, Compose, and Kubernetes
 
 Usage:
   harpoon [--demo] [--k8s] [--context NAME] [-n|--namespace NS] [--socket PATH] [--k8s-url URL] [--json] <command> [args...]
@@ -26,6 +26,7 @@ Commands:
   explain [id] [-n|--namespace NS]      Build a single-shot incident triage bundle with ranked root-cause findings and source mapping
   verify [id] [-n NS] [--stack S] [--timeout SEC]
                                         Poll health until settled or timeout (1-60s). Exit 0 if settled, 1 otherwise.
+                                        Stack checks cover discovered containers only. Missing services and replicas are invisible.
                                         Individual container and pod checks also report restarts and new log errors.
   diagnose [-n|--namespace NS]          Flag unhealthy, crashing, OOMKilled, pending, or failing workloads and controllers
   start <id|--stack S>                  Start a stopped Docker container or Compose stack
@@ -37,7 +38,7 @@ Commands:
   help                                  Show this help message
 """
 
-priv const VERSION_STR: str = "harpoon 0.2.0\n"
+priv const VERSION_STR: str = "harpoon 0.2.1\n"
 
 priv struct CliConfig {
     pub demo: bool = false,

@@ -490,13 +490,11 @@ pub fn verify_target_once(
         .KubePod => match try kube.inspect_workload(target_id, true) {
             .Ok(detail) => {
                 let w = detail.workload
-                let issues = domain.diagnose_workloads([w.clone()])
-                if domain.is_pod_endpoint_ready(w) && issues.is_empty() {
+                let issues = domain.pod_verification_issues([w.clone()])
+                if issues.is_empty() {
                     (true, "Pod ${w.id} settled (${w.ready_containers}/${w.total_containers} ready)")
-                } else if !issues.is_empty() {
-                    (false, "Pod ${w.id} unsettled: ${issues[0].summary}")
                 } else {
-                    (false, "Pod ${w.id} not ready (${w.ready_containers}/${w.total_containers}, ${w.status_text})")
+                    (false, "Pod ${w.id} unsettled: ${issues[0].summary}")
                 }
             },
             .Err(err) => (false, "Verify failed: ${format_kube_err(err)}"),
@@ -511,13 +509,9 @@ pub fn verify_target_once(
                 .Ok(svcs) => {
                     for svc in svcs {
                         if svc.id == target_id {
-                            if svc.endpoints_known && !svc.is_broken {
+                            let msg = domain.service_verification_problem(svc)
+                            if msg.is_empty() {
                                 return (true, "Service svc/${svc.id} settled (${svc.ready_pods}/${svc.matched_pods} ready endpoints)")
-                            }
-                            let msg = if !svc.endpoints_known {
-                                "endpoints unknown (${svc.endpoints_note})"
-                            } else {
-                                svc.issue_summary.clone()
                             }
                             return (false, "Service svc/${svc.id} unsettled: $msg")
                         }
@@ -537,7 +531,7 @@ pub fn verify_target_once(
                 .Ok(deps) => {
                     for dep in deps {
                         if dep.id == target_id {
-                            if !dep.is_unhealthy && (dep.rollout_status == "Healthy" || dep.rollout_status == "ScaledToZero") {
+                            if domain.deployment_settled(dep) {
                                 return (true, "Deployment deploy/${dep.id} settled (${dep.ready_replicas}/${dep.desired_replicas} ready, ${dep.rollout_status})")
                             }
                             let detail = if !dep.condition_message.is_empty() { " (${dep.condition_message})" } else { "" }

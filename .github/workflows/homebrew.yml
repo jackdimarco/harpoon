@@ -2,6 +2,9 @@ name: Update Homebrew
 
 on:
   workflow_call:
+    secrets:
+      TAP_DEPLOY_KEY:
+        required: true
   release:
     types: [published]
 
@@ -11,17 +14,26 @@ jobs:
   notify:
     if: >-
       github.repository == 'jackdimarco/harpoon' && github.ref_type == 'tag' &&
-      !github.event.release.prerelease && !contains(github.ref_name, '-')
+      !github.event.release.prerelease &&
+      (!contains(github.ref_name, '-') || startsWith(github.ref_name, 'verify-homebrew-v'))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     environment: homebrew
     steps:
+      - name: Limit verification to the latest published release
+        if: startsWith(github.ref_name, 'verify-homebrew-v')
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 2 https://api.github.com/repos/jackdimarco/harpoon/releases/latest |
+            jq -e --arg tag "${GITHUB_REF_NAME#verify-homebrew-}" '.tag_name == $tag' >/dev/null
       - name: Tag the tap for the published release
         env:
           TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="${GITHUB_REF_NAME#verify-homebrew-}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          : "${TAP_DEPLOY_KEY:?Missing Homebrew deploy key. Check the environment and workflow secret mapping.}"
           umask 077
           cd "$(mktemp -d)"
           trap 'rm -f key' EXIT
@@ -30,4 +42,4 @@ jobs:
           echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > known_hosts
           export GIT_SSH_COMMAND="ssh -F /dev/null -i $PWD/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$PWD/known_hosts"
           git clone --bare --depth=1 --no-tags --branch main git@github.com:jackdimarco/homebrew-tap.git tap.git
-          git -C tap.git push origin "HEAD:refs/tags/harpoon-$GITHUB_REF_NAME"
+          git -C tap.git push origin "HEAD:refs/tags/harpoon-$tag"

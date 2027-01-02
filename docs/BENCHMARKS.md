@@ -1,6 +1,80 @@
-# Harpoon Benchmarks & Methodology
+# Harpoon benchmarks
 
-These measurements cover Harpoon v0.2 on Linux x86_64. Timings describe individual workloads on the test machine. A pod summary contains fewer fields than a full Kubernetes object, and a filtered diagnostic report omits much of the input. Choose the comparison that matches how you work.
+## Published Linux build, 2 January 2027
+
+The [measurement data](benchmarks/linux-v0.2.0.json) covers [Harpoon v0.2.0](https://github.com/jackdimarco/harpoon/releases/tag/v0.2.0) on Ubuntu 24.04 x86_64, WSL2, Ryzen 7 9800X3D. It includes archive digests, the fixture hash, timing samples, issue IDs, token counts and memory readings. The website uses this snapshot. A new version needs its own measurements.
+
+### Pod summaries and live triage
+
+The pod test gave each command one request to the same 461,812-byte mock response. Each of 30 shuffled, reverse-paired runs had to produce the exact same 500 sorted tuples of namespace, name, image and restart count. Command time includes process startup. The next column adds Python extraction and sorting. Custom columns produced the smallest output.
+
+| Command | Median command | With extraction | Output bytes |
+| --- | ---: | ---: | ---: |
+| Harpoon JSON summaries | 7.87 ms | 9.17 ms | 346,836 |
+| kubectl raw API | 21.25 ms | 23.16 ms | 461,812 |
+| kubectl custom columns | 54.92 ms | 55.08 ms | 27,500 |
+| kubectl full JSON | 60.32 ms | 63.27 ms | 1,131,867 |
+
+On kind (Kubernetes 1.37.0), 20 runs per path compared `explain` for a crash-looping pod with `kubectl get pods,svc,deploy,events -o json` and `kubectl logs --previous`. Harpoon returned a diagnosis, kubectl returned the underlying objects and logs. Medians were **21.65 ms** with a warm proxy, **78.59 ms** with proxy startup and shutdown and **71.33 ms** with kubectl 1.38.0. The local pod test excludes proxy startup and cluster authentication.
+
+### Agent context
+
+| Scenario | MCP output | Raw responses |
+| --- | ---: | ---: |
+| Known Compose worker | 1,256 | 14,292 |
+| 30-pod cluster | 2,476 | 12,592 |
+| Noisy pod with 200 log lines | 2,170 | 8,917 |
+
+One `explain_failure` call made six Docker requests and linked a refused connection to the unhealthy API. Its output used 91.2% fewer tokens than two raw inspections and two 200-line logs. It omitted the database pool and HTTP 503 messages from the API log.
+
+With both containers known, selected inspection fields plus 20 lines per log took **1,401** tokens, or **213** with only error and fatal lines. The MCP result plus 2,066 tokens of tool definitions took **3,322**. Counts use `o200k_base` with tiktoken 0.14.0. They exclude prompts and model replies. This comparison does not measure task completion or total agent cost.
+
+### Scaling and footprint
+
+| Pods | Services | Response bytes | Median diagnosis |
+| ---: | ---: | ---: | ---: |
+| 500 | 101 | 602,976 | 4.09 ms |
+| 2,500 | 501 | 3,033,048 | 12.53 ms |
+| 5,000 | 1,001 | 6,083,388 | 24.04 ms |
+| 10,000 | 2,001 | 12,215,068 | 49.67 ms |
+
+All 11 measured calls per size fetched seven local collections once each and returned the expected 11 issue IDs. The smaller payloads differ from the launch fixtures. These timings exclude TLS, etcd and API server work.
+
+A 50-pod session completed 3,000 sequential MCP calls with zero errors, 1.62 ms median latency and 11.63 MiB peak RSS. Five file descriptors were open at both endpoints. Idle CPU usage was 0.133% of one core over 60 seconds. This short run does not establish long-term or concurrent behavior.
+
+Summing regular files in the extracted archives gave **14.14 MiB** for Harpoon, **441.09 MiB** for Headlamp 0.47.0 and **448.41 MiB** for Podman Desktop 1.31.0. This excludes system dependencies. The website retains one December 2026 WSLg process-tree PSS snapshot per app from the launch comparison below. Those memory readings were not rerun in January.
+
+### Reproduce the website measurements
+
+Run from this checkout with Python 3.12, kubectl 1.38.0 and the Linux runtime dependencies. The token scripts require `tiktoken==0.14.0`. Use Python with assertions enabled. The matching fixture generator is [scripts/bench.py](../scripts/bench.py) at SHA-256 `b25678308fb7ddf9b2058e3e679e06aad1fe656a5108ef888600e182ce4e0e53`.
+
+```bash
+set -euo pipefail
+out=$(mktemp -d)
+archive=harpoon-v0.2.0-linux-x86_64.tar.gz
+curl -fsSL "https://github.com/jackdimarco/harpoon/releases/download/v0.2.0/$archive" -o "$out/$archive"
+echo "3d46315383993dda9eddeac2b639ff755adc418dd8f84f8ceb9cdb3cafacfe98  $out/$archive" | sha256sum -c -
+tar -xzf "$out/$archive" -C "$out"
+bin="$out/harpoon-v0.2.0-linux-x86_64/harpoon"
+find "$(dirname "$bin")" -type f -printf '%s\n' | awk '{sum += $1} END {print sum}'
+python3 -B scripts/bench-pods.py "$bin" > "$out/list.json"
+python3 -B scripts/bench.py --bin "$bin" --token-audit > "$out/tokens.json"
+python3 -B scripts/bench-context.py "$bin" > "$out/context.json"
+python3 -B scripts/bench-scale.py "$bin" > "$out/scale.jsonl"
+python3 -B scripts/bench-session.py "$bin" > "$out/session.jsonl"
+```
+
+For live triage, use a disposable kind cluster with BusyBox 1.36 available and a checkout built with `bash scripts/verify.sh`. The current binary runs the readiness tests. Only the timing block uses the benchmark archive. The script creates and removes its own namespace.
+
+```bash
+HARPOON_BENCH_BIN="$bin" HARPOON_BENCH_OUTPUT="$out/kind.json" bash scripts/integration-kind.sh /tmp/harpoon-build/harpoon
+```
+
+---
+
+## Launch archive, December 2026
+
+These historical measurements used a local release build and earlier payloads. The table above supersedes them for current comparisons. Preserve the original workloads when comparing snapshots.
 
 ## Reproduce Locally
 

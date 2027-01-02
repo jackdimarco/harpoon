@@ -66,28 +66,28 @@
 
         <section class="features wrap" aria-label="Harpoon features">
             <article>
-                <canvas data-scene="draft" role="img" aria-label="Harpoon, the red skiff, uses 14.15 MiB on disk and 170 MiB of memory. Podman Desktop, the cargo ship, uses 448.41 MiB on disk and 898 MiB of memory."></canvas>
+                <canvas data-scene="draft" role="img" aria-label="Harpoon, the red skiff, uses 14.14 MiB on disk and 170 MiB of memory. Podman Desktop, the cargo ship, uses 448.41 MiB on disk and 898 MiB of memory."></canvas>
                 <h2>Skip Electron</h2>
                 <p class="stat"><strong>96.8%</strong> less disk space</p>
-                <p>The Linux install takes <span>14.15 MiB</span> for Harpoon and <span>448.41 MiB</span> for Podman Desktop.</p>
+                <p>The Linux install takes <span>14.14 MiB</span> for Harpoon and <span>448.41 MiB</span> for Podman Desktop.</p>
             </article>
             <article>
-                <canvas data-scene="sonar" role="img" aria-label="One sonar sweep represents listing 500 pods. Median time was 7.13 ms for Harpoon and 59.84 ms for kubectl."></canvas>
-                <h2>Built in <a href="https://blood-lang.org/">Blood</a></h2>
-                <p class="stat"><strong>7.13 ms</strong> to list 500 pods</p>
-                <p>On a local mock API, kubectl took <span>59.84 ms</span> to list the same pods. Harpoon returned less JSON.</p>
+                <canvas data-scene="sonar" role="img" aria-label="One sonar sweep represents listing 500 pods on a mock API. It took 9.17 ms for Harpoon and 23.16 ms for kubectl get --raw, including parsing."></canvas>
+                <h2>Pod summaries</h2>
+                <p class="stat"><strong>9.17 ms</strong> to list 500 pods</p>
+                <p>On a local mock API, <code>kubectl get --raw</code> took <span>23.16 ms</span>. Both timings include extracting the same four fields.</p>
             </article>
             <article>
                 <canvas data-scene="cargo" role="img" aria-label="For the same Compose failure, four raw API calls returned 14,292 tokens. One read-only MCP tool call returned 1,256 tokens."></canvas>
                 <h2>Read-only MCP</h2>
-                <p class="stat"><strong>91.2%</strong> fewer output tokens</p>
-                <p>For a failing Compose worker, Harpoon returned <span>1,256 tokens</span>. The raw Docker responses used 14,292.</p>
+                <p class="stat"><strong>91.2%</strong> fewer tokens than raw output</p>
+                <p>For one failing worker, Harpoon returned <span>1,256 tokens</span>. Two raw Docker inspections and two logs used 14,292.</p>
             </article>
             <article>
                 <canvas data-scene="beacon" role="img" aria-label="Explain links a refused connection to an unhealthy API. After a manual fix, verify checks the health of the containers in the stack."></canvas>
                 <h2>Explain &amp; verify</h2>
                 <p class="stat"><strong>1 call</strong> to identify a failing peer</p>
-                <p><code>explain</code> matched a refused connection to an unhealthy API. After a repair, <code>verify</code> checked the stack.</p>
+                <p><code>explain</code> matched the logged IP to an unhealthy API. After repair, <code>verify</code> checked the discovered containers.</p>
             </article>
         </section>
 
@@ -290,48 +290,50 @@ Root-Cause Findings (1):
         <section id="benchmarks" class="wrap">
             <div class="section-head">
                 <h2>Benchmarks</h2>
+                <p>Linux x86_64 · January 2027</p>
             </div>
             <div class="highlights">
-                <p><strong>14.15 <small>MiB</small></strong> Linux install size</p>
+                <p><strong>14.14 <small>MiB</small></strong> Linux install size</p>
                 <p><strong>1,256</strong> output tokens for a Compose failure</p>
-                <p><strong>4.20 <small>ms</small></strong> to list pods on kind with a warm proxy</p>
-                <p><strong>57.7 <small>ms</small></strong> to diagnose 10,000 simulated pods</p>
+                <p><strong>21.65 <small>ms</small></strong> to triage a crash on kind with a warm proxy</p>
+                <p><strong>49.7 <small>ms</small></strong> to diagnose 10,000 simulated pods</p>
             </div>
             <div class="charts">
                 <article>
-                    <h3>Pod listing speed</h3>
-                    <p>Summaries vs full JSON · median ms, lower is better · each row scaled to kubectl</p>
+                    <h3>Pod lists &amp; crash triage</h3>
+                    <p>Median ms · lower is better · each pair scaled to the slower command</p>
                     <div class="legend"><span>Harpoon</span><span>kubectl</span></div>
                     <dl>
-                        <div style="--max:24.82"><dt>50 pods (local mock)</dt><dd style="--value:3.03">3.03</dd><dd>24.82</dd></div>
-                        <div style="--max:59.84"><dt>500 pods (local mock)</dt><dd style="--value:7.13">7.13</dd><dd>59.84</dd></div>
-                        <div style="--max:212.57"><dt>2,500 pods (local mock)</dt><dd style="--value:31.11">31.11</dd><dd>212.57</dd></div>
-                        <div style="--max:390.12"><dt>5,000 pods (local mock)</dt><dd style="--value:87.73">87.73</dd><dd>390.12</dd></div>
-                        <div style="--max:30.29"><dt>Live kind cluster (warm proxy)</dt><dd style="--value:4.20">4.20</dd><dd>30.29</dd></div>
+                        <div style="--max:23.16"><dt>500 pods · raw API</dt><dd style="--value:9.17">9.17</dd><dd>23.16</dd></div>
+                        <div style="--max:55.08"><dt>500 pods · custom columns</dt><dd style="--value:9.17">9.17</dd><dd>55.08</dd></div>
+                        <div style="--max:63.27"><dt>500 pods · full JSON</dt><dd style="--value:9.17">9.17</dd><dd>63.27</dd></div>
+                        <div style="--max:71.33"><dt>Live triage · warm proxy</dt><dd style="--value:21.65">21.65</dd><dd>71.33</dd></div>
+                        <div style="--max:78.59"><dt>Live triage · cold start</dt><dd>78.59</dd><dd style="--value:71.33">71.33</dd></div>
                     </dl>
+                    <p class="baseline">The same Harpoon summary is compared with three kubectl formats. On kind, kubectl was faster when Harpoon had to start a proxy.</p>
                 </article>
                 <article>
-                    <h3>Coding agent token usage</h3>
+                    <h3>Agent context</h3>
                     <p>Tool output and definitions · o200k_base tokens · lower is better</p>
                     <div class="legend"><span>Harpoon MCP</span><span>Baseline</span></div>
                     <dl style="--max:14292">
                         <div><dt>Compose stack crash</dt><dd style="--value:1256">1,256</dd><dd style="--value:14292">14,292</dd></div>
                         <div><dt>30-pod cluster triage</dt><dd style="--value:2476">2,476</dd><dd style="--value:12592">12,592</dd></div>
                         <div><dt>Noisy pod (200 log lines)</dt><dd style="--value:2170">2,170</dd><dd style="--value:8917">8,917</dd></div>
-                        <div><dt>MCP tool definitions</dt><dd style="--value:2817">2,817</dd><dd style="--value:5340">5,340</dd></div>
+                        <div><dt>Compose · known peer</dt><dd style="--value:3322">3,322</dd><dd style="--value:1401">1,401</dd></div>
                     </dl>
-                    <p class="baseline">The first three rows compare tool output with raw API data. The last compares 15 Harpoon tools with 23 in mcp-server-kubernetes.</p>
+                    <p class="baseline">First three rows compare output with raw responses. The last includes MCP tool definitions and compares against selected fields and 20 log lines per container when both names are known.</p>
                 </article>
                 <article>
                     <h3>Desktop app footprint</h3>
                     <p>Linux x86_64 · MiB · lower is better</p>
                     <h4>Install size on disk (extracted MiB)</h4>
                     <dl class="single" style="--max:448.41">
-                        <div class="native"><dt>Harpoon</dt><dd style="--value:14.15">14.15</dd></div>
+                        <div class="native"><dt>Harpoon</dt><dd style="--value:14.14">14.14</dd></div>
                         <div><dt>Headlamp</dt><dd style="--value:441.09">441.09</dd></div>
                         <div><dt>Podman Desktop</dt><dd style="--value:448.41">448.41</dd></div>
                     </dl>
-                    <h4>Running memory (WSLg PSS, MiB)</h4>
+                    <h4>Launch snapshot (WSLg PSS, MiB)</h4>
                     <dl class="single" style="--max:897.96">
                         <div class="native"><dt>Harpoon · Docker</dt><dd style="--value:170.11">170.11</dd></div>
                         <div class="native"><dt>Harpoon · K8s + proxy</dt><dd style="--value:215.90">215.90</dd></div>
@@ -343,28 +345,28 @@ Root-Cause Findings (1):
                     <h3>Cluster scale &amp; endurance</h3>
                     <p>Persistent MCP server · local mock · median ms · lower is better</p>
                     <h4>Health checks across 7 Kubernetes API collections</h4>
-                    <dl class="single" style="--max:57.74">
-                        <div class="native"><dt>500 pods · 101 Services</dt><dd style="--value:5.40">5.40</dd></div>
-                        <div class="native"><dt>2,500 pods · 501 Services</dt><dd style="--value:15.33">15.33</dd></div>
-                        <div class="native"><dt>5,000 pods · 1,001 Services</dt><dd style="--value:28.96">28.96</dd></div>
-                        <div class="native"><dt>10,000 pods · 2,001 Services</dt><dd style="--value:57.74">57.74</dd></div>
+                    <dl class="single" style="--max:49.67">
+                        <div class="native"><dt>500 pods · 101 Services</dt><dd style="--value:4.09">4.09</dd></div>
+                        <div class="native"><dt>2,500 pods · 501 Services</dt><dd style="--value:12.53">12.53</dd></div>
+                        <div class="native"><dt>5,000 pods · 1,001 Services</dt><dd style="--value:24.04">24.04</dd></div>
+                        <div class="native"><dt>10,000 pods · 2,001 Services</dt><dd style="--value:49.67">49.67</dd></div>
                     </dl>
                     <div class="endurance">
                         <h4>3,000 consecutive MCP calls</h4>
-                        <p>0 errors · 2.24 ms median · 5 open FDs before and after</p>
-                        <p>11.75 MiB peak RAM · 0.133% idle CPU</p>
+                        <p>0 errors · 1.62 ms median · 5 open FDs before and after</p>
+                        <p>11.63 MiB peak RSS · 0.133% idle CPU</p>
                     </div>
                 </article>
             </div>
             <details>
                 <summary>Benchmark methodology</summary>
                 <div class="notes">
-                    <p><b>Test machine.</b> Harpoon v0.2 on a Ryzen 7 9800X3D, Ubuntu 24.04 on WSL2. Timings are medians.</p>
-                    <p><b>Pod lists.</b> Each tool returned the same pod count over 20–30 paired runs. Harpoon returned less JSON.</p>
-                    <p><b>Live cluster.</b> The kind test excludes proxy startup. In a separate cold-start triage test, Harpoon took 78.75 ms versus 72.82 ms for kubectl.</p>
-                    <p><b>Agent tokens.</b> Local fixtures exclude prompts and replies. For a known worker, one MCP call made six Docker requests. A separate test against filtered CLI output saved 5.4% including tool definitions.</p>
-                    <p><b>Desktop.</b> Disk totals exclude system libraries. Memory is one idle process-tree PSS snapshot per app on WSLg. Harpoon used software rendering.</p>
-                    <p><b>Scale.</b> A local server replayed Kubernetes responses over 7–15 runs, excluding API server, TLS and etcd costs. Endurance used 50 pods.</p>
+                    <p><b>Host.</b> Harpoon v0.2.0 on a Ryzen 7 9800X3D, Ubuntu 24.04 on WSL2. Times are medians.</p>
+                    <p><b>Pod lists.</b> 30 paired runs against a mock API, including parsing namespace, name, image and restart count. Custom columns returned the fewest bytes.</p>
+                    <p><b>Live triage.</b> 20 runs of <code>explain</code> against <code>kubectl get</code> plus previous logs. Cold includes proxy startup and shutdown.</p>
+                    <p><b>Agent context.</b> Local fixtures exclude prompts and model replies. One Compose MCP call made six Docker requests. Filtering for errors alone took 213 tokens with a known peer.</p>
+                    <p><b>Desktop.</b> Extracted files exclude system libraries. Memory is one idle process-tree PSS snapshot per app on WSLg with software rendering for Harpoon.</p>
+                    <p><b>Scale.</b> 11 runs on a local mock, excluding TLS and etcd. The session test used 50 pods.</p>
                 </div>
             </details>
         </section>

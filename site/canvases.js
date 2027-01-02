@@ -776,7 +776,7 @@
         c.fillRect(0, .63 * h, w, .37 * h + 1);
     }
 
-    const skiffStats = { name: "Harpoon", disk: 14.15, pss: 170.11 };
+    const skiffStats = { name: "Harpoon", disk: 14.14, pss: 170.11 };
     const shipStats = { name: "Podman Desktop", disk: 448.41, pss: 897.96 };
     // Areas enclosed by the two hull paths, excluding rails and the offscreen stern.
     const skiffArea = 3464 + 2 / 3;
@@ -869,7 +869,7 @@
         }
     }
 
-    const podListingMs = { Harpoon: 7.13, kubectl: 59.84 };
+    const podListingMs = { Harpoon: 9.17, kubectl: 23.16 };
 
     function sweepAngle(seconds, latencyMs) {
         const simulatedMs = seconds * 4;

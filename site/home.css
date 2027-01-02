@@ -27,6 +27,7 @@ h1 span { display: block; }
 #workstation { contain-intrinsic-block-size: auto min(890px, 260px + 52vw); }
 #benchmarks { contain-intrinsic-block-size: auto 1220px; }
 .section-head { justify-content: space-between; margin-bottom: 32px; gap: 18px; flex-wrap: wrap; }
+#benchmarks .section-head p { font-size: 13px; color: var(--muted); }
 .section-head h2 { font-size: clamp(28px, 3vw, 40px); font-weight: 600; line-height: 1.05; letter-spacing: -.04em; }
 .interfaces { display: flex; gap: 2px; padding: 3px; border: 1px solid var(--rule); border-radius: 8px; }
 .interfaces label { position: relative; text-align: center; padding: 8px 17px; font-size: 14px; line-height: 1.25; font-weight: 600; border-radius: 5px; cursor: pointer; }

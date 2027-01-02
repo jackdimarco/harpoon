@@ -137,13 +137,16 @@ flowchart LR
 
 ## Measurements
 
+On 2 January 2027 we tested the [published v0.2.0 Linux build](https://github.com/jackdimarco/harpoon/releases/tag/v0.2.0). These are medians on one WSL2 host.
+
 | Workload | Harpoon | Comparison |
 | --- | ---: | ---: |
-| List 500 pods on a local mock API | 7.13 ms for summaries | 59.84 ms for full `kubectl` JSON |
-| Triage on a live kind cluster, including proxy startup | 78.75 ms | 72.82 ms with `kubectl` |
-| Explain a known Compose worker failure | 1,256 output tokens | 14,292 tokens for two inspect responses and two logs |
+| Extract the same four fields from 500 local mock pods | 9.17 ms | 23.16 ms with `kubectl get --raw` |
+| Triage a crash on kind, warm proxy | 21.65 ms | 71.33 ms with `kubectl` |
+| Same triage, starting and stopping the proxy | 78.59 ms | 71.33 ms with `kubectl` |
+| Explain a known Compose worker failure | 1,256 output tokens | 14,292 for two inspect responses and two logs |
 
-Timings are medians. Harpoon returns fewer fields than the full API responses. The Compose example takes one MCP call and six Docker requests. In a separate comparison with filtered CLI output and MCP tool definitions included, the token saving was 5.4%. See [benchmarks and methodology](docs/BENCHMARKS.md) for reproduction steps.
+The MCP call linked a logged IP to an unhealthy peer using six Docker requests. If you already know both containers, selected fields and 20 lines per log took 1,401 tokens. The MCP result plus tool definitions took 3,322. [Reproduction steps and raw results](docs/BENCHMARKS.md)
 
 ## Build and verify
 

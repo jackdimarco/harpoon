@@ -1,0 +1,227 @@
+{
+  "date": "2027-01-02",
+  "platform": "Ubuntu 24.04 WSL2 x86_64",
+  "cpu": "Ryzen 7 9800X3D",
+  "harpoon": "v0.2.0",
+  "kubectl": "v1.38.0",
+  "kubernetes": "v1.37.0",
+  "fixture_sha256": "b25678308fb7ddf9b2058e3e679e06aad1fe656a5108ef888600e182ce4e0e53",
+  "desktop": {
+    "Harpoon": {
+      "archive": "harpoon-v0.2.0-linux-x86_64.tar.gz",
+      "sha256": "3d46315383993dda9eddeac2b639ff755adc418dd8f84f8ceb9cdb3cafacfe98",
+      "bytes": 14830897
+    },
+    "Headlamp": {
+      "archive": "headlamp.tar.gz",
+      "sha256": "76b4ca798be7eb2540a03c83c0d6aab0e2961a5a9a3b6f6dea7ec92aac9b66d7",
+      "bytes": 462514020
+    },
+    "Podman Desktop": {
+      "archive": "podman-desktop.tar.gz",
+      "sha256": "9805871c4a5e4124b1bc0a7a7e411c2814214751a9dc7054d908add9ed405aa8",
+      "bytes": 470190611
+    }
+  },
+  "launch_pss_mib": {
+    "Harpoon · Docker": 170.11,
+    "Harpoon · K8s + proxy": 215.9,
+    "Headlamp": 470.17,
+    "Podman Desktop": 897.96
+  },
+  "pod_list": {
+    "server_bytes": 461812,
+    "summary": {
+      "harpoon": {
+        "command_ms": 7.87,
+        "normalized_ms": 9.174,
+        "bytes": 346836.0
+      },
+      "full": {
+        "command_ms": 60.322,
+        "normalized_ms": 63.273,
+        "bytes": 1131867.0
+      },
+      "raw": {
+        "command_ms": 21.255,
+        "normalized_ms": 23.163,
+        "bytes": 461812.0
+      },
+      "columns": {
+        "command_ms": 54.921,
+        "normalized_ms": 55.076,
+        "bytes": 27500.0
+      }
+    },
+    "order": ["harpoon", "full", "raw", "columns", "columns", "raw", "full", "harpoon", "full", "raw", "harpoon", "columns", "columns", "harpoon", "raw", "full", "columns", "full", "harpoon", "raw", "raw", "harpoon", "full", "columns", "harpoon", "raw", "full", "columns", "columns", "full", "raw", "harpoon", "raw", "harpoon", "full", "columns", "columns", "full", "harpoon", "raw", "columns", "full", "harpoon", "raw", "raw", "harpoon", "full", "columns", "raw", "full", "columns", "harpoon", "harpoon", "columns", "full", "raw", "harpoon", "raw", "full", "columns", "columns", "full", "raw", "harpoon", "full", "harpoon", "columns", "raw", "raw", "columns", "harpoon", "full", "harpoon", "columns", "full", "raw", "raw", "full", "columns", "harpoon", "full", "raw", "harpoon", "columns", "columns", "harpoon", "raw", "full", "columns", "raw", "full", "harpoon", "harpoon", "full", "raw", "columns", "raw", "columns", "harpoon", "full", "full", "harpoon", "columns", "raw", "columns", "full", "raw", "harpoon", "harpoon", "raw", "full", "columns", "columns", "raw", "full", "harpoon", "harpoon", "full", "raw", "columns"],
+    "harpoon": {
+      "command_ms": [8.092, 11.433, 7.903, 8.051, 7.838, 11.453, 7.769, 8.316, 7.725, 7.924, 7.917, 8.086, 8.126, 7.673, 7.943, 8.286, 7.665, 7.637, 7.947, 7.816, 7.682, 7.83, 8.087, 7.546, 7.81, 7.806, 7.96, 7.654, 7.639, 7.201],
+      "normalized_ms": [9.37, 12.647, 9.024, 9.408, 9.11, 12.629, 9.663, 9.54, 8.84, 9.154, 9.322, 9.289, 9.485, 8.8, 9.106, 9.474, 9.548, 8.865, 9.207, 9.21, 8.885, 9.188, 9.35, 8.733, 9.026, 9.112, 9.159, 8.794, 8.906, 8.388]
+    },
+    "full": {
+      "command_ms": [63.045, 59.255, 64.947, 59.15, 66.048, 60.321, 61.132, 58.622, 58.769, 60.145, 58.383, 62.706, 61.898, 62.006, 60.944, 59.544, 60.397, 64.662, 59.684, 60.678, 60.295, 58.142, 59.091, 59.962, 59.652, 60.912, 60.323, 58.854, 64.788, 61.725],
+      "normalized_ms": [65.504, 61.609, 67.41, 61.551, 69.119, 62.819, 63.727, 61.53, 61.206, 63.937, 61.174, 65.558, 64.535, 65.339, 63.771, 62.529, 63.556, 68.471, 62.493, 63.098, 63.223, 60.678, 61.552, 62.59, 62.347, 63.322, 64.034, 61.463, 67.566, 64.595]
+    },
+    "raw": {
+      "command_ms": [21.706, 20.271, 22.246, 21.055, 21.241, 20.263, 28.252, 20.334, 19.935, 21.144, 20.662, 21.46, 22.674, 23.837, 20.661, 20.734, 20.354, 20.999, 21.693, 21.284, 22.862, 20.552, 20.303, 21.268, 21.965, 20.451, 22.597, 23.266, 21.427, 21.36],
+      "normalized_ms": [23.946, 22.401, 24.368, 23.036, 23.168, 22.066, 30.357, 22.309, 21.779, 23.112, 22.576, 23.544, 24.798, 25.936, 22.565, 22.758, 22.555, 23.051, 23.753, 23.158, 24.876, 22.911, 22.755, 23.309, 24.111, 23.114, 28.208, 25.246, 24.306, 23.41]
+    },
+    "columns": {
+      "command_ms": [56.13, 54.503, 56.485, 55.77, 53.913, 56.176, 55.272, 55.242, 54.855, 53.635, 55.6, 55.426, 56.483, 54.536, 52.72, 53.614, 54.545, 54.483, 60.181, 53.546, 52.979, 52.831, 54.551, 52.646, 55.417, 57.067, 56.009, 55.474, 52.877, 54.987],
+      "normalized_ms": [56.284, 54.663, 56.646, 55.923, 54.105, 56.35, 55.441, 55.407, 55.011, 53.813, 55.751, 55.577, 56.709, 54.69, 52.879, 53.765, 54.697, 54.635, 60.334, 53.698, 53.132, 52.985, 54.704, 52.798, 55.568, 57.238, 56.171, 55.631, 53.031, 55.141]
+    }
+  },
+  "kind_ms": {
+    "cold": [94.02, 78.744, 78.669, 78.283, 78.835, 78.222, 78.139, 78.269, 78.628, 78.542, 93.474, 78.205, 78.237, 79.061, 79.244, 78.359, 78.717, 78.416, 78.91, 78.476],
+    "warm": [20.742, 20.444, 21.384, 21.687, 21.269, 21.959, 20.993, 21.404, 21.507, 21.023, 21.616, 22.247, 22.134, 22.562, 23.319, 22.31, 22.219, 23.407, 20.809, 22.173],
+    "kubectl": [74.811, 71.209, 70.894, 69.857, 70.011, 83.532, 70.546, 67.535, 68.59, 75.122, 71.455, 68.58, 72.478, 74.723, 76.477, 74.143, 74.421, 73.565, 68.904, 70.226]
+  },
+  "context": {
+    "requests": 6,
+    "raw": 14292,
+    "mcp": 1256,
+    "tools": 2066,
+    "filtered": {
+      "tail-200": 13281,
+      "tail-50": 3381,
+      "tail-20": 1401,
+      "tail-5": 411,
+      "errors": 213
+    },
+    "mcp_evidence": {
+      "172.22.0.5": true,
+      "shop-api-1": true,
+      "connection refused": true,
+      "compose.yaml": true,
+      "unhealthy": true,
+      "db pool exhausted": false,
+      "503": false
+    }
+  },
+  "tokens": {
+    "tiktoken": "0.14.0",
+    "docker": {
+      "requests": 6,
+      "schema": {
+        "bytes": 9469,
+        "o200k_base": 2066,
+        "cl100k_base": 2036
+      },
+      "compose_raw": {
+        "bytes": 38514,
+        "o200k_base": 14292,
+        "cl100k_base": 14287
+      },
+      "compose_mcp": {
+        "bytes": 4195,
+        "o200k_base": 1256,
+        "cl100k_base": 1241
+      }
+    },
+    "kubernetes": {
+      "cluster_requests": 17,
+      "noisy_requests": 10,
+      "schema": {
+        "bytes": 12959,
+        "o200k_base": 2817,
+        "cl100k_base": 2768
+      },
+      "cluster_raw": {
+        "bytes": 35073,
+        "o200k_base": 12592,
+        "cl100k_base": 12603
+      },
+      "cluster_mcp": {
+        "bytes": 7109,
+        "o200k_base": 2476,
+        "cl100k_base": 2465
+      },
+      "tailed_raw": {
+        "bytes": 23938,
+        "o200k_base": 8917,
+        "cl100k_base": 8920
+      },
+      "untailed_raw": {
+        "bytes": 230938,
+        "o200k_base": 86317,
+        "cl100k_base": 86320
+      },
+      "noisy_mcp": {
+        "bytes": 6119,
+        "o200k_base": 2170,
+        "cl100k_base": 2154
+      }
+    }
+  },
+  "scale": [
+    {
+      "binary": "harpoon-v0.2.0-linux-x86_64",
+      "pods": 500,
+      "services": 101,
+      "wire_bytes": 602976,
+      "issue_ids": ["deploy/ns-0/svc-0", "deploy/ns-1/svc-1", "deploy/ns-2/svc-2", "deploy/ns-3/svc-3", "deploy/ns-4/svc-4", "ns-0/svc-0-pod-0", "ns-1/svc-1-pod-1", "ns-2/svc-2-pod-2", "ns-3/svc-3-pod-3", "ns-4/svc-4-pod-4", "svc/ns-0/broken-checkout"],
+      "p50_ms": 4.085,
+      "samples_ms": [4.022, 4.138, 3.981, 4.632, 4.215, 4.085, 4.044, 3.993, 4.145, 4.202, 3.924]
+    },
+    {
+      "binary": "harpoon-v0.2.0-linux-x86_64",
+      "pods": 2500,
+      "services": 501,
+      "wire_bytes": 3033048,
+      "issue_ids": ["deploy/ns-0/svc-0", "deploy/ns-1/svc-1", "deploy/ns-2/svc-2", "deploy/ns-3/svc-3", "deploy/ns-4/svc-4", "ns-0/svc-0-pod-0", "ns-1/svc-1-pod-1", "ns-2/svc-2-pod-2", "ns-3/svc-3-pod-3", "ns-4/svc-4-pod-4", "svc/ns-0/broken-checkout"],
+      "p50_ms": 12.527,
+      "samples_ms": [12.334, 12.227, 13.793, 12.542, 12.527, 12.74, 13.132, 12.227, 13.335, 12.485, 12.387]
+    },
+    {
+      "binary": "harpoon-v0.2.0-linux-x86_64",
+      "pods": 5000,
+      "services": 1001,
+      "wire_bytes": 6083388,
+      "issue_ids": ["deploy/ns-0/svc-0", "deploy/ns-1/svc-1", "deploy/ns-2/svc-2", "deploy/ns-3/svc-3", "deploy/ns-4/svc-4", "ns-0/svc-0-pod-0", "ns-1/svc-1-pod-1", "ns-2/svc-2-pod-2", "ns-3/svc-3-pod-3", "ns-4/svc-4-pod-4", "svc/ns-0/broken-checkout"],
+      "p50_ms": 24.041,
+      "samples_ms": [24.041, 25.571, 24.175, 25.707, 23.548, 22.831, 23.066, 25.885, 23.969, 24.353, 23.883]
+    },
+    {
+      "binary": "harpoon-v0.2.0-linux-x86_64",
+      "pods": 10000,
+      "services": 2001,
+      "wire_bytes": 12215068,
+      "issue_ids": ["deploy/ns-0/svc-0", "deploy/ns-1/svc-1", "deploy/ns-2/svc-2", "deploy/ns-3/svc-3", "deploy/ns-4/svc-4", "ns-0/svc-0-pod-0", "ns-1/svc-1-pod-1", "ns-2/svc-2-pod-2", "ns-3/svc-3-pod-3", "ns-4/svc-4-pod-4", "svc/ns-0/broken-checkout"],
+      "p50_ms": 49.667,
+      "samples_ms": [49.516, 49.938, 48.97, 48.04, 48.953, 49.667, 50.077, 51.938, 49.8, 50.206, 48.964]
+    }
+  ],
+  "session": {
+    "calls": 3000,
+    "errors": 0,
+    "requests": {
+      "pods": 3500,
+      "services": 2000,
+      "endpointslices": 2000,
+      "deployments": 2000,
+      "statefulsets": 500,
+      "daemonsets": 500,
+      "jobs": 500,
+      "svc-0-pod-0": 1000,
+      "events": 500,
+      "log": 1000
+    },
+    "before": {
+      "fds": 5,
+      "rss_kib": 11696,
+      "hwm_kib": 11696
+    },
+    "after": {
+      "fds": 5,
+      "rss_kib": 11904,
+      "hwm_kib": 11904
+    },
+    "p50_ms": 1.616,
+    "p95_ms": 3.263
+  },
+  "idle": {
+    "seconds": 60.00030905098538,
+    "cpu_ms": 80,
+    "one_core_pct": 0.133
+  }
+}

@@ -1,10 +1,12 @@
 import argparse
 import collections
+from decimal import Decimal, ROUND_HALF_UP
 from html.parser import HTMLParser
 import json
 from pathlib import Path
 import re
 import shutil
+from statistics import median
 import subprocess
 import tempfile
 from urllib.parse import urlsplit
@@ -373,53 +375,58 @@ def verify_sonar(js, times):
 
 
 def verify_measurements(evidence, chart, js, html):
-    rows = [[cell.strip() for cell in line.strip("|").split("|")]
-            for line in evidence.replace("`", "").replace("**", "").splitlines() if line.startswith("|")]
+    def display(n):
+        return str(Decimal(str(n)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
-    def metric(prefix, column, unit=""):
-        for row in rows:
-            if row[0].startswith(prefix) and len(row) > column:
-                number = re.search(r"(\d[\d,]*(?:\.\d+)?)" + re.escape(unit), row[column])
-                if number:
-                    return number[1]
-        raise SystemExit(f"Missing benchmark: {prefix}, column {column}")
+    receipt = json.loads((ROOT.parent / "docs/benchmarks/linux-v0.2.0.json").read_text(encoding="utf-8"))
+    require(receipt["harpoon"] in html and receipt["desktop"]["Harpoon"]["sha256"] in evidence
+            and receipt["fixture_sha256"] in evidence,
+            "Missing benchmark release or digest")
+    pod_list = receipt["pod_list"]
+    times = {}
+    for mode in ("harpoon", "raw", "columns", "full"):
+        samples = pod_list[mode]["normalized_ms"]
+        require(len(samples) == 30 and abs(median(samples) - pod_list["summary"][mode]["normalized_ms"]) <= 0.00051,
+                f"Invalid paired measurements for {mode}")
+        times[mode] = display(median(samples))
+    require(all(len(v) == 20 for v in receipt["kind_ms"].values()), "Missing live triage samples")
+    live = {k: display(median(v)) for k, v in receipt["kind_ms"].items()}
+    listings = {
+        "500 pods · raw API": [times["harpoon"], times["raw"]],
+        "500 pods · custom columns": [times["harpoon"], times["columns"]],
+        "500 pods · full JSON": [times["harpoon"], times["full"]],
+        "Live triage · warm proxy": [live["warm"], live["kubectl"]],
+        "Live triage · cold start": [live["cold"], live["kubectl"]],
+    }
+    tokens = receipt["tokens"]
+    compose = receipt["context"]
+    require(compose["requests"] == 6 and compose["filtered"]["errors"] == 213 and
+            "213 tokens" in html and "six Docker requests" in html, "Missing filtered Compose comparison")
 
-    listings = {}
-    for label in ("50 pods", "500 pods", "2,500 pods", "5,000 pods", "Live kind cluster (warm proxy)"):
-        key = label if label.endswith("pods") else "Matched pod list (warm proxy"
-        if label.endswith("pods"):
-            label += " (local mock)"
-        listings[label] = [metric(key, col, " ms") for col in (1, 2)]
+    def pair(runtime, source, baseline):
+        return [f"{tokens[runtime][key]['o200k_base']:,}" for key in (source, baseline)]
 
-    context = {}
-    for label, key in (("Compose stack crash", "Docker Compose cascade (known target)"),
-                       ("30-pod cluster triage", "K8s 30-pod cluster triage"),
-                       ("Noisy pod (200 log lines)", "K8s noisy pod (tailed")):
-        context[label] = [metric(key, col, " tok") for col in (2, 1)]
-    context["MCP tool definitions"] = [metric("Harpoon Kubernetes mode", 3), metric("mcp-server-kubernetes", 3)]
-
-    competitors = {"Headlamp": "CNCF Headlamp", "Podman Desktop": "Podman Desktop"}
-    apps = {"Harpoon": "Harpoon v", **competitors}
-    modes = {"Harpoon · Docker": "(Docker UI)", "Harpoon · K8s + proxy": "(K8s UI + managed proxy)"}
-    memory = {}
-    for label, mode in modes.items():
-        key = next((row[0] for row in rows if row[0].startswith("Harpoon v") and mode in row[0]), None)
-        require(key, f"Missing snapshot: {mode}")
-        memory[label] = metric(key, 4, " MiB")
-    for label, key in competitors.items():
-        memory[label] = metric(key, 4, " MiB")
-    disk = {name: metric(key, 2, " MiB") for name, key in apps.items()}
-
+    context = {
+        "Compose stack crash": pair("docker", "compose_mcp", "compose_raw"),
+        "30-pod cluster triage": pair("kubernetes", "cluster_mcp", "cluster_raw"),
+        "Noisy pod (200 log lines)": pair("kubernetes", "noisy_mcp", "tailed_raw"),
+        "Compose · known peer": [f"{compose['mcp'] + compose['tools']:,}", f"{compose['filtered']['tail-20']:,}"],
+    }
+    disk = {name: display(entry["bytes"] / 2**20) for name, entry in receipt["desktop"].items()}
+    memory = {name: display(n) for name, n in receipt["launch_pss_mib"].items()}
     expected = list(listings.items()) + list(context.items())
     expected.extend((name, [value]) for group in (disk, memory) for name, value in group.items())
-    for pods in ("500 pods", "2,500 pods", "5,000 pods", "10,000 pods"):
-        services = metric(pods, 1, " /")
-        expected.append((f"{pods} · {services} Services", [metric(pods, 3, " ms")]))
+    for row in receipt["scale"]:
+        require(len(row["issue_ids"]) == 11 and median(row["samples_ms"]) == row["p50_ms"],
+                "Unexpected scale measurement")
+        expected.append((f"{row['pods']:,} pods · {row['services']:,} Services", [display(row["p50_ms"])]))
+    require(all(value in evidence for _, values in expected for value in values),
+            "The benchmark report is missing a chart value")
     require(len(chart) == len(expected), "Missing comparison rows")
     for actual, target in zip(chart, expected):
         require(actual == target, f"Chart disagrees with benchmark report: {actual}, expected {target}")
 
-    times = listings["500 pods (local mock)"]
+    times = listings["500 pods · raw API"]
     sonar = html.split('data-scene="sonar"', 1)[1].split("</article>", 1)[0]
     require(re.findall(r"(\d+\.\d+) ms", sonar) == times * 2, "Timing labels disagree with benchmark report")
     verify_sonar(js, times)
@@ -430,23 +437,25 @@ def verify_measurements(evidence, chart, js, html):
             and re.findall(r"([\d,]+) tokens", cargo.split("</canvas>", 1)[0]) == [raw, mcp]
             and re.findall(r"\b\d+,\d{3}\b", cargo.split("</canvas>", 1)[1]) == [mcp, raw],
             "Cargo comparison disagrees with Compose token counts")
-    for column, label in ((1, "Raw API"), (2, "MCP")):
-        count = metric("Docker Compose cascade (known target)", column, " call")
-        unit = "call" if count == "1" else "calls"
-        require(f'"{label} · {count} {unit}"' in js, f"Incorrect {label} call count")
+    require('"Raw API · 4 calls"' in js and '"MCP · 1 call"' in js, "Incorrect Compose call counts")
     verify_hulls(js, html, disk, memory)
 
     def reduction(pair):
         small, large = (float(n.replace(",", "")) for n in pair)
         return f"{100 * (1 - small / large):.1f}%"
 
-    scale = float(metric("10,000 pods", 3, " ms"))
+    scale = receipt["scale"][-1]["p50_ms"]
     featured = re.findall(r"<strong>([\d.,%]+)", html)
     require(featured == [reduction([disk["Harpoon"], disk["Podman Desktop"]]), times[0],
                          reduction(context["Compose stack crash"]), "1", disk["Harpoon"], mcp,
-                         listings["Live kind cluster (warm proxy)"][0], f"{scale:.1f}"],
+                         live["warm"], f"{scale:.1f}"],
             "Headline metrics disagree with the measured values")
-    require(f'{metric("All-calls latency", 1, " ms")} ms median' in html, "Missing median MCP latency")
+    session = receipt["session"]
+    require(session["before"]["fds"] == session["after"]["fds"] and
+            all(value in html for value in (f'{session["calls"]:,} consecutive MCP calls',
+                f'{session["errors"]} errors', f'{display(session["p50_ms"])} ms median',
+                f'{session["after"]["fds"]} open FDs', f'{display(session["after"]["hwm_kib"] / 1024)} MiB peak RSS',
+                f'{receipt["idle"]["one_core_pct"]}% idle CPU')), "Missing session measurements")
 
 
 def verify_benchmarks(page, html, css, js):
@@ -456,14 +465,12 @@ def verify_benchmarks(page, html, css, js):
     notes = html.split('id="benchmarks"', 1)[1].split("<details>", 1)[1].split("</details>", 1)[0]
     require("<summary>Benchmark methodology</summary>" in notes, "Missing benchmark methodology label")
     require(len(" ".join(Page(notes).text).split()) <= 150, "Keep benchmark notes concise")
-    for token in ("Ryzen 7 9800X3D", "WSL2", "medians", "paired runs", "less JSON", "proxy startup",
-                  "78.75", "72.82", "Local fixtures", "one idle process-tree PSS snapshot",
+    for token in ("Ryzen 7 9800X3D", "WSL2", "medians", "paired runs", "fewest bytes", "proxy startup",
+                  "Local fixtures", "one idle process-tree PSS snapshot",
                   "software rendering", "system libraries", "TLS and etcd", "50 pods"):
         require(token in notes, f"Missing benchmark disclosure: {token}")
 
-    require(html.count("lower is better") == 4 and "3,000 consecutive MCP calls" in html
-            and "5 open FDs" in html and "11.75 MiB peak RAM" in html and "2.24 ms median" in html,
-            "Missing benchmark units or endurance results")
+    require(html.count("lower is better") == 4, "Missing benchmark units")
 
     require("var(--value, var(--max)) / var(--max)" in css and
             not re.search(r"scaleX\(\s*0\s*\)|\.pending\b", css),
@@ -479,7 +486,7 @@ def verify_benchmarks(page, html, css, js):
         if "Compose stack crash" in group:
             require(scale, "Token counts must use one shared scale")
         elif not single:
-            require("each row scaled to kubectl" in html, "Disclose the per-row scale for pod listings")
+            require("each pair scaled to the slower command" in html, "Disclose the per-row scale for pod listings")
         for style, row in rows:
             baseline = scale or re.search(r"--max:([\d.]+)", style)
             require(baseline, f"Missing chart scale: {row}")
@@ -497,7 +504,7 @@ def verify_benchmarks(page, html, css, js):
                         f"Chart bar disagrees with label or benchmark: {text}")
                 readings.append(number)
             if not scale:
-                require(readings[-1] == limit, "Scale each comparison to its own baseline")
+                require(max(readings[-2:]) == limit, "Scale each pair to its largest value")
         if scale:
             require(readings and max(readings) == float(scale[1]),
                     "Scale bars to the largest in their group")
